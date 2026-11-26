@@ -1,0 +1,162 @@
+"""Tests for mapschema: python3 -m pytest test_mapschema.py."""
+import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import mapschema
+
+HERE = Path(__file__).parent
+DEMO = HERE / 'fixtures' / 'demo' / 'map.json'
+
+
+def load_demo():
+    return copy.deepcopy(json.loads(DEMO.read_text(encoding='utf-8')))
+
+
+def tab_with(doc, section_type):
+    for tab in doc['tabs']:
+        if any(s['type'] == section_type for s in tab['sections']):
+            return tab
+    raise AssertionError(section_type)
+
+
+def explorer(doc):
+    for tab in doc['tabs']:
+        for sec in tab['sections']:
+            if sec['type'] == 'explorer':
+                return sec
+    raise AssertionError('no explorer')
+
+
+def test_demo_fixture_is_valid():
+    assert mapschema.validate(load_demo()) == []
+
+
+def test_demo_covers_every_kind_and_section_type():
+    doc = load_demo()
+    assert {n['kind'] for n in doc['map']['nodes']} == set(mapschema.NODE_KINDS)
+    used = {s['type'] for t in doc['tabs'] for s in t['sections']}
+    assert used == set(mapschema.SECTION_TYPES)
+
+
+@pytest.mark.parametrize('mutate, needle', [
+    (lambda d: d.update(schema=2), 'schema'),
+    (lambda d: d['tabs'][0]['sections'].append({'type': 'iframe'}), 'unknown section type'),
+    (lambda d: d['map']['flows'][0].update(color='red'), 'color'),
+    (lambda d: d['map']['flows'][0].update(color='var(--f1)'), 'color'),
+    (lambda d: d['map']['edges'][0].update(a='nope'), 'unknown node'),
+    (lambda d: d['map']['findings'][0].update(sev='Severe'), 'sev'),
+    (lambda d: d['map']['findings'][0].update(n=['nope']), 'unknown node'),
+    (lambda d: d['map']['nodes'].append(dict(d['map']['nodes'][0])), 'duplicate id'),
+    (lambda d: d['map']['nodes'][0].update(kind='blob'), 'kind'),
+    (lambda d: d['map']['tour'][0].update(tab='nope'), 'unknown tab'),
+    (lambda d: d['map']['edges'][0].update(sa='x'), 'side'),
+    (lambda d: d['meta'].update(id='Has Space'), 'slug'),
+    (lambda d: d['tabs'][0].update(surprise=1), 'unknown key'),
+    (lambda d: d['map'].update(viewBox=[0, 0, 10]), 'viewBox'),
+    (lambda d: d['map']['tour'][0].update(flow='nope'), 'unknown flow'),
+    (lambda d: d['map']['tour'][0].update(hl=['nope']), 'unknown node'),
+    (lambda d: d['map']['tour'][0].update(prio='P9'), 'prio'),
+    (lambda d: d['map']['nodes'][0].update(x='left'), 'x'),
+    (lambda d: d['map']['flows'][0]['steps'][0].update(tx=5), 'tx'),
+    (lambda d: d['meta'].update(generated='yesterday'), 'generated'),
+    (lambda d: d.pop('tabs'), 'tabs'),
+    (lambda d: d['tabs'].append(dict(d['tabs'][0])), 'duplicate id'),
+])
+def test_invalid_documents_are_rejected(mutate, needle):
+    doc = load_demo()
+    mutate(doc)
+    assert any(needle in e for e in mapschema.validate(doc))
+
+
+def test_errors_carry_a_json_path():
+    doc = load_demo()
+    doc['map']['edges'][0]['a'] = 'nope'
+    assert any(e.startswith('map.edges[0].a: ') for e in mapschema.validate(doc))
+
+
+def test_non_dict_document_is_rejected():
+    assert mapschema.validate([]) != []
+
+
+def test_explorer_rows_must_match_columns():
+    doc = load_demo()
+    view = explorer(doc)['views'][0]
+    view['rows'][0] = ['only one cell']
+    assert any('cells' in e for e in mapschema.validate(doc))
+
+
+def test_explorer_group_view_must_reference_existing_view_and_column():
+    doc = load_demo()
+    group = explorer(doc)['views'][1]
+    group['groupOf'] = 'nope'
+    assert any('unknown view' in e for e in mapschema.validate(doc))
+    doc = load_demo()
+    explorer(doc)['views'][1]['by'] = 'nope'
+    assert any('unknown column' in e for e in mapschema.validate(doc))
+
+
+def test_explorer_status_key_must_be_a_column():
+    doc = load_demo()
+    explorer(doc)['status']['key'] = 'nope'
+    assert any('unknown column' in e for e in mapschema.validate(doc))
+
+
+def test_explorer_tile_view_must_exist():
+    doc = load_demo()
+    explorer(doc)['tiles'][1]['view'] = 'nope'
+    assert any('unknown view' in e for e in mapschema.validate(doc))
+
+
+def test_rows_may_be_null_when_private():
+    doc = load_demo()
+    view = explorer(doc)['views'][0]
+    view['rows'] = None
+    view['private'] = 'people/people'
+    assert mapschema.validate(doc) == []
+
+
+def test_flows_section_needs_a_flows_tab():
+    doc = load_demo()
+    tab_with(doc, 'flows')['mode'] = 'topology'
+    assert any('mode' in e for e in mapschema.validate(doc))
+
+
+def test_findings_section_needs_a_risks_tab():
+    doc = load_demo()
+    tab_with(doc, 'findings')['mode'] = 'topology'
+    assert any('mode' in e for e in mapschema.validate(doc))
+
+
+def test_section_color_must_be_a_token():
+    doc = load_demo()
+    for tab in doc['tabs']:
+        for sec in tab['sections']:
+            if sec['type'] == 'bars':
+                sec['color'] = '#ff0000'
+    assert any('color' in e for e in mapschema.validate(doc))
+
+
+def test_cli_exit_status(tmp_path):
+    script = HERE / 'mapschema.py'
+    good = subprocess.run([sys.executable, '-I', str(script), str(DEMO)],
+                          capture_output=True, text=True)
+    assert good.returncode == 0 and good.stdout == ''
+    doc = load_demo()
+    doc['schema'] = 2
+    bad_file = tmp_path / 'map.json'
+    bad_file.write_text(json.dumps(doc), encoding='utf-8')
+    bad = subprocess.run([sys.executable, '-I', str(script), str(bad_file)],
+                         capture_output=True, text=True)
+    assert bad.returncode == 1 and 'schema' in bad.stdout
+
+
+def test_cli_reports_unreadable_file(tmp_path):
+    script = HERE / 'mapschema.py'
+    missing = subprocess.run([sys.executable, '-I', str(script), str(tmp_path / 'x.json')],
+                             capture_output=True, text=True)
+    assert missing.returncode == 1 and missing.stdout != ''

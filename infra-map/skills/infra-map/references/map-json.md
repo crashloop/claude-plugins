@@ -1,0 +1,112 @@
+# map.json contract (schema 1)
+
+`scripts/mapschema.py` implements this contract. `python3 -I mapschema.py MAP_JSON` prints one
+error per line (`<json path>: <problem>`) and exits 1 if there are any. Unknown keys are
+errors. Cross-references (node, tab, flow and column ids) are checked once the shape is clean.
+
+`text` means a string rendered escaped with two inline marks: `**bold**` and `` `code` ``.
+No HTML, CSS or script is ever accepted.
+
+```
+top      {schema: 1, meta, map, tabs: [tab]}
+meta     {id: slug, title, subtitle, mapLabel, generated: ISO date, sources: [string]}
+map      {viewBox: [x, y, w, h], nodes: [node], edges: [edge], flows: [flow],
+          findings: [finding], tour: [step]}
+node     {id, kind, x, y, w, h,
+          label?, sub?            (region, group)
+          t?, s?: [string]        (every other kind: title and subtitle lines)
+          facts?: [text], src?: text,
+          table?: {title, head: [string], rows: [[string]], note: text},
+          link?: {tab: tab id, label}}
+edge     {a: node id, b: node id, sa, sb, via?: [[x, y]], lb?: string, lp?: [x, y]}
+          sa, sb: "l" | "r" | "t" | "b", optionally followed by ":<coordinate>"
+flow     {id, name, color: token, desc, steps: [edge fields + {tx: text}]}
+finding  {id, sev, p, l?, b?, t, n: [node id], fix: text, src: text}
+step     {t, x: text, view: [x, y, w, h], hl?: [node id], tab?: tab id, flow?: flow id,
+          prio?: priority}
+tab      {id: slug, title, mode?: "topology" | "flows" | "risks", width?: integer,
+          sections: [section]}
+```
+
+A slug is lowercase letters, digits and hyphens, starting with a letter or digit. `generated` is
+`YYYY-MM-DD`. Node, flow, finding and tab ids are unique within their list. `finding.l` and
+`finding.b` are optional short strings; the template defines how they are shown.
+
+## Closed lists
+
+Exported by `mapschema.py` as tuples of strings.
+
+- `NODE_KINDS`: region, group, actor, service, dead, risk, offsite
+- `SEVERITIES`: Critical, High, Medium, Low, Unrated
+- `PRIORITIES`: Urgent, P0, P1, P2, P3
+- `COLOR_TOKENS`: f1, f2, f3, f4, f5, ok, crit, high, med, low, unr, nogo, dead (each maps to
+  the CSS variable of the same name in the template)
+- `SECTION_TYPES`: heading, text, list, legend, tiles, columns, bars, stackbar, meters, note,
+  flows, findings, explorer
+
+## Sections
+
+Every section has `type`; optional keys are marked `?`.
+
+```
+heading   {text: string, level?: 2 | 3}
+text      {text, dim?: boolean}
+list      {items: [text]}
+legend    {items: [{label, swatch: "box"|"dead"|"actor"|"offsite"|"risk"} | {label, color}]}
+tiles     {items: [{value: string, label: string, tone?: "ok"|"soon"|"expired"}]}
+columns   {title, aria, series: [{label, color}], legend?: boolean,
+           data: [{x: string, values: [number], muted?: boolean, tip?: string}],
+           max?: number, height?: number, valueLabels?: boolean, tickEvery?: integer}
+bars      {title, aria, color, max?: number, data: [{label, value: number, color?}]}
+stackbar  {title, aria, parts: [{label, value: number, color}]}
+meters    {items: [{label, percent: number, color, note: text}]}
+note      {text}
+flows     {title, intro: text}                 lists map.flows; needs a tab with mode "flows"
+findings  {title, intro: text, note: text}     lists map.findings; needs mode "risks"
+explorer  see below
+```
+
+## Explorer
+
+```
+explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
+           missing: text, note: text,
+           status?: {key, rule: "expiry", soonDays: integer, label: string,
+                     names: {ok, soon, expired}, legend: {expired, soon}},
+           filters?: [{label, filled: column key}],
+           tiles: [{label, value: string}
+                 | {label, view: view id, count: "rows"|"distinct"|"filled"|"status",
+                    key?: column key, is?: "ok"|"soon"|"expired", tone?}],
+           views: [{id, label, columns: [{key, label, mono?: boolean, mark?: "filled"}],
+                    rows: [[cell]], max?: integer, countBy?: column key}
+                 | {id, label, groupOf: view id, by: column key, sort?: {key, dir: 1 | -1},
+                    columns: [{key, label, agg: "key"|"rows"|"filled"|"status",
+                               of?: column key, is?}]}]}
+```
+
+- A row is an array aligned with its view's `columns`. `cell` is a string, a number or `""`.
+- `status` adds a computed status per row (`ok`, `soon`, `expired`, `none`) from the date in
+  column `key`, worked out when the page opens: expired once the date has passed, soon within
+  `soonDays`. It adds the status chips, row tinting and the `status` counts.
+- A `groupOf` view aggregates another view's filtered rows by column `by`; clicking a group
+  puts its key in the search box and switches to the source view.
+- `countBy` prints one summary line above the table: each distinct value of that column and
+  its count.
+- `tone` of a tile is one of `ok`, `soon`, `expired`.
+- In a data view, `rows` may be `null` only together with `private: "<section id>/<view id>"`,
+  which the build writes (see Private data).
+
+## Storage and links
+
+- Storage keys are `infra-map:<meta.id>:theme`, `:panel` and `:colw`.
+- Hash links: `#<tab id>`, `#flows=<flow id>`, `#tour=<n>`.
+
+## Private data
+
+When a section has `sensitive: true`, the build moves every `rows` array of its views out of
+the page: the view keeps `"rows": null` and gains `"private": "<section id>/<view id>"`.
+Unless embedding is requested, the rows go to `map-private.js` beside the page as
+`window.INFRA_MAP_PRIVATE = {"build": "<id>", "rows": {"<key>": [[...]]}};` and the page loads
+it with a plain script tag. `<id>` is the first 12 hex digits of the SHA-256 of the canonical
+JSON of the whole document; the page data carries the same `build` value and the template
+ignores a private file whose id differs.

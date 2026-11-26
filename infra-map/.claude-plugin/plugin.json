@@ -1,0 +1,9 @@
+{
+  "name": "infra-map",
+  "version": "0.1.0",
+  "description": "Renders an interactive infrastructure map page (topology, data flows, risks, tables and charts) from one map.json, with sensitive table rows kept out of the page.",
+  "author": {
+    "name": "cgiovanni"
+  },
+  "keywords": ["infrastructure", "diagram", "network-map", "risk-register", "html-report"]
+}
