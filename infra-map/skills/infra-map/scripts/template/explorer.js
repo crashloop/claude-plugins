@@ -8,7 +8,7 @@
   const priv = window.INFRA_MAP_PRIVATE;
   // A private file from another build is ignored, as if it were missing.
   const privRows = priv && priv.build === MAP.build && priv.rows ? priv.rows : {};
-  const EX = {};
+  const EX = new Map();
   // Stored widths may be tampered with: keep plain objects of positive finite numbers only.
   const plain = v => !!v && typeof v === 'object' && !Array.isArray(v);
   const colw = Object.create(null);
@@ -16,8 +16,8 @@
     const raw = JSON.parse(readStore('colw', '{}'));
     for (const [slot, ws] of Object.entries(plain(raw) ? raw : {})) {
       if (!plain(ws)) continue;
-      colw[slot] = Object.fromEntries(Object.entries(ws)
-        .filter(([, w]) => Number.isFinite(w) && w > 0));
+      colw[slot] = Object.assign(Object.create(null), Object.fromEntries(Object.entries(ws)
+        .filter(([, w]) => Number.isFinite(w) && w > 0)));
     }
   } catch (e) { /* bad JSON */ }
   const saveColw = () => writeStore('colw', JSON.stringify(colw));
@@ -47,20 +47,22 @@
   }
   // State per explorer, made on first render; statuses use the clock at that moment.
   function stateOf(sec) {
-    if (EX[sec.id]) return EX[sec.id];
-    const now = Date.now(), data = {};
+    if (EX.has(sec.id)) return EX.get(sec.id);
+    const now = Date.now(), data = new Map();
     let missing = false;
     for (const v of sec.views) {
       if (v.groupOf) continue;
       const rows = rowsOf(v);
-      if (rows) data[v.id] = prepare(sec, v, rows, now);
+      if (rows) data.set(v.id, prepare(sec, v, rows, now));
       else missing = true;
     }
-    const views = Object.fromEntries(sec.views.map(v => [v.id, v]));
-    const sort = Object.fromEntries(sec.views.map(v =>
+    const views = new Map(sec.views.map(v => [v.id, v]));
+    const sort = new Map(sec.views.map(v =>
       [v.id, {k: v.sort?.key ?? null, d: v.sort?.dir ?? 1}]));
-    return (EX[sec.id] = {sec, views, data, missing, sort, q: '', status: 'all',
-      filters: (sec.filters || []).map(() => false), view: sec.views[0].id});
+    const st = {sec, views, data, missing, sort, q: '', status: 'all',
+      filters: (sec.filters || []).map(() => false), view: sec.views[0].id};
+    EX.set(sec.id, st);
+    return st;
   }
 
   // Status and filters skip a view that lacks their column.
@@ -86,7 +88,7 @@
   const plural = (n, word) => n === 1 ? word.replace(/s$/, '') : word;
 
   function th(st, v, c) {
-    const id = esc(st.sec.id), key = esc(c.key), so = st.sort[v.id], on = so.k === c.key;
+    const id = esc(st.sec.id), key = esc(c.key), so = st.sort.get(v.id), on = so.k === c.key;
     const w = colw[`${st.sec.id}/${v.id}`]?.[c.key];
     const width = Number.isFinite(w) && w > 0 ? ` style="width:${w}px"` : '';
     const arrow = on ? (so.d > 0 ? ' ▲' : ' ▼') : '';
@@ -99,7 +101,7 @@
     shown(v).map(c => th(st, v, c)).join('') + '</tr></thead><tbody>';
 
   function dataList(st, v) {
-    const P = st.data[v.id], id = esc(st.sec.id), rows = filtered(st, P), n = rows.length;
+    const P = st.data.get(v.id), id = esc(st.sec.id), rows = filtered(st, P), n = rows.length;
     const max = v.max ?? Infinity, more = n > max ? `, first ${max} shown` : '';
     let line;
     if (v.countBy) {
@@ -109,7 +111,7 @@
       line = [...cnt].map(([k, c]) => `${esc(k)}: ${c}`).join(' · ');
     } else line = `${n} match${n === 1 ? '' : 'es'}${more}`;
     const get = (it, k) => it.cells[P.col.get(k)], names = st.sec.status?.names || {};
-    const body = sortBy(rows.slice(), get, st.sort[v.id]).slice(0, max).map(it => {
+    const body = sortBy(rows.slice(), get, st.sort.get(v.id)).slice(0, max).map(it => {
       const tr = it.status ? ` class="lic-${it.status}" data-status="${it.status}"` : '';
       return `<tr${tr} data-testid="${id}-row">` + shown(v).map(c => {
         const i = P.col.get(c.key), cell = it.cells[i];
@@ -123,7 +125,7 @@
   }
 
   function groupList(st, v) {
-    const P = st.data[v.groupOf], src = st.views[v.groupOf], id = esc(st.sec.id);
+    const P = st.data.get(v.groupOf), src = st.views.get(v.groupOf), id = esc(st.sec.id);
     const bi = P.col.get(v.by), groups = new Map();
     for (const it of filtered(st, P)) {
       const k = it.cells[bi];
@@ -142,7 +144,7 @@
     const list = [...groups].map(([key, items]) => ({key,
       vals: Object.fromEntries(v.columns.map(c => [c.key, agg(c, key, items)]))}))
       .sort((a, b) => String(a.key).localeCompare(String(b.key)));
-    sortBy(list, (g, k) => g.vals[k], st.sort[v.id]);
+    sortBy(list, (g, k) => g.vals[k], st.sort.get(v.id));
     const n = list.length;
     const line = `${n} ${plural(n, v.label.toLowerCase())}; click one to list its ` +
       src.label.toLowerCase();
@@ -157,15 +159,15 @@
   }
 
   function renderList(exId) {
-    const st = EX[exId], box = panel.querySelector(`[data-ex-list="${CSS.escape(exId)}"]`);
+    const st = EX.get(exId), box = panel.querySelector(`[data-ex-list="${CSS.escape(exId)}"]`);
     if (!st || !box) return;
-    const v = st.views[st.view];
+    const v = st.views.get(st.view);
     box.innerHTML = v.groupOf ? groupList(st, v) : dataList(st, v);
   }
 
   function tileValue(st, t) {
     if (!('view' in t)) return esc(t.value);
-    const v = st.views[t.view], P = st.data[v.groupOf || v.id], items = P.items;
+    const v = st.views.get(t.view), P = st.data.get(v.groupOf || v.id), items = P.items;
     const i = P.col.get(t.key);
     let n;
     if (t.count === 'rows') n = v.groupOf ? new Set(items.map(it => it.cells[P.col.get(v.by)]))
@@ -206,12 +208,13 @@
       `data-testid="${id}-view-${esc(v.id)}">${esc(v.label)}</button>`).join('') + '</div>';
     return h + `<div data-ex-list="${id}"></div><p class="src">${rich(s.note)}</p>`;
   };
-  AFTER.explorer = s => { if (!EX[s.id]?.missing) renderList(s.id) };
+  AFTER.explorer = s => { if (!EX.get(s.id)?.missing) renderList(s.id) };
 
   /* events, delegated from the side panel */
   const listOf = el => el.closest('[data-ex-list]')?.dataset.exList;
   function sortClick(exId, el) {
-    const st = EX[exId], v = st.views[st.view], so = st.sort[v.id], k = el.dataset.sort;
+    const st = EX.get(exId), v = st.views.get(st.view), so = st.sort.get(v.id);
+    const k = el.dataset.sort;
     const col = v.columns.find(c => c.key === k);
     if (so.k === k) so.d = -so.d;
     else { so.k = k; so.d = NUMERIC_AGG.includes(col?.agg) ? -1 : 1 }
@@ -222,14 +225,14 @@
   let colDrag = null, noClick = {k: null, until: 0};
   panel.addEventListener('input', e => {
     const t = e.target;
-    if (t.dataset.exSearch === undefined || !EX[t.dataset.ex]) return;
-    EX[t.dataset.ex].q = t.value;
+    if (t.dataset.exSearch === undefined || !EX.get(t.dataset.ex)) return;
+    EX.get(t.dataset.ex).q = t.value;
     renderList(t.dataset.ex);
   });
   panel.addEventListener('change', e => {
     const t = e.target;
-    if (t.dataset.exFilter === undefined || !EX[t.dataset.ex]) return;
-    EX[t.dataset.ex].filters[+t.dataset.exFilter] = t.checked;
+    if (t.dataset.exFilter === undefined || !EX.get(t.dataset.ex)) return;
+    EX.get(t.dataset.ex).filters[+t.dataset.exFilter] = t.checked;
     renderList(t.dataset.ex);
   });
   panel.addEventListener('click', e => {
@@ -240,17 +243,17 @@
       return;
     }
     const b = e.target.closest('[data-ex-status], [data-ex-view]');
-    const st = b ? EX[b.dataset.ex] : null;
+    const st = b ? EX.get(b.dataset.ex) : null;
     if (st) {
       if (b.dataset.exStatus) st.status = b.dataset.exStatus;
       else st.view = b.dataset.exView;
       renderPanel();
       return;
     }
-    const g = e.target.closest('[data-ex-group]'), gst = g && EX[listOf(g)];
+    const g = e.target.closest('[data-ex-group]'), gst = g && EX.get(listOf(g));
     if (gst) {
       gst.q = g.dataset.exGroup;
-      gst.view = gst.views[gst.view].groupOf;
+      gst.view = gst.views.get(gst.view).groupOf;
       renderPanel();
     }
   });
@@ -263,7 +266,7 @@
     if (!exId) return;
     e.preventDefault();
     e.stopPropagation();
-    const st = EX[exId], cell = g.parentElement;
+    const st = EX.get(exId), cell = g.parentElement;
     colDrag = {g, th: cell, k: g.dataset.grip, x: e.clientX, w: cell.offsetWidth,
       slot: `${exId}/${st.view}`};
     g.classList.add('drag');
@@ -273,7 +276,7 @@
     if (!colDrag) return;
     const w = Math.max(60, Math.round(colDrag.w + e.clientX - colDrag.x));
     colDrag.th.style.width = w + 'px';
-    (colw[colDrag.slot] ||= {})[colDrag.k] = w;
+    (colw[colDrag.slot] ||= Object.create(null))[colDrag.k] = w;
   });
   panel.addEventListener('pointerup', () => {
     if (!colDrag) return;
@@ -285,7 +288,7 @@
   panel.addEventListener('dblclick', e => {
     const g = e.target.closest('.grip'), exId = g && listOf(g);
     if (!exId) return;
-    delete colw[`${exId}/${EX[exId].view}`]?.[g.dataset.grip];
+    delete colw[`${exId}/${EX.get(exId).view}`]?.[g.dataset.grip];
     saveColw();
     renderList(exId);
   });

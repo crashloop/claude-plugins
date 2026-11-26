@@ -39,6 +39,23 @@ export function sparse() {
   return doc;
 }
 
+/**
+ * The demo with ids that name Object.prototype keys: node `__proto__` (was web), flow, tab,
+ * explorer and view `constructor` (were login and people), a region `constructor`, a finding
+ * `__proto__`, and a tab whose id is `tour`.
+ * @return {object} The document.
+ */
+export function protoIds() {
+  const text = JSON.stringify(demo()).replaceAll('"web"', '"__proto__"')
+    .replaceAll('"login"', '"constructor"').replaceAll('"people"', '"constructor"');
+  const doc = JSON.parse(text);
+  doc.map.nodes.push({id: 'constructor', kind: 'region', x: 900, y: 500, w: 80, h: 60,
+    label: 'R'});
+  doc.map.findings.find(f => f.id === 'f4').id = '__proto__';
+  doc.tabs.push({id: 'tour', title: 'Tour tab', sections: [{type: 'text', text: 'Tour tab'}]});
+  return doc;
+}
+
 /** @return {object} A 2000 by 700 map with one 80-character node title. */
 export function wide() {
   const doc = demo();
