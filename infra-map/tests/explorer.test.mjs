@@ -180,9 +180,7 @@ test('at most `max` rows are drawn and the count line says so', async () => {
   const {page, errors, ctx} = await open(buildPage(doc) + '#people');
   try {
     assert.equal(await rows(page).count(), 200);
-    assert.match(await countLine(page), /, first 200 shown$/);
-    await id(page, `${EX}-search`).fill('team-03');
-    assert.doesNotMatch(await countLine(page), /shown/, '125 rows fit');
+    assert.doesNotMatch(await countLine(page), /shown/, 'a countBy line keeps to its counts');
     assert.deepEqual(errors, []);
   } finally {
     await ctx.close();
@@ -197,6 +195,28 @@ test('at most `max` rows are drawn and the count line says so', async () => {
     assert.deepEqual(plain.errors, []);
   } finally {
     await plain.ctx.close();
+  }
+});
+
+test('a hidden column is not drawn or searched but countBy counts it', async () => {
+  const doc = demo(), view = peopleView(doc);
+  view.columns.push({key: 'kind', label: 'Kind', hidden: true});
+  view.rows.forEach((r, i) => r.push(i % 2 ? 'kind-odd' : 'kind-even'));
+  view.countBy = 'kind';
+  const {page, errors, ctx} = await open(buildPage(doc) + '#people');
+  try {
+    assert.equal(await id(page, `${EX}-th-kind`).count(), 0);
+    assert.equal(await page.locator('aside th[data-sort]').count(), 5);
+    assert.equal(await rows(page).first().locator('td').count(), 5);
+    assert.doesNotMatch(await rows(page).allInnerTexts().then(t => t.join()), /kind-/);
+    assert.equal(await countLine(page), 'kind-even: 750 · kind-odd: 750');
+    await id(page, `${EX}-search`).fill('kind-odd');
+    assert.equal(await rows(page).count(), 0, 'hidden cells are not searched');
+    await id(page, `${EX}-search`).fill('Person 0003');
+    assert.match(await countLine(page), /^kind-odd: 1$/);
+    assert.deepEqual(errors, []);
+  } finally {
+    await ctx.close();
   }
 });
 

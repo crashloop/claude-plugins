@@ -77,7 +77,7 @@ LEGEND_ITEM = ('oneof', lambda v: 'color' if 'color' in v else 'swatch', {
     'color': _obj({'label': 'str', 'color': 'color'})})
 STATUS_REF = ('enum', TONES)
 VIEW_COLUMN = _obj({'key': 'str', 'label': 'str', 'mono?': 'bool',
-                    'mark?': ('enum', ('filled',))})
+                    'mark?': ('enum', ('filled',)), 'hidden?': 'bool'})
 GROUP_COLUMN = _obj({'key': 'str', 'label': 'str',
                      'agg': ('enum', ('key', 'rows', 'filled', 'status')),
                      'of?': 'str', 'is?': STATUS_REF})
@@ -389,6 +389,8 @@ def _column(key, view, path, errs):
 
 
 def _check_data_view(v, explorer_id, path, errs):
+    if all(c.get('hidden') is True for c in v['columns']):
+        errs.append(f'{path}.columns: every column is hidden')
     rows = v['rows']
     if rows is None:
         if v.get('private') != f'{explorer_id}/{v["id"]}':

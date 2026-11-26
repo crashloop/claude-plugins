@@ -109,6 +109,29 @@ def test_status_and_filters_may_skip_views_without_the_key():
     assert mapschema.validate(doc) == []
 
 
+def test_hidden_column_may_be_counted_filtered_and_statused():
+    doc = load_demo()
+    ex = explorer(doc)
+    cols = ex['views'][0]['columns']
+    for key in ('team', 'email', 'expires'):
+        next(c for c in cols if c['key'] == key)['hidden'] = True
+    assert mapschema.validate(doc) == []
+
+
+def test_hidden_must_be_a_boolean():
+    doc = load_demo()
+    explorer(doc)['views'][0]['columns'][0]['hidden'] = 'yes'
+    assert any('columns[0].hidden' in e for e in mapschema.validate(doc))
+
+
+def test_a_view_keeps_one_visible_column():
+    doc = load_demo()
+    for col in explorer(doc)['views'][0]['columns']:
+        col['hidden'] = True
+    assert any('views[0].columns: every column is hidden' in e
+               for e in mapschema.validate(doc))
+
+
 def test_explorer_tile_view_must_exist():
     doc = load_demo()
     explorer(doc)['tiles'][1]['view'] = 'nope'

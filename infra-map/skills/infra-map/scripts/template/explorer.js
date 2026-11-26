@@ -26,11 +26,13 @@
     const r = view.private && Object.hasOwn(privRows, view.private) && privRows[view.private];
     return Array.isArray(r) ? r : null;
   }
-  // A data view's rows with their lower-cased search text and computed status.
+  const shown = v => v.columns.filter(c => !c.hidden);
+  // A data view's rows with the lower-cased search text of their shown cells, and status.
   function prepare(sec, view, rows, now) {
     const col = new Map(view.columns.map((c, i) => [c.key, i]));
     const si = sec.status ? col.get(sec.status.key) : undefined;
-    const items = rows.map(cells => ({cells, text: cells.map(c => String(c).toLowerCase()),
+    const seen = shown(view).map(c => col.get(c.key));
+    const items = rows.map(cells => ({cells, text: seen.map(i => String(cells[i]).toLowerCase()),
       status: si === undefined ? null : statusOf(cells[si], sec.status.soonDays, now)}));
     return {view, col, si, items};
   }
@@ -85,7 +87,7 @@
       `data-grip="${key}" aria-hidden="true" data-testid="${id}-grip-${key}"></span></th>`;
   }
   const head = (st, v) => '<table class="pl rs"><thead><tr>' +
-    v.columns.map(c => th(st, v, c)).join('') + '</tr></thead><tbody>';
+    shown(v).map(c => th(st, v, c)).join('') + '</tr></thead><tbody>';
 
   function dataList(st, v) {
     const P = st.data[v.id], id = esc(st.sec.id), rows = filtered(st, P), n = rows.length;
@@ -94,14 +96,16 @@
     if (v.countBy) {
       const ci = P.col.get(v.countBy), cnt = new Map();
       for (const it of rows) cnt.set(it.cells[ci], (cnt.get(it.cells[ci]) || 0) + 1);
-      line = [...cnt].map(([k, c]) => `${esc(k)}: ${c}`).join(' · ') + (n ? more : '');
+      // As on the legacy page, the countBy line does not mention the cut.
+      line = [...cnt].map(([k, c]) => `${esc(k)}: ${c}`).join(' · ');
     } else line = `${n} match${n === 1 ? '' : 'es'}${more}`;
     const get = (it, k) => it.cells[P.col.get(k)], names = st.sec.status?.names || {};
     const body = sortBy(rows.slice(), get, st.sort[v.id]).slice(0, max).map(it => {
       const tr = it.status ? ` class="lic-${it.status}" data-status="${it.status}"` : '';
-      return `<tr${tr} data-testid="${id}-row">` + v.columns.map((c, i) => {
-        const cell = it.cells[i], cls = [c.mono && 'mono', c.mark === 'filled' && filled(cell) &&
-          'on', i === P.si && `d-${it.status}`].filter(Boolean).join(' ');
+      return `<tr${tr} data-testid="${id}-row">` + shown(v).map(c => {
+        const i = P.col.get(c.key), cell = it.cells[i];
+        const cls = [c.mono && 'mono', c.mark === 'filled' && filled(cell) && 'on',
+          i === P.si && `d-${it.status}`].filter(Boolean).join(' ');
         const tip = i === P.si && names[it.status] ? ` title="${esc(names[it.status])}"` : '';
         return `<td${cls ? ` class="${cls}"` : ''}${tip}>${esc(cell)}</td>`;
       }).join('') + '</tr>';
