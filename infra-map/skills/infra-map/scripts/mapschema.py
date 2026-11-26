@@ -4,6 +4,7 @@ Run as `python3 -I mapschema.py MAP_JSON`: prints one error per line, exit statu
 The shape is a spec table (below); cross-references are checked once the shape is clean.
 """
 import json
+import math
 import re
 import sys
 from datetime import date
@@ -127,7 +128,9 @@ assert set(SECTIONS) == set(SECTION_TYPES)
 
 
 def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    return math.isfinite(v)
 
 
 def _is_date(v):
@@ -165,7 +168,7 @@ def _join(path, key):
 
 def _show(v):
     text = repr(v)
-    return text if len(text) <= 40 else text[:37] + '...'
+    return text if len(text) <= 40 else text[:40] + ' (truncated)'
 
 
 def _check(v, spec, path, errs):
@@ -177,7 +180,7 @@ def _check(v, spec, path, errs):
         return
     kind = spec[0]
     if kind == 'enum':
-        if v not in spec[1] or isinstance(v, bool):
+        if type(v) not in {type(x) for x in spec[1]} or v not in spec[1]:
             errs.append(f'{here}: invalid value {_show(v)}, expected one of {list(spec[1])}')
     elif kind == 'null':
         if v is not None:
@@ -245,6 +248,16 @@ def _dupes(items, key, path, label, errs):
         seen.add(value)
 
 
+def _check_sizes(doc, errs):
+    box = doc['map']['viewBox']
+    if box[2] <= 0 or box[3] <= 0:
+        errs.append('map.viewBox: width and height must be greater than 0')
+    for i, n in enumerate(doc['map']['nodes']):
+        for key in ('w', 'h'):
+            if n[key] <= 0:
+                errs.append(f'map.nodes[{i}].{key}: must be greater than 0')
+
+
 def _check_refs(doc, errs):
     nodes, flows = doc['map']['nodes'], doc['map']['flows']
     tabs = doc['tabs']
@@ -252,6 +265,7 @@ def _check_refs(doc, errs):
     _dupes(flows, 'id', 'map.flows', 'flows', errs)
     _dupes(doc['map']['findings'], 'id', 'map.findings', 'findings', errs)
     _dupes(tabs, 'id', 'tabs', 'tabs', errs)
+    _check_sizes(doc, errs)
     node_ids = {n['id'] for n in nodes}
     flow_ids = {f['id'] for f in flows}
     tab_ids = {t['id'] for t in tabs}
@@ -284,9 +298,16 @@ def _check_refs(doc, errs):
             tab(s['tab'], f'map.tour[{i}].tab')
         if 'flow' in s and s['flow'] not in flow_ids:
             errs.append(f'map.tour[{i}].flow: unknown flow {s["flow"]!r}')
+    seen = {}
     for i, t in enumerate(tabs):
         for j, s in enumerate(t['sections']):
-            _check_section_refs(s, t, f'tabs[{i}].sections[{j}]', errs)
+            path = f'tabs[{i}].sections[{j}]'
+            if s['type'] == 'explorer':
+                if s['id'] in seen:
+                    errs.append(f'{path}.id: duplicate id {s["id"]!r} in explorer sections '
+                                f'(first at {seen[s["id"]]})')
+                seen.setdefault(s['id'], path)
+            _check_section_refs(s, t, path, errs)
 
 
 def _check_section_refs(sec, tab, path, errs):

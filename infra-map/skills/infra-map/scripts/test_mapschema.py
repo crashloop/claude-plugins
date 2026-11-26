@@ -66,6 +66,13 @@ def test_demo_covers_every_kind_and_section_type():
     (lambda d: d['meta'].update(generated='yesterday'), 'generated'),
     (lambda d: d.pop('tabs'), 'tabs'),
     (lambda d: d['tabs'].append(dict(d['tabs'][0])), 'duplicate id'),
+    (lambda d: d.update(schema=1.0), 'schema'),
+    (lambda d: d.update(schema=True), 'schema'),
+    (lambda d: d['map'].update(viewBox=[0, 0, 0, -5]), 'viewBox'),
+    (lambda d: d['map']['nodes'][0].update(w=float('nan')), 'w'),
+    (lambda d: d['map']['nodes'][0].update(h=0), 'h'),
+    (lambda d: d['map']['nodes'][0].update(x=float('inf')), 'x'),
+    (lambda d: d['map']['viewBox'].__setitem__(0, float('nan')), 'viewBox'),
 ])
 def test_invalid_documents_are_rejected(mutate, needle):
     doc = load_demo()
@@ -160,3 +167,17 @@ def test_cli_reports_unreadable_file(tmp_path):
     missing = subprocess.run([sys.executable, '-I', str(script), str(tmp_path / 'x.json')],
                              capture_output=True, text=True)
     assert missing.returncode == 1 and missing.stdout != ''
+
+
+def test_explorer_ids_must_be_unique_across_tabs():
+    doc = load_demo()
+    second = copy.deepcopy(explorer(doc))
+    doc['tabs'][0]['sections'].append(second)
+    assert any('duplicate id' in e and 'explorer' in e for e in mapschema.validate(doc))
+
+
+def test_long_values_are_cut_without_an_ellipsis():
+    doc = load_demo()
+    doc['meta']['id'] = 'X' * 200
+    errors = mapschema.validate(doc)
+    assert errors and not any('...' in e for e in errors)
