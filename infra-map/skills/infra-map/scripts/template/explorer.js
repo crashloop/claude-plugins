@@ -101,13 +101,13 @@
 
   function dataList(st, v) {
     const P = st.data.get(v.id), id = esc(st.sec.id), rows = filtered(st, P), n = rows.length;
-    const max = v.max ?? Infinity, more = n > max ? `, first ${max} shown` : '';
+    const max = v.max ?? Infinity;
+    const more = n > max && v.maxNote !== false ? `, first ${max} shown` : '';
     let line;
     if (v.countBy) {
       const ci = P.col.get(v.countBy), cnt = new Map();
       for (const it of rows) cnt.set(it.cells[ci], (cnt.get(it.cells[ci]) || 0) + 1);
-      // As on the legacy page, the countBy line does not mention the cut.
-      line = [...cnt].map(([k, c]) => `${esc(k)}: ${c}`).join(' · ');
+      line = [...cnt].map(([k, c]) => `${esc(k)}: ${c}`).join(' · ') + more;
     } else line = `${n} match${n === 1 ? '' : 'es'}${more}`;
     const get = (it, k) => it.cells[P.col.get(k)], names = st.sec.status?.names || {};
     const body = sortBy(rows.slice(), get, st.sort.get(v.id)).slice(0, max).map(it => {

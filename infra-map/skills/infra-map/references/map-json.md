@@ -110,7 +110,7 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
                     key?: column key, is?: "ok"|"soon"|"expired", tone?}],
            views: [{id, label, columns: [{key, label, mono?: boolean, mark?: "filled",
                                           hidden?: boolean}],
-                    rows: [[cell]], max?: integer, countBy?: column key}
+                    rows: [[cell]], max?: integer, maxNote?: boolean, countBy?: column key}
                  | {id, label, groupOf: view id, by: column key, sort?: {key, dir: 1 | -1},
                     columns: [{key, label, agg: "key"|"rows"|"filled"|"status",
                                of?: column key, is?}]}]}
@@ -131,9 +131,10 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
 - How the template shows an explorer:
   - Search matches any cell of a row, ignoring case. Cells render as plain text, without the
     inline marks.
-  - Above a data view's table, a line says `N matches`, followed by `, first <max> shown`
-    when more rows match than `max`; a `countBy` view shows its counts line instead, with
-    no such note. Without `max`, every row is drawn.
+  - Above a data view's table, a line says `N matches`; a `countBy` view shows its counts
+    line instead. Either is followed by `, first <max> shown` when more rows match than
+    `max`. `maxNote: false` (default true) drops that note, for a page that must match one
+    without it; the table is still cut. Without `max`, every row is drawn.
   - Above a `groupOf` view's table: `N <label>; click one to list its <source label>`, both
     labels lower-cased, the final `s` of the first dropped when N is 1.
   - A header click sorts ascending; `rows`, `filled` and `status` columns start descending.

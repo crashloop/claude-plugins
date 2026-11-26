@@ -299,3 +299,11 @@ def test_edge_values_that_render_correctly_are_accepted(mutate):
     doc = load_demo()
     mutate(doc)
     assert mapschema.validate(doc) == []
+
+
+@pytest.mark.parametrize('value, ok', [(False, True), (True, True), ('no', False), (0, False)])
+def test_max_note_is_a_boolean(value, ok):
+    doc = load_demo()
+    explorer(doc)['views'][0]['maxNote'] = value
+    errors = mapschema.validate(doc)
+    assert (errors == []) if ok else any('views[0].maxNote' in e for e in errors), errors
