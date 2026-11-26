@@ -105,7 +105,8 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
            tiles: [{label, value: string}
                  | {label, view: view id, count: "rows"|"distinct"|"filled"|"status",
                     key?: column key, is?: "ok"|"soon"|"expired", tone?}],
-           views: [{id, label, columns: [{key, label, mono?: boolean, mark?: "filled"}],
+           views: [{id, label, columns: [{key, label, mono?: boolean, mark?: "filled",
+                                          hidden?: boolean}],
                     rows: [[cell]], max?: integer, countBy?: column key}
                  | {id, label, groupOf: view id, by: column key, sort?: {key, dir: 1 | -1},
                     columns: [{key, label, agg: "key"|"rows"|"filled"|"status",
@@ -113,6 +114,8 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
 ```
 
 - A row is an array aligned with its view's `columns`. `cell` is a string, a number or `""`.
+- A `hidden` column is not drawn and is left out of search and sort, but `countBy`,
+  `filters[].filled` and `status.key` may name it; a data view keeps one visible column.
 - `status` adds a computed status per row (`ok`, `soon`, `expired`, `none`) from the date in
   column `key`, worked out when the page opens: expired once the date has passed, soon within
   `soonDays`. It adds the status chips, row tinting and the `status` counts.
@@ -125,8 +128,9 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
 - How the template shows an explorer:
   - Search matches any cell of a row, ignoring case. Cells render as plain text, without the
     inline marks.
-  - Above a data view's table, a line says `N matches` (or the `countBy` line), followed by
-    `, first <max> shown` when more rows match than `max`. Without `max`, every row is drawn.
+  - Above a data view's table, a line says `N matches`, followed by `, first <max> shown`
+    when more rows match than `max`; a `countBy` view shows its counts line instead, with
+    no such note. Without `max`, every row is drawn.
   - Above a `groupOf` view's table: `N <label>; click one to list its <source label>`, both
     labels lower-cased, the final `s` of the first dropped when N is 1.
   - A header click sorts ascending; `rows`, `filled` and `status` columns start descending.
