@@ -28,9 +28,11 @@ tab      {id: slug, title, mode?: "topology" | "flows" | "risks", width?: intege
           sections: [section]}
 ```
 
-A slug is lowercase letters, digits and hyphens, starting with a letter or digit. `generated` is
-`YYYY-MM-DD`. Node, flow, finding and tab ids are unique within their list. `finding.l` and
-`finding.b` are optional short strings; the template defines how they are shown.
+A slug is lowercase letters, digits and hyphens, starting with a letter or digit.
+`generated` is `YYYY-MM-DD`. Node, flow, finding and tab ids are unique within their list.
+Explorer section ids are unique across all tabs. `viewBox` and node `w` and `h` must be
+greater than 0; numbers must be finite. `finding.l` and `finding.b` are optional short
+strings; the template defines how they are shown.
 
 ## Closed lists
 
@@ -106,7 +108,8 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
 When a section has `sensitive: true`, the build moves every `rows` array of its views out of
 the page: the view keeps `"rows": null` and gains `"private": "<section id>/<view id>"`.
 Unless embedding is requested, the rows go to `map-private.js` beside the page as
-`window.INFRA_MAP_PRIVATE = {"build": "<id>", "rows": {"<key>": [[...]]}};` and the page loads
-it with a plain script tag. `<id>` is the first 12 hex digits of the SHA-256 of the canonical
+`window.INFRA_MAP_PRIVATE = {"build": "<id>", "rows": {"<key>": <rows array>}};` where
+`<key>` is `<section id>/<view id>`, for example `people/people`; the page loads it with a plain
+script tag. `<id>` is the first 12 hex digits of the SHA-256 of the canonical
 JSON of the whole document; the page data carries the same `build` value and the template
 ignores a private file whose id differs.
