@@ -43,13 +43,14 @@ test('demo renders every tab without console errors', async () => {
     for (const tab of doc.tabs) {
       await id(page, 'tab-' + tab.id).click();
       assert.equal(await pressed(page, 'tab-' + tab.id), 'true');
-      assert.ok((await page.locator('aside').innerText()).trim().length > 0, tab.id);
+      const text = await page.locator('aside').innerText();
+      assert.ok(text.trim().length > 0, tab.id);
+      assert.doesNotMatch(text, /Unsupported section/, tab.id);
     }
+    assert.ok(await page.getByTestId('people-row').count() > 0, 'explorer rows load');
     await id(page, 'tab-map').click();
     assert.equal(await page.locator('aside h2').first().innerText(), 'Overview');
     assert.equal(await page.locator('aside b').first().innerText(), 'synthetic');
-    await id(page, 'tab-charts').click();
-    assert.doesNotMatch(await page.locator('aside').innerText(), /Unsupported section/);
     await id(page, 'tab-flows').click();
     assert.equal(await page.locator('.flowbtn').count(), doc.map.flows.length);
     assert.equal(await pressed(page, 'flow-login'), 'true');

@@ -50,12 +50,18 @@ export function wide() {
 /**
  * Writes `doc` to a new temp folder and builds map.html there.
  * @param {object} doc A map.json document.
+ * @param {string[]} flags Extra build.py flags, such as '--embed-private'.
  * @return {string} The file URL of the built page.
  */
-export function buildPage(doc) {
+export function buildPage(doc, flags = []) {
   const dir = mkdtempSync(path.join(tmpdir(), 'infra-map-'));
   const src = path.join(dir, 'map.json');
   writeFileSync(src, JSON.stringify(doc));
-  execFileSync('python3', ['-I', BUILD, src], {stdio: 'pipe'});
+  execFileSync('python3', ['-I', BUILD, src, ...flags], {stdio: 'pipe'});
   return pathToFileURL(path.join(dir, 'map.html')).href;
+}
+
+/** @return {object} The explorer section of `doc` (the demo has one). */
+export function explorerOf(doc) {
+  return doc.tabs.flatMap(t => t.sections).find(s => s.type === 'explorer');
 }
