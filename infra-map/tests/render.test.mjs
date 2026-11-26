@@ -237,6 +237,52 @@ test('theme and panel width survive a reload under infra-map:<id>: keys', async 
   }
 });
 
+test('tampered panel storage is ignored and the panel still resizes', async () => {
+  const url = buildPage(demo()) + '#people';
+  const bad = ['{"widths": null}', '{"widths": "x"}', '{"widths": 5}', '{"widths": [1]}',
+    '{"widths": {"400": "wide", "640": -3}}', '{"collapsed": "yes"}', '5', 'null', '"x"', '[]',
+    '{not json'];
+  for (const raw of bad) {
+    const ctx = await browser.newContext({viewport: VIEWPORT});
+    await ctx.addInitScript(`localStorage.setItem('infra-map:demo:panel', ${JSON.stringify(raw)})`);
+    const {page, errors} = await open(url, ctx);
+    const width = () => page.locator('aside').evaluate(el => el.offsetWidth);
+    try {
+      assert.equal(await pressed(page, 'tab-people'), 'true', raw);
+      assert.ok(await id(page, 'people-row').count() > 0, raw);
+      assert.equal(await page.locator('aside').isVisible(), true, raw);
+      const before = await width();
+      await id(page, 'panel-resizer').focus();
+      await page.keyboard.press('ArrowLeft');
+      assert.equal(await width(), before + 24, raw);
+      await id(page, 'panel-resizer').dblclick();
+      assert.equal(await width(), before, raw);
+      assert.deepEqual(errors, [], raw);
+    } finally {
+      await ctx.close();
+    }
+  }
+});
+
+test('a finding with no boxes can be clicked', async () => {
+  const doc = demo();
+  doc.map.findings.find(f => f.id === 'f1').n = [];
+  const {page, errors, ctx} = await open(buildPage(doc) + '#risks');
+  try {
+    const svg = page.locator('svg#map'), home = await svg.getAttribute('viewBox');
+    await id(page, 'finding-f1').click();
+    await page.waitForTimeout(800);
+    assert.equal(await svg.getAttribute('viewBox'), home);
+    assert.equal(await page.locator('svg#map .node.hl').count(), 0);
+    await id(page, 'finding-f2').click();
+    await page.waitForTimeout(800);
+    assert.notEqual(await svg.getAttribute('viewBox'), home, 'other findings still zoom');
+    assert.deepEqual(errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
 // Opens the demo, or `doc`, on its charts tab.
 async function charts(doc = demo()) {
   const opened = await open(buildPage(doc));
