@@ -61,6 +61,12 @@ test('demo renders every tab without console errors', async () => {
     await id(page, 'node-web').click();
     assert.equal(await page.locator('aside .card h2').first().innerText(), 'Web portal');
     assert.equal(await page.locator('aside .card table td').first().innerText(), '443');
+    await id(page, 'card-link').click();
+    assert.equal(await pressed(page, 'tab-risks'), 'true');
+    assert.equal(await pressed(page, 'tab-map'), 'false');
+    assert.equal(await page.evaluate(() => location.hash), '#risks');
+    assert.equal(await page.locator('aside .card h2').count(), 0, 'the card closes');
+    await id(page, 'node-web').click();
     await id(page, 'card-close').click();
     assert.equal(await page.locator('aside .card h2').count(), 0);
     assert.deepEqual(errors, []);
