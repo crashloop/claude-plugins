@@ -343,15 +343,14 @@ def _check_explorer(ex, path, errs):
             errs.append(f'{tp}.view: unknown view {t["view"]!r}')
         elif 'key' in t:
             _column(t['key'], views[t['view']], f'{tp}.key', errs)
-    status = ex.get('status')
-    if status:
-        for i, v in enumerate(ex['views']):
-            if 'groupOf' not in v:
-                _column(status['key'], v, f'{path}.status.key', errs)
-    for i, f in enumerate(ex.get('filters', [])):
-        for v in ex['views']:
-            if 'groupOf' not in v:
-                _column(f['filled'], v, f'{path}.filters[{i}].filled', errs)
+    # Status and filters apply to the data views holding their key; one must hold it.
+    data_keys = {c['key'] for v in ex['views'] if 'groupOf' not in v for c in v['columns']}
+    keyed = [(ex['status']['key'], f'{path}.status.key')] if ex.get('status') else []
+    keyed += [(f['filled'], f'{path}.filters[{i}].filled')
+              for i, f in enumerate(ex.get('filters', []))]
+    for key, where in keyed:
+        if key not in data_keys:
+            errs.append(f'{where}: unknown column {key!r} (no data view has it)')
 
 
 def _column(key, view, path, errs):

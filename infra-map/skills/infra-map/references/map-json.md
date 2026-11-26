@@ -90,6 +90,8 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
 - `status` adds a computed status per row (`ok`, `soon`, `expired`, `none`) from the date in
   column `key`, worked out when the page opens: expired once the date has passed, soon within
   `soonDays`. It adds the status chips, row tinting and the `status` counts.
+- `status.key` and each `filters[].filled` must be a column of at least one data view; status
+  and filters apply only to the data views holding that column, others stay unfiltered.
 - A `groupOf` view aggregates another view's filtered rows by column `by`; clicking a group
   puts its key in the search box and switches to the source view.
 - `countBy` prints one summary line above the table: each distinct value of that column and

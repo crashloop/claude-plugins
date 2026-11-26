@@ -95,6 +95,20 @@ def test_explorer_status_key_must_be_a_column():
     assert any('unknown column' in e for e in mapschema.validate(doc))
 
 
+def test_explorer_filter_key_in_no_view_is_an_error():
+    doc = load_demo()
+    explorer(doc)['filters'][0]['filled'] = 'nope'
+    assert any('unknown column' in e for e in mapschema.validate(doc))
+
+
+def test_status_and_filters_may_skip_views_without_the_key():
+    doc = load_demo()
+    explorer(doc)['views'].append({'id': 'extra', 'label': 'Extra',
+                                   'columns': [{'key': 'host', 'label': 'Host'}],
+                                   'rows': [['a']]})
+    assert mapschema.validate(doc) == []
+
+
 def test_explorer_tile_view_must_exist():
     doc = load_demo()
     explorer(doc)['tiles'][1]['view'] = 'nope'
