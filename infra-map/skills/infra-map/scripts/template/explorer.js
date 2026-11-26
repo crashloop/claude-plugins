@@ -9,8 +9,17 @@
   // A private file from another build is ignored, as if it were missing.
   const privRows = priv && priv.build === MAP.build && priv.rows ? priv.rows : {};
   const EX = {};
-  let colw = {};
-  try { colw = JSON.parse(readStore('colw', '{}')) || {} } catch (e) { /* bad JSON */ }
+  // Stored widths may be tampered with: keep plain objects of positive finite numbers only.
+  const plain = v => !!v && typeof v === 'object' && !Array.isArray(v);
+  const colw = Object.create(null);
+  try {
+    const raw = JSON.parse(readStore('colw', '{}'));
+    for (const [slot, ws] of Object.entries(plain(raw) ? raw : {})) {
+      if (!plain(ws)) continue;
+      colw[slot] = Object.fromEntries(Object.entries(ws)
+        .filter(([, w]) => Number.isFinite(w) && w > 0));
+    }
+  } catch (e) { /* bad JSON */ }
   const saveColw = () => writeStore('colw', JSON.stringify(colw));
 
   const filled = c => c !== '' && c != null;

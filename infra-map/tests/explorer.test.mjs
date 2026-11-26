@@ -175,6 +175,34 @@ test('column resize is remembered after a reload; double click on the grip reset
     }
   });
 
+test('tampered column width storage is ignored and drags still work', async () => {
+  const url = buildPage(demo()) + '#people';
+  const bad = ['5', '"x"', 'true', '[]', '{"people/people": 5}', '{not json',
+    '{"people/people": {"name": -5, "team": "wide", "email": 1e999}}'];
+  for (const raw of bad) {
+    const seed = `localStorage.setItem('infra-map:demo:colw', ${JSON.stringify(raw)})`;
+    const {page, errors, ctx} = await open(url, {init: seed});
+    try {
+      const th = id(page, `${EX}-th-name`), grip = id(page, `${EX}-grip-name`);
+      for (const key of ['name', 'team', 'email']) {
+        assert.equal(await id(page, `${EX}-th-${key}`).evaluate(el => el.style.width), '', raw);
+      }
+      const before = await th.evaluate(el => el.offsetWidth), box = await grip.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2 + 60, box.y + box.height / 2, {steps: 3});
+      await page.mouse.up();
+      assert.ok(Math.abs(await th.evaluate(el => el.offsetWidth) - before - 60) <= 2, raw);
+      const saved = JSON.parse(await page.evaluate(() =>
+        localStorage.getItem('infra-map:demo:colw')));
+      assert.equal(typeof saved['people/people'].name, 'number', raw);
+      assert.deepEqual(errors, [], raw);
+    } finally {
+      await ctx.close();
+    }
+  }
+});
+
 test('at most `max` rows are drawn and the count line says so', async () => {
   const doc = demo();
   const {page, errors, ctx} = await open(buildPage(doc) + '#people');
