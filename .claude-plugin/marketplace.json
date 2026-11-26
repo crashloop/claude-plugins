@@ -29,6 +29,12 @@
       "source": "./todo-loop",
       "description": "Goal-driven loop that plans, critiques, implements (TDD), reviews and tests every remaining TODO.md item until done.",
       "category": "productivity"
+    },
+    {
+      "name": "infra-map",
+      "source": "./infra-map",
+      "description": "Renders an interactive infrastructure map page (topology, data flows, risks, tables, charts, guided tour) from one map.json; sensitive table rows stay out of the page.",
+      "category": "productivity"
     }
   ]
 }

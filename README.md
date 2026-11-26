@@ -30,6 +30,7 @@ Restart Claude Code afterwards; hooks load at session start.
 | [ask-all](ask-all/) | Lets the user answer many agent questions at once: a form drawn above the prompt with a trade-off per option, multi-select, and follow-ups that appear on demand, plus a browser-form fallback. For wayfinder, grilling and any skill that batches decisions. |
 | [trust-check](trust-check/) | Audits a company website from outside, the way a careful buyer would: twelve analysts check message, trust signals, reputation and name, competitors, AI involvement, trackers and malware-like code, email reachability, legal gaps and market fit, then one HTML report gives persona verdicts and issue counts by domain. |
 | [todo-loop](todo-loop/) | Converts a plan into fresh-agent-ready `TODO.md` items, checks and estimates the backlog, then works every open item to completion: plan, spec critique, TDD, code review, tests and verify per item, in parallel worktrees by default, with two background review workflows that adversarially verify each finding. |
+| [infra-map](infra-map/) | Builds one interactive HTML page that maps an infrastructure from a single `map.json`: topology, data flows, a risk register, tables, charts and a guided tour, with sensitive table rows kept out of the page. |
 
 **hoolint** moved to its own repository: <https://gitlab.com/packetwise/hoolint>.
 Install it from there with `/plugin marketplace add https://gitlab.com/packetwise/hoolint.git`.
