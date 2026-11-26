@@ -39,5 +39,8 @@ The `map.json` contract is in `skills/infra-map/references/map-json.md`.
 
 ```sh
 (cd skills/infra-map/scripts && python3 -m pytest -q)
-(cd tests && npm install && node --test render.test.mjs)   # browser, system Chrome
+(cd tests && npm install && node --test)   # every *.test.mjs, in headless Chrome
 ```
+
+The browser tests launch Chrome from `INFRA_MAP_CHROME`, default `/usr/bin/google-chrome`:
+`INFRA_MAP_CHROME=/path/to/chrome node --test`.
