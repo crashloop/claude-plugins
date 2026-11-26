@@ -22,5 +22,6 @@ The `map.json` contract is in `skills/infra-map/references/map-json.md`.
 ## Test
 
 ```sh
-cd skills/infra-map/scripts && python3 -m pytest -q
+(cd skills/infra-map/scripts && python3 -m pytest -q)
+(cd tests && npm install && node --test render.test.mjs)   # browser, system Chrome
 ```

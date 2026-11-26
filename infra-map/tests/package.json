@@ -1,0 +1,12 @@
+{
+  "name": "infra-map-tests",
+  "private": true,
+  "description": "Browser tests for the infra-map page template",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}
