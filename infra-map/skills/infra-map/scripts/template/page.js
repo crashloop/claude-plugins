@@ -408,7 +408,12 @@ document.querySelector('nav').addEventListener('click', e => {
 });
 panel.addEventListener('click', e => {
   const gt = e.target.closest('[data-goto]');
-  if (gt) { S.sel = null; setTab(gt.dataset.goto); return }
+  if (gt) {
+    S.sel = null;
+    setTab(gt.dataset.goto);
+    history.replaceState(null, '', '#' + gt.dataset.goto);
+    return;
+  }
   if (e.target.id === 'closeSel') {
     S.sel = null;
     Object.values(nodeEls).forEach(x => x.classList.remove('sel'));
