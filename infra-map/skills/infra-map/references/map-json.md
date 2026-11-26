@@ -30,9 +30,12 @@ tab      {id: slug, title, mode?: "topology" | "flows" | "risks", width?: intege
 
 A slug is lowercase letters, digits and hyphens, starting with a letter or digit.
 `generated` is `YYYY-MM-DD`. Node, flow, finding and tab ids are unique within their list.
-Explorer section ids are unique across all tabs. `viewBox` and node `w` and `h` must be
-greater than 0; numbers must be finite. `finding.l` and `finding.b` are optional short
-strings; the template defines how they are shown.
+Explorer section ids are unique across all tabs. `tabs` holds at least one tab. `viewBox`,
+node `w` and `h`, and the width and height of a tour step's `view` must be greater than 0;
+numbers must be finite. A slug, side or date followed by a newline is rejected.
+A finding's `n` may be empty: clicking it then neither focuses nor zooms the map.
+`finding.l` and `finding.b` are optional short strings; the template defines how they are
+shown.
 
 ## Closed lists
 
@@ -142,6 +145,13 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
   - If any data view's rows are neither inline nor in a private file of this build, the
     explorer shows its title and `missing` text only.
 - `tone` of a tile is one of `ok`, `soon`, `expired`.
+- Validation rules:
+  - An explorer has at least one data view (a view without `groupOf`).
+  - A data view's `max` is at least 1.
+  - A tile with `count: "distinct"` or `"filled"` needs `key`; `count: "status"` needs `is`.
+    A tile's `key` is a column of the rows it counts: its view's, or for a `groupOf` view the
+    source view's.
+  - A group column with `agg: "filled"` needs `of`; `agg: "status"` needs `of` and `is`.
 - In a data view, `rows` may be `null` only together with `private: "<section id>/<view id>"`,
   which the build writes (see Private data).
 
