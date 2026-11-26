@@ -17,9 +17,10 @@ COLOR_TOKENS = ('f1', 'f2', 'f3', 'f4', 'f5', 'ok', 'crit', 'high', 'med', 'low'
 SECTION_TYPES = ('heading', 'text', 'list', 'legend', 'tiles', 'columns', 'bars', 'stackbar',
                  'meters', 'note', 'flows', 'findings', 'explorer')
 
-SLUG = re.compile(r'^[a-z0-9][a-z0-9-]*$')
-SIDE = re.compile(r'^[lrtb](:-?\d+(\.\d+)?)?$')
-DATE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+# \Z, not $: a trailing newline must not pass.
+SLUG = re.compile(r'^[a-z0-9][a-z0-9-]*\Z')
+SIDE = re.compile(r'^[lrtb](:-?\d+(\.\d+)?)?\Z')
+DATE = re.compile(r'^\d{4}-\d{2}-\d{2}\Z')
 
 # Spec language. A spec is a primitive name or a tuple:
 #   ('enum', values) | ('list', item) | ('tuple', n, item) | ('null', spec)
@@ -256,11 +257,16 @@ def _check_sizes(doc, errs):
         for key in ('w', 'h'):
             if n[key] <= 0:
                 errs.append(f'map.nodes[{i}].{key}: must be greater than 0')
+    for i, step in enumerate(doc['map']['tour']):
+        if step['view'][2] <= 0 or step['view'][3] <= 0:
+            errs.append(f'map.tour[{i}].view: width and height must be greater than 0')
 
 
 def _check_refs(doc, errs):
     nodes, flows = doc['map']['nodes'], doc['map']['flows']
     tabs = doc['tabs']
+    if not tabs:
+        errs.append('tabs: at least one tab is required')
     _dupes(nodes, 'id', 'map.nodes', 'nodes', errs)
     _dupes(flows, 'id', 'map.flows', 'flows', errs)
     _dupes(doc['map']['findings'], 'id', 'map.findings', 'findings', errs)
@@ -359,6 +365,8 @@ def _check_explorer(ex, path, errs):
         keys = [c['key'] for c in v['columns']]
         if len(set(keys)) != len(keys):
             errs.append(f'{vp}.columns: duplicate column key')
+    if not any('groupOf' not in v for v in ex['views']):
+        errs.append(f'{path}.views: at least one data view is required')
     for i, v in enumerate(ex['views']):
         vp = f'{path}.views[{i}]'
         if 'groupOf' in v:
@@ -366,13 +374,8 @@ def _check_explorer(ex, path, errs):
         else:
             _check_data_view(v, ex['id'], vp, errs)
     for i, t in enumerate(ex['tiles']):
-        if 'view' not in t:
-            continue
-        tp = f'{path}.tiles[{i}]'
-        if t['view'] not in views:
-            errs.append(f'{tp}.view: unknown view {t["view"]!r}')
-        elif 'key' in t:
-            _column(t['key'], views[t['view']], f'{tp}.key', errs)
+        if 'view' in t:
+            _check_tile(t, views, f'{path}.tiles[{i}]', errs)
     # Status and filters apply to the data views holding their key; one must hold it.
     data_keys = {c['key'] for v in ex['views'] if 'groupOf' not in v for c in v['columns']}
     keyed = [(ex['status']['key'], f'{path}.status.key')] if ex.get('status') else []
@@ -381,6 +384,26 @@ def _check_explorer(ex, path, errs):
     for key, where in keyed:
         if key not in data_keys:
             errs.append(f'{where}: unknown column {key!r} (no data view has it)')
+
+
+def _needs(item, kind, value, needs, path, errs):
+    for key in needs.get(value, ()):
+        if key not in item:
+            errs.append(f'{path}: {kind} "{value}" needs {key}')
+
+
+def _check_tile(t, views, path, errs):
+    _needs(t, 'count', t['count'], {'distinct': ('key',), 'filled': ('key',),
+                                     'status': ('is',)}, path, errs)
+    view = views.get(t['view'])
+    if view is None:
+        errs.append(f'{path}.view: unknown view {t["view"]!r}')
+        return
+    # The template reads a tile's key in the rows it counts: a group view's source rows.
+    if 'groupOf' in view:
+        view = views.get(view['groupOf'])
+    if 'key' in t and view is not None and 'groupOf' not in view:
+        _column(t['key'], view, f'{path}.key', errs)
 
 
 def _column(key, view, path, errs):
@@ -403,6 +426,8 @@ def _check_data_view(v, explorer_id, path, errs):
                 break
     if 'countBy' in v:
         _column(v['countBy'], v, f'{path}.countBy', errs)
+    if 'max' in v:
+        _at_least(v['max'], 1, f'{path}.max', errs)
 
 
 def _check_group_view(v, views, path, errs):
@@ -412,6 +437,8 @@ def _check_group_view(v, views, path, errs):
         return
     _column(v['by'], source, f'{path}.by', errs)
     for j, col in enumerate(v['columns']):
+        _needs(col, 'agg', col['agg'], {'filled': ('of',), 'status': ('of', 'is')},
+               f'{path}.columns[{j}]', errs)
         if 'of' in col:
             _column(col['of'], source, f'{path}.columns[{j}].of', errs)
     if 'sort' in v and v['sort']['key'] not in {c['key'] for c in v['columns']}:

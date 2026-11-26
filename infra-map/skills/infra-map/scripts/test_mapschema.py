@@ -255,3 +255,47 @@ def test_charts_may_be_empty():
     _first(doc, 'stackbar')['parts'] = []
     _first(doc, 'meters')['items'] = []
     assert mapschema.validate(doc) == []
+
+
+def _group_column(doc, key):
+    return next(c for c in explorer(doc)['views'][1]['columns'] if c['key'] == key)
+
+
+@pytest.mark.parametrize('mutate, needle', [
+    (lambda d: d.update(tabs=[]), 'tabs: at least one tab'),
+    (lambda d: explorer(d).update(views=[]), 'views: at least one data view'),
+    (lambda d: explorer(d).update(views=explorer(d)['views'][1:], tiles=[]),
+     'views: at least one data view'),
+    (lambda d: explorer(d)['tiles'][3].pop('key'), 'tiles[3]: count "distinct" needs key'),
+    (lambda d: explorer(d)['tiles'][4].pop('key'), 'tiles[4]: count "filled" needs key'),
+    (lambda d: explorer(d)['tiles'][2].pop('is'), 'tiles[2]: count "status" needs is'),
+    (lambda d: _group_column(d, 'email').pop('of'), 'columns[2]: agg "filled" needs of'),
+    (lambda d: _group_column(d, 'expired').pop('of'), 'columns[3]: agg "status" needs of'),
+    (lambda d: _group_column(d, 'expired').pop('is'), 'columns[3]: agg "status" needs is'),
+    (lambda d: explorer(d)['tiles'][3].update(view='groups', key='rows'),
+     "tiles[3].key: unknown column 'rows' in view 'people'"),
+    (lambda d: explorer(d)['views'][0].update(max=0), 'views[0].max: must be at least 1'),
+    (lambda d: explorer(d)['views'][0].update(max=-5), 'views[0].max: must be at least 1'),
+    (lambda d: d['map']['tour'][0].update(view=[0, 0, 0, 0]),
+     'map.tour[0].view: width and height must be greater than 0'),
+    (lambda d: d['map']['tour'][1].update(view=[0, 0, 100, -1]),
+     'map.tour[1].view: width and height must be greater than 0'),
+    (lambda d: d['meta'].update(id='demo\n'), 'meta.id'),
+    (lambda d: d['map']['edges'][0].update(sa='l\n'), 'sa'),
+])
+def test_documents_that_give_a_dead_page_or_a_wrong_number_are_rejected(mutate, needle):
+    doc = load_demo()
+    mutate(doc)
+    errors = mapschema.validate(doc)
+    assert any(needle in e for e in errors), errors
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda d: d['map']['findings'][0].update(n=[]),
+    lambda d: explorer(d)['tiles'][3].update(view='groups', key='name'),
+    lambda d: explorer(d)['views'][0].update(max=1),
+])
+def test_edge_values_that_render_correctly_are_accepted(mutate):
+    doc = load_demo()
+    mutate(doc)
+    assert mapschema.validate(doc) == []
