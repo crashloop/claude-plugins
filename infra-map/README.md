@@ -17,6 +17,22 @@ python3 -I skills/infra-map/scripts/mapschema.py map.json     # validate only
 python3 -I skills/infra-map/scripts/build.py map.json         # write map.html beside it
 ```
 
+Flags: `-o OUT` sets the output path, `--embed-private` puts sensitive rows inside the page,
+and `--artifact` writes one self-contained file without the `html`, `head` and `body` wrapper
+tags, for a host that adds them. `--artifact` implies `--embed-private`.
+
+## What works today
+
+Topology map, data flows, risk register, usage charts, a searchable table explorer and a
+guided tour, in light and dark, on desktop and phone. The page has been checked pixel for pixel
+against a hand-built page of the same content.
+
+## Private data
+
+Rows of a `sensitive` section never enter the page by default. They go to `map-private.js`
+beside it. Keep that file and any `--embed-private` or `--artifact` output out of version
+control and out of shared folders: they hold the sensitive rows in clear text.
+
 The `map.json` contract is in `skills/infra-map/references/map-json.md`.
 
 ## Test

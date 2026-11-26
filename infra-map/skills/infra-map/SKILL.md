@@ -14,3 +14,12 @@ Turns a `map.json` into one HTML page. The contract for `map.json` is in
 ```sh
 python3 -I scripts/build.py MAP_JSON [-o OUT.html] [--embed-private] [--artifact]
 ```
+
+`--artifact` writes a single file without the html, head and body wrapper tags, and embeds
+private rows. `--embed-private` alone embeds them in the normal page. Without either flag, rows of
+a `sensitive` section go to `map-private.js` beside the page.
+
+## Private data rule
+
+`map.json`, `map-private.js` and any embedded build can hold customer data. Never commit them,
+paste them into a shared place or publish them without the owner's say.
