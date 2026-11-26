@@ -10,12 +10,11 @@
   const privRows = priv && priv.build === MAP.build && priv.rows ? priv.rows : {};
   const EX = new Map();
   // Stored widths may be tampered with: keep plain objects of positive finite numbers only.
-  const plain = v => !!v && typeof v === 'object' && !Array.isArray(v);
   const colw = Object.create(null);
   try {
     const raw = JSON.parse(readStore('colw', '{}'));
-    for (const [slot, ws] of Object.entries(plain(raw) ? raw : {})) {
-      if (!plain(ws)) continue;
+    for (const [slot, ws] of Object.entries(isPlain(raw) ? raw : {})) {
+      if (!isPlain(ws)) continue;
       colw[slot] = Object.assign(Object.create(null), Object.fromEntries(Object.entries(ws)
         .filter(([, w]) => Number.isFinite(w) && w > 0)));
     }

@@ -25,6 +25,7 @@ function rich(text) {
     ? '<code>' + esc(part.slice(1, -1)) + '</code>'
     : esc(part).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')).join('');
 }
+const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v);
 const color = token => COLORS.has(token) ? `var(--${token})` : 'var(--unr)';
 const readStore = (key, fallback) => {
   try { return localStorage.getItem(STORE + key) ?? fallback } catch (e) { return fallback }
@@ -238,7 +239,7 @@ function setTab(id, opts = {}) {
 
 /* ---------- panel ---------- */
 const findingRow = f => `<div class="card finding" data-f="${esc(f.id)}" ` +
-  `data-testid="finding-${esc(f.id)}"><span class="sev ${f.sev}">${f.sev}</span>` +
+  `data-testid="finding-${esc(f.id)}"><span class="sev ${esc(f.sev)}">${esc(f.sev)}</span>` +
   `<span class="prio">${esc(f.p)}</span>
   <div class="t">${esc(f.id)}: ${esc(f.t)}</div>${f.l ? `<div style="font-size:12px;` +
   `margin:2px 0">Likelihood <b>${esc(f.l)}</b> · Blast radius <b>${esc(f.b)}</b></div>` : ''}` +
@@ -328,8 +329,15 @@ function renderPanel() {
 
 /* ---------- side panel width: one remembered width per default width ---------- */
 const DEFAULT_WIDTH = 400;
-const PW = {collapsed: false, widths: {}};
-try { Object.assign(PW, JSON.parse(readStore('panel', '{}'))) } catch (e) { /* bad JSON */ }
+// Stored state may be tampered with: keep a boolean and positive finite widths only.
+const PW = {collapsed: false, widths: Object.create(null)};
+try {
+  const raw = JSON.parse(readStore('panel', '{}'));
+  if (isPlain(raw) && typeof raw.collapsed === 'boolean') PW.collapsed = raw.collapsed;
+  for (const [k, w] of Object.entries(isPlain(raw?.widths) ? raw.widths : {})) {
+    if (Number.isFinite(w) && w > 0) PW.widths[k] = w;
+  }
+} catch (e) { /* bad JSON */ }
 const savePW = () => writeStore('panel', JSON.stringify(PW));
 const wKey = () => String(tabById.get(S.tab).width || DEFAULT_WIDTH);
 const clampW = w => Math.round(Math.min(Math.max(w, 280), window.innerWidth * 0.75));
@@ -436,8 +444,8 @@ panel.addEventListener('click', e => {
   const f = e.target.closest('[data-f]');
   if (f) {
     const F = FINDINGS.find(x => x.id === f.dataset.f);
-    setFocus(F.n);
-    zoomTo(bboxOf(F.n));
+    // A finding with no boxes has nothing to focus or zoom to.
+    if (F?.n.length) { setFocus(F.n); zoomTo(bboxOf(F.n)) }
   }
 });
 panel.addEventListener('mouseover', e => {
