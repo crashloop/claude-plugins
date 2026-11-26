@@ -101,7 +101,7 @@ SECTIONS = {
     'tiles': {'items': _list(_obj({'value': 'str', 'label': 'str', 'tone?': STATUS_REF}))},
     'columns': {
         'title': 'str', 'aria': 'str', 'legend?': 'bool', 'max?': 'num', 'height?': 'num',
-        'valueLabels?': 'bool', 'tickEvery?': 'int',
+        'valueLabels?': 'bool', 'tickEvery?': 'int', 'gap?': 'num', 'pad?': POINT,
         'series': _list(_obj({'label': 'str', 'color': 'color'})),
         'data': _list(_obj({'x': 'str', 'values': _list('num'), 'muted?': 'bool',
                             'tip?': 'str'}))},
@@ -317,6 +317,36 @@ def _check_section_refs(sec, tab, path, errs):
         errs.append(f'{path}: a {sec["type"]} section needs a tab with mode "{want}"')
     if sec['type'] == 'explorer':
         _check_explorer(sec, path, errs)
+    if sec['type'] in ('columns', 'bars', 'stackbar', 'meters'):
+        _check_chart(sec, path, errs)
+
+
+def _at_least(value, low, path, errs, strict=False):
+    if value < low or (strict and value == low):
+        errs.append(f'{path}: must be {"greater than" if strict else "at least"} {low}')
+
+
+def _check_chart(sec, path, errs):
+    for key, low, strict in (('max', 0, False), ('height', 0, True), ('tickEvery', 1, False),
+                             ('gap', 0, False)):
+        if key in sec:
+            _at_least(sec[key], low, f'{path}.{key}', errs, strict)
+    for k, v in enumerate(sec.get('pad', [])):
+        _at_least(v, 0, f'{path}.pad[{k}]', errs)
+    width = len(sec.get('series', []))
+    for i, d in enumerate(sec.get('data', [])):
+        dp = f'{path}.data[{i}]'
+        if 'values' in d and len(d['values']) != width:
+            errs.append(f'{dp}.values: expected {width} values, one per series')
+        for k, v in enumerate(d.get('values', [])):
+            _at_least(v, 0, f'{dp}.values[{k}]', errs)
+        if 'value' in d:
+            _at_least(d['value'], 0, f'{dp}.value', errs)
+    for i, part in enumerate(sec.get('parts', [])):
+        _at_least(part['value'], 0, f'{path}.parts[{i}].value', errs)
+    for i, item in enumerate(sec.get('items', [])):
+        if not 0 <= item['percent'] <= 100:
+            errs.append(f'{path}.items[{i}].percent: must be between 0 and 100')
 
 
 def _check_explorer(ex, path, errs):

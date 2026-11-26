@@ -178,3 +178,57 @@ def test_long_values_are_cut_without_an_ellipsis():
     doc['meta']['id'] = 'X' * 200
     errors = mapschema.validate(doc)
     assert errors and not any('...' in e for e in errors)
+
+
+def _first(doc, section_type):
+    return next(s for s in tab_with(doc, section_type)['sections'] if s['type'] == section_type)
+
+
+@pytest.mark.parametrize('section_type, change, needle', [
+    ('columns', {'gap': 4, 'pad': [10, 20]}, None),
+    ('columns', {'gap': -1}, 'gap'),
+    ('columns', {'gap': 'wide'}, 'gap'),
+    ('columns', {'pad': [10]}, 'pad'),
+    ('columns', {'pad': [-1, 4]}, 'pad'),
+    ('columns', {'height': 0}, 'height'),
+    ('columns', {'max': -5}, 'max'),
+    ('columns', {'max': 0}, None),
+    ('columns', {'tickEvery': 0}, 'tickEvery'),
+    ('bars', {'max': -1}, 'max'),
+])
+def test_chart_options_are_checked(section_type, change, needle):
+    doc = load_demo()
+    _first(doc, section_type).update(change)
+    errors = mapschema.validate(doc)
+    if needle is None:
+        assert errors == []
+    else:
+        assert any(needle in e for e in errors), errors
+
+
+def test_column_values_must_match_the_series():
+    doc = load_demo()
+    _first(doc, 'columns')['data'][0]['values'].append(1)
+    assert any('values' in e and 'series' in e for e in mapschema.validate(doc))
+
+
+@pytest.mark.parametrize('section_type, mutate, needle', [
+    ('columns', lambda s: s['data'][0]['values'].__setitem__(0, -1), 'values[0]'),
+    ('bars', lambda s: s['data'][0].update(value=-1), 'value'),
+    ('stackbar', lambda s: s['parts'][0].update(value=-1), 'value'),
+    ('meters', lambda s: s['items'][0].update(percent=101), 'percent'),
+    ('meters', lambda s: s['items'][0].update(percent=-1), 'percent'),
+])
+def test_chart_values_stay_in_range(section_type, mutate, needle):
+    doc = load_demo()
+    mutate(_first(doc, section_type))
+    assert any(needle in e for e in mapschema.validate(doc))
+
+
+def test_charts_may_be_empty():
+    doc = load_demo()
+    _first(doc, 'columns')['data'] = []
+    _first(doc, 'bars')['data'] = []
+    _first(doc, 'stackbar')['parts'] = []
+    _first(doc, 'meters')['items'] = []
+    assert mapschema.validate(doc) == []

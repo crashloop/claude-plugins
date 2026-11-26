@@ -14,7 +14,8 @@ sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 import mapschema  # noqa: E402
 TEMPLATE_DIR = HERE / 'template'
 # page.html holds these markers inside its <style> and <script> elements
-INLINE = (('/*PAGE_CSS*/', 'page.css'), ('/*PAGE_JS*/', 'page.js'))
+INLINE = (('/*PAGE_CSS*/', 'page.css'), ('/*PAGE_JS*/', 'page.js'),
+          ('/*SECTIONS_JS*/', 'sections.js'))
 WRAPPER = ['<!doctype html>\n', '<html lang="en">\n', '<head>\n', '<meta charset="utf-8">\n',
            '<meta name="viewport" content="width=device-width, initial-scale=1">\n',
            '</head>\n', '<body>\n', '</body>\n', '</html>\n']

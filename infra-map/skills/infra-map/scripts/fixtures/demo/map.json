@@ -471,46 +471,263 @@
     },
     {
      "type": "columns",
-     "title": "Logins per month",
-     "aria": "Logins per month",
+     "title": "Logins per day",
+     "aria": "Logins per day",
      "series": [
       {
-       "label": "Staff",
+       "label": "Logins",
        "color": "f1"
+      }
+     ],
+     "max": 50,
+     "height": 150,
+     "valueLabels": true,
+     "tickEvery": 1,
+     "pad": [
+      14,
+      28
+     ],
+     "data": [
+      {
+       "x": "Mon",
+       "values": [
+        30
+       ],
+       "tip": "Mon: 30 logins"
       },
       {
-       "label": "Guests",
-       "color": "f2"
+       "x": "Tue",
+       "values": [
+        42
+       ],
+       "tip": "Tue: 42 logins"
+      },
+      {
+       "x": "Wed",
+       "values": [
+        38
+       ],
+       "tip": "Wed: 38 logins"
+      },
+      {
+       "x": "Thu",
+       "values": [
+        0
+       ],
+       "tip": "Thu: 0 logins"
+      },
+      {
+       "x": "Fri",
+       "values": [
+        25
+       ],
+       "tip": "Fri: 25 logins"
+      },
+      {
+       "x": "Sat",
+       "values": [
+        4
+       ],
+       "tip": "Sat: 4 logins",
+       "muted": true
+      },
+      {
+       "x": "Sun",
+       "values": [
+        2
+       ],
+       "tip": "Sun: 2 logins",
+       "muted": true
+      }
+     ]
+    },
+    {
+     "type": "columns",
+     "title": "Traffic by hour",
+     "aria": "Traffic by hour",
+     "series": [
+      {
+       "label": "Sync",
+       "color": "f3"
+      },
+      {
+       "label": "Web",
+       "color": "f1"
       }
      ],
      "legend": true,
      "max": 100,
-     "height": 160,
-     "valueLabels": true,
-     "tickEvery": 2,
+     "height": 120,
+     "tickEvery": 3,
+     "gap": 3,
      "data": [
       {
-       "x": "Jan",
+       "x": "00",
        "values": [
-        40,
+        0,
         10
-       ],
-       "tip": "January"
+       ]
       },
       {
-       "x": "Feb",
+       "x": "01",
        "values": [
-        55,
+        7,
+        11
+       ]
+      },
+      {
+       "x": "02",
+       "values": [
+        14,
         12
        ]
       },
       {
-       "x": "Mar",
+       "x": "03",
        "values": [
-        30,
-        5
-       ],
-       "muted": true
+        21,
+        13
+       ]
+      },
+      {
+       "x": "04",
+       "values": [
+        28,
+        14
+       ]
+      },
+      {
+       "x": "05",
+       "values": [
+        35,
+        15
+       ]
+      },
+      {
+       "x": "06",
+       "values": [
+        42,
+        16
+       ]
+      },
+      {
+       "x": "07",
+       "values": [
+        49,
+        17
+       ]
+      },
+      {
+       "x": "08",
+       "values": [
+        56,
+        18
+       ]
+      },
+      {
+       "x": "09",
+       "values": [
+        3,
+        19
+       ]
+      },
+      {
+       "x": "10",
+       "values": [
+        10,
+        20
+       ]
+      },
+      {
+       "x": "11",
+       "values": [
+        17,
+        21
+       ]
+      },
+      {
+       "x": "12",
+       "values": [
+        24,
+        22
+       ]
+      },
+      {
+       "x": "13",
+       "values": [
+        31,
+        23
+       ]
+      },
+      {
+       "x": "14",
+       "values": [
+        38,
+        24
+       ]
+      },
+      {
+       "x": "15",
+       "values": [
+        45,
+        25
+       ]
+      },
+      {
+       "x": "16",
+       "values": [
+        52,
+        26
+       ]
+      },
+      {
+       "x": "17",
+       "values": [
+        59,
+        27
+       ]
+      },
+      {
+       "x": "18",
+       "values": [
+        6,
+        28
+       ]
+      },
+      {
+       "x": "19",
+       "values": [
+        13,
+        29
+       ]
+      },
+      {
+       "x": "20",
+       "values": [
+        20,
+        30
+       ]
+      },
+      {
+       "x": "21",
+       "values": [
+        27,
+        31
+       ]
+      },
+      {
+       "x": "22",
+       "values": [
+        34,
+        32
+       ]
+      },
+      {
+       "x": "23",
+       "values": [
+        41,
+        33
+       ]
       }
      ]
     },
@@ -524,6 +741,18 @@
       {
        "label": "Main",
        "value": 7
+      },
+      {
+       "label": "East",
+       "value": 5
+      },
+      {
+       "label": "West",
+       "value": 2
+      },
+      {
+       "label": "Lab",
+       "value": 0
       },
       {
        "label": "Outside",
