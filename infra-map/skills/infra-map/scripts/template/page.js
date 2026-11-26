@@ -271,9 +271,10 @@ const SWATCH = {box: 'border-color:var(--boxb);background:var(--box)',
   offsite: 'border-color:var(--offb);background:var(--offf)',
   risk: 'border-color:var(--riskb)'};
 const DIM = 'font-size:12.5px;color:var(--dim)';
-RENDER.heading = s => {
-  const h = s.level === 3 ? 'h3' : 'h2';
-  return `<${h}>${esc(s.text)}</${h}>`;
+// A level 2 heading below other sections of its tab gets space above it.
+RENDER.heading = (s, {tab}) => {
+  const h = s.level === 3 ? 'h3' : 'h2', later = h === 'h2' && tab.sections.indexOf(s) > 0;
+  return `<${h}${later ? ' style="margin-top:22px"' : ''}>${esc(s.text)}</${h}>`;
 };
 RENDER.text = s => `<p${s.dim ? ` style="${DIM}"` : ''}>${rich(s.text)}</p>`;
 RENDER.list = s => `<ul>${s.items.map(i => `<li>${rich(i)}</li>`).join('')}</ul>`;
@@ -560,11 +561,12 @@ function setTheme(t) {
 }
 themeBtn.onclick = () => setTheme(document.documentElement.dataset.theme === 'dark'
   ? 'light' : 'dark');
-setTheme(readStore('theme', 'light'));
-setTab(HOME_TAB, {init: true});
 
-/* ---------- hash links: #<tab id>, #flows=<flow id>, #tour=<n> ---------- */
-{
+/* ---------- start, once every part has registered its renderers ---------- */
+function start() {
+  setTheme(readStore('theme', 'light'));
+  setTab(HOME_TAB, {init: true});
+  // hash links: #<tab id>, #flows=<flow id>, #tour=<n>
   const [hk, hv] = location.hash.slice(1).split('=');
   const flowTab = modeTab('flows');
   if (hk === 'flows' && hv !== undefined && flowTab) {

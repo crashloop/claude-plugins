@@ -104,7 +104,7 @@ def test_template_parts_are_inlined(tmp_path):
     out = tmp_path / 'map.html'
     build.build(demo(), out)
     html = out.read_text()
-    for name, marker in (('page.css', '/*PAGE_CSS*/'), ('page.js', '/*PAGE_JS*/')):
+    for marker, name in build.INLINE:
         assert (TEMPLATE_DIR / name).read_text(encoding='utf-8') in html
         assert marker not in html
 

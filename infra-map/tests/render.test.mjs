@@ -49,7 +49,7 @@ test('demo renders every tab without console errors', async () => {
     assert.equal(await page.locator('aside h2').first().innerText(), 'Overview');
     assert.equal(await page.locator('aside b').first().innerText(), 'synthetic');
     await id(page, 'tab-charts').click();
-    assert.match(await page.locator('aside').innerText(), /Unsupported section: columns/);
+    assert.doesNotMatch(await page.locator('aside').innerText(), /Unsupported section/);
     await id(page, 'tab-flows').click();
     assert.equal(await page.locator('.flowbtn').count(), doc.map.flows.length);
     assert.equal(await pressed(page, 'flow-login'), 'true');
@@ -183,5 +183,121 @@ test('theme and panel width survive a reload under infra-map:<id>: keys', async 
     assert.deepEqual(errors, []);
   } finally {
     await ctx.close();
+  }
+});
+
+// Opens the demo, or `doc`, on its charts tab.
+async function charts(doc = demo()) {
+  const opened = await open(buildPage(doc));
+  await id(opened.page, 'tab-charts').click();
+  return opened;
+}
+const chartsTab = doc => doc.tabs.find(t => t.id === 'charts');
+const sectionsOf = (doc, type) => chartsTab(doc).sections.filter(s => s.type === type);
+const chart = (page, type, n = 0) => page.locator(`aside [data-testid^="chart-${type}-"]`).nth(n);
+
+test('charts draw one mark per datum', async () => {
+  const {page, errors, ctx} = await charts();
+  try {
+    assert.equal(await chart(page, 'columns', 0).locator('rect').count(), 7);
+    const stacked = chart(page, 'columns', 1);
+    assert.equal(await stacked.locator('rect').count(), 48);
+    // The last series sits at the bottom of each stack.
+    const low = await stacked.locator('rect').nth(1).evaluate(r => +r.getAttribute('y') +
+      +r.getAttribute('height'));
+    assert.equal(low, 120);
+    assert.equal(await chart(page, 'bars').locator('rect').count(), 5);
+    const widths = await chart(page, 'stackbar').locator('rect')
+      .evaluateAll(rs => rs.map(r => +r.getAttribute('width')));
+    assert.equal(widths.length, 3);
+    assert.ok(Math.abs(widths.reduce((a, b) => a + b, 0) - 360) < 0.5, String(widths));
+    const fills = await page.locator('aside [data-testid^="chart-meters-"] .bar i')
+      .evaluateAll(is => is.map(i => [i.style.width, i.offsetWidth / i.parentNode.offsetWidth]));
+    assert.deepEqual(fills.map(f => f[0]), ['80%']);
+    assert.ok(Math.abs(fills[0][1] - 0.8) < 0.01);
+    assert.deepEqual(errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('charts carry their aria labels and tooltips', async () => {
+  const doc = demo();
+  const [days] = sectionsOf(doc, 'columns');
+  Object.assign(days, {title: HOSTILE, aria: HOSTILE});
+  days.data[0].tip = HOSTILE;
+  sectionsOf(doc, 'bars')[0].data[0].label = HOSTILE;
+  sectionsOf(doc, 'stackbar')[0].parts[0].label = HOSTILE;
+  sectionsOf(doc, 'meters')[0].items[0].label = HOSTILE;
+  const {page, errors, ctx} = await charts(doc);
+  try {
+    const svgs = page.locator('aside svg');
+    assert.equal(await svgs.count(), 4);
+    const want = chartsTab(doc).sections.filter(s => s.aria).map(s => s.aria);
+    assert.deepEqual(await svgs.evaluateAll(ss => ss.map(s => s.getAttribute('role'))),
+      ['img', 'img', 'img', 'img']);
+    assert.deepEqual(await svgs.evaluateAll(ss => ss.map(s => s.getAttribute('aria-label'))),
+      want);
+    const titles = await page.locator('aside svg rect').evaluateAll(rs =>
+      rs.map(r => r.querySelector('title')?.textContent ?? null));
+    assert.ok(titles.every(t => t), 'every mark has a tooltip');
+    assert.equal(titles[0], HOSTILE);
+    assert.equal(titles[1], days.data[1].tip);
+    const text = await page.locator('aside').textContent();
+    assert.equal(text.split(HOSTILE).length - 1, 7,
+      'title, tip, bar label and tooltip, stack tooltip and legend, meter');
+    assert.equal(await page.locator('img').count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('a chart with empty data renders its title and no marks, without errors', async () => {
+  const doc = demo();
+  for (const s of sectionsOf(doc, 'columns')) s.data = [];
+  sectionsOf(doc, 'bars')[0].data = [];
+  sectionsOf(doc, 'stackbar')[0].parts = [];
+  sectionsOf(doc, 'meters')[0].items = [];
+  const {page, errors, ctx} = await charts(doc);
+  try {
+    const heads = await page.locator('aside h3').allInnerTexts();
+    for (const s of chartsTab(doc).sections.filter(s => s.title)) {
+      assert.ok(heads.some(h => h.toLowerCase() === s.title.toLowerCase()), s.title);
+    }
+    assert.equal(await page.locator('aside svg rect, aside .bar').count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('values of 0 and a max of 0 do not produce NaN attributes', async () => {
+  const maxZero = demo();
+  for (const s of [...sectionsOf(maxZero, 'columns'), ...sectionsOf(maxZero, 'bars')]) s.max = 0;
+  const allZero = demo();
+  for (const s of sectionsOf(allZero, 'columns')) {
+    delete s.max;
+    for (const d of s.data) d.values = d.values.map(() => 0);
+  }
+  const bars = sectionsOf(allZero, 'bars')[0];
+  delete bars.max;
+  bars.data.forEach(d => { d.value = 0 });
+  sectionsOf(allZero, 'stackbar')[0].parts.forEach(p => { p.value = 0 });
+  sectionsOf(allZero, 'meters')[0].items[0].percent = 0;
+  const wideGap = demo();
+  for (const s of sectionsOf(wideGap, 'columns')) s.gap = 400;
+  for (const doc of [maxZero, allZero, wideGap]) {
+    const {page, errors, ctx} = await charts(doc);
+    try {
+      const bad = await page.locator('aside svg *').evaluateAll(es => es.flatMap(e =>
+        [...e.attributes].filter(a => /NaN|Infinity/.test(a.value) ||
+          (/^(width|height)$/.test(a.name) && +a.value < 0)).map(a => a.name)));
+      assert.deepEqual(bad, []);
+      assert.equal(await page.locator('aside svg rect').count(), 7 + 48 + 5 + 3);
+      assert.deepEqual(errors, []);
+    } finally {
+      await ctx.close();
+    }
   }
 });

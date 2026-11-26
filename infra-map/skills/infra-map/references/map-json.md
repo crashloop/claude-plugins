@@ -58,7 +58,8 @@ legend    {items: [{label, swatch: "box"|"dead"|"actor"|"offsite"|"risk"} | {lab
 tiles     {items: [{value: string, label: string, tone?: "ok"|"soon"|"expired"}]}
 columns   {title, aria, series: [{label, color}], legend?: boolean,
            data: [{x: string, values: [number], muted?: boolean, tip?: string}],
-           max?: number, height?: number, valueLabels?: boolean, tickEvery?: integer}
+           max?: number, height?: number, valueLabels?: boolean, tickEvery?: integer,
+           gap?: number, pad?: [top, bottom]}
 bars      {title, aria, color, max?: number, data: [{label, value: number, color?}]}
 stackbar  {title, aria, parts: [{label, value: number, color}]}
 meters    {items: [{label, percent: number, color, note: text}]}
@@ -67,6 +68,31 @@ flows     {title, intro: text}                 lists map.flows; needs a tab with
 findings  {title, intro: text, note: text}     lists map.findings; needs mode "risks"
 explorer  see below
 ```
+
+## Charts
+
+Charts are inline SVG, 360 units wide, scaled to the panel width. Each has `role="img"` with
+`aria` as its label; each mark has a tooltip.
+
+- `columns` draws one column per datum. Its `values` hold one number per series and stack
+  with the last series at the bottom. A muted datum is drawn grey. Single-series columns have
+  rounded corners; stacked columns do not.
+  - `max` (default: the largest column total) is the value of a full-height column, `height`
+    (default 150) its height in chart units.
+  - `valueLabels` prints each column's total above it; `tickEvery: n` prints the `x` label of
+    every n-th column (default 1).
+  - `gap` (default 6) is the space between two columns; `pad` (default `[14, 18]` with value
+    labels, `[6, 18]` without) is the space above and below the plot.
+  - `tip` is the tooltip of every mark in the column, default `"<x>: <value>"`, or
+    `"<x> <series label>: <value>"` when stacked. `legend: true` lists the series.
+- `bars` draws one labelled bar per datum, coloured `color` unless the datum has its own;
+  `max` (default: the largest value) is the value of a full bar.
+- `stackbar` splits one bar among its `parts` by value and lists them as "label: value".
+- `meters` draws a percentage bar per item, with its label, percent and `note`.
+- The validator rejects negative values and options, a `height` of 0, `tickEvery` below 1,
+  a `values` list whose length differs from `series`, and a `percent` outside 0 to 100.
+  A `max` of 0 draws empty marks.
+- A level 2 `heading` that is not the first section of its tab gets extra space above it.
 
 ## Explorer
 
