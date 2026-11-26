@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title></title>
+<style></style>
+</head>
+<body>
+<header>
+<h1 data-testid="title"></h1>
+<p id="subtitle" data-testid="subtitle"></p>
+<nav data-testid="tabs"></nav>
+</header>
+<main data-testid="main"></main>
+<!--MAP_DATA-->
+<!--MAP_PRIVATE-->
+<script>
+const MAP = JSON.parse(document.getElementById('map-data').textContent);
+document.querySelector('h1').textContent = MAP.meta.title;
+document.getElementById('subtitle').textContent = MAP.meta.subtitle;
+const nav = document.querySelector('nav');
+for (const tab of MAP.tabs) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = tab.title;
+  button.dataset.testid = 'tab-' + tab.id;
+  nav.appendChild(button);
+}
+</script>
+</body>
+</html>
