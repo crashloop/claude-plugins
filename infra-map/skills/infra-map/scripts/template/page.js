@@ -11,7 +11,8 @@ const SEVRANK = Object.fromEntries(SEVS.map((s, i) => [s, i]));
 const SEVCOL = {Critical: 'var(--crit)', High: 'var(--high)', Medium: 'var(--med)',
   Low: 'var(--low)', Unrated: 'var(--unr)'};
 const STORE = 'infra-map:' + MAP.meta.id + ':';
-const tabById = Object.fromEntries(MAP.tabs.map(t => [t.id, t]));
+// Id tables are Maps, so an id or a hash such as `constructor` never reaches Object.prototype.
+const tabById = new Map(MAP.tabs.map(t => [t.id, t]));
 const modeTab = mode => MAP.tabs.find(t => t.mode === mode);
 const HOME_TAB = (modeTab('topology') || MAP.tabs[0]).id;
 
@@ -54,7 +55,7 @@ const NS = 'http://www.w3.org/2000/svg';
 const svg = document.getElementById('map'), panel = document.getElementById('panel');
 svg.setAttribute('viewBox', HOME.join(' '));
 svg.setAttribute('aria-label', MAP.meta.mapLabel);
-const byId = Object.fromEntries(NODES.map(n => [n.id, n]));
+const byId = new Map(NODES.map(n => [n.id, n]));
 const mk = (tag, at, p) => {
   const e = document.createElementNS(NS, tag);
   for (const k in at) e.setAttribute(k, at[k]);
@@ -70,7 +71,7 @@ function anchor(n, s) {
   return [c ?? n.x + n.w / 2, n.y + n.h];
 }
 function route(e) {
-  const A = byId[e.a], B = byId[e.b], p = anchor(A, e.sa), q = anchor(B, e.sb);
+  const A = byId.get(e.a), B = byId.get(e.b), p = anchor(A, e.sa), q = anchor(B, e.sb);
   let via = e.via;
   if (!via) {
     const h1 = 'lr'.includes(e.sa[0]), h2 = 'lr'.includes(e.sb[0]);
@@ -106,7 +107,7 @@ mk('defs', {}, svg).innerHTML = '<marker id="ah" viewBox="0 0 10 10" refX="9" re
   'markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
   '<path d="M0,0L10,5L0,10z" fill="context-stroke"/></marker>';
 
-const nodeEls = {};
+const nodeEls = new Map();
 function drawNode(n) {
   if (n.kind === 'region') {
     const g = mk('g', {class: 'region'}, gRegions);
@@ -141,12 +142,12 @@ function drawNode(n) {
 }
 for (const n of NODES) {
   const g = drawNode(n);
-  if (g) { nodeEls[n.id] = g; bindNode(g, n) }
+  if (g) { nodeEls.set(n.id, g); bindNode(g, n) }
 }
 const findingsOf = id => FINDINGS.filter(f => f.n.includes(id));
 // risk badges and halos
 for (const n of NODES) {
-  const el = nodeEls[n.id];
+  const el = nodeEls.get(n.id);
   if (!el) continue;
   const fs = findingsOf(n.id).sort((a, b) => SEVRANK[a.sev] - SEVRANK[b.sev]);
   if (!fs.length) { el.classList.add('clean'); continue }
@@ -189,7 +190,7 @@ M.edges.forEach(e => drawEdge(e, gEdges));
 const S = {tab: HOME_TAB, flow: null, sel: null, riskFilter: {sev: null, p: null}};
 function setFocus(ids) {
   svg.classList.toggle('focus', !!ids);
-  for (const id in nodeEls) nodeEls[id].classList.toggle('hl', !!ids && ids.includes(id));
+  for (const [id, el] of nodeEls) el.classList.toggle('hl', !!ids && ids.includes(id));
 }
 function showFlow(id) {
   S.flow = id;
@@ -228,7 +229,7 @@ function setTab(id, opts = {}) {
   if (PW.collapsed && !opts.init) { PW.collapsed = false; savePW() }
   document.querySelectorAll('nav [data-tab]').forEach(b => b.setAttribute('aria-pressed',
     b.dataset.tab === id));
-  const mode = tabById[id].mode;
+  const mode = tabById.get(id).mode;
   svg.classList.toggle('risks', mode === 'risks');
   if (mode !== 'flows') clearFlow();
   if (mode === 'flows' && !S.flow && !opts.noAuto && FLOWS.length) showFlow(FLOWS[0].id);
@@ -294,7 +295,8 @@ RENDER.flows = (s, {state}) => {
   const f = FLOWS.find(x => x.id === state.flow);
   if (f) {
     h += `<h3>${esc(f.name)}, step by step</h3><ol class="steps">` +
-      f.steps.map((st, i) => `<li data-step="${i}">${rich(st.tx)}</li>`).join('') + '</ol>';
+      f.steps.map((st, i) => `<li data-step="${i}" data-testid="flow-step-${i}">` +
+      `${rich(st.tx)}</li>`).join('') + '</ol>';
   }
   return h;
 };
@@ -316,8 +318,8 @@ RENDER.findings = (s, {state}) => {
 const unsupported = s => `<p class="src">Unsupported section: ${esc(s.type)}</p>`;
 
 function renderPanel() {
-  const tab = tabById[S.tab], ctx = {tab, state: S};
-  let h = S.sel ? nodeCard(byId[S.sel]) : '';
+  const tab = tabById.get(S.tab), ctx = {tab, state: S};
+  let h = S.sel ? nodeCard(byId.get(S.sel)) : '';
   for (const sec of tab.sections) h += (RENDER[sec.type] || unsupported)(sec, ctx);
   panel.innerHTML = h;
   applyWidth();
@@ -329,7 +331,7 @@ const DEFAULT_WIDTH = 400;
 const PW = {collapsed: false, widths: {}};
 try { Object.assign(PW, JSON.parse(readStore('panel', '{}'))) } catch (e) { /* bad JSON */ }
 const savePW = () => writeStore('panel', JSON.stringify(PW));
-const wKey = () => String(tabById[S.tab].width || DEFAULT_WIDTH);
+const wKey = () => String(tabById.get(S.tab).width || DEFAULT_WIDTH);
 const clampW = w => Math.round(Math.min(Math.max(w, 280), window.innerWidth * 0.75));
 const panelW = () => PW.widths[wKey()] ?? +wKey();
 const setPanelW = w => { PW.widths[wKey()] = w };
@@ -395,7 +397,7 @@ function bindNode(g, n) {
     if (moved) return;
     S.sel = n.id;
     if (PW.collapsed) { PW.collapsed = false; savePW(); applyWidth() }
-    Object.values(nodeEls).forEach(e => e.classList.remove('sel'));
+    nodeEls.forEach(e => e.classList.remove('sel'));
     g.classList.add('sel');
     renderPanel();
     panel.scrollTop = 0;
@@ -417,7 +419,7 @@ panel.addEventListener('click', e => {
   }
   if (e.target.id === 'closeSel') {
     S.sel = null;
-    Object.values(nodeEls).forEach(x => x.classList.remove('sel'));
+    nodeEls.forEach(x => x.classList.remove('sel'));
     renderPanel();
     return;
   }
@@ -463,7 +465,7 @@ function zoomTo(t, ms = 650) {
 }
 // A finding's view is at least 5/14 by 17/48 of the map (500 by 340 on a 1400 by 960 map).
 function bboxOf(ids) {
-  const ns = ids.map(i => byId[i]);
+  const ns = ids.map(i => byId.get(i));
   const x = Math.min(...ns.map(n => n.x)) - 60, y = Math.min(...ns.map(n => n.y)) - 60;
   const X = Math.max(...ns.map(n => n.x + n.w)) + 60, Y = Math.max(...ns.map(n => n.y + n.h)) + 60;
   const w = Math.max(X - x, HOME[2] * 5 / 14), h = Math.max(Y - y, HOME[3] * 17 / 48);
@@ -573,8 +575,8 @@ function start() {
     setTab(flowTab.id, {noAuto: true});
     showFlow(hv);
     renderPanel();
-  } else if (hk === 'tour') {
+  } else if (hk === 'tour' && (hv !== undefined || !tabById.has(hk))) {
     const i = (+hv || 1) - 1;
     if (TOUR[i]) tourGo(i);
-  } else if (tabById[hk]) setTab(hk);
+  } else if (tabById.has(hk)) setTab(hk);
 }

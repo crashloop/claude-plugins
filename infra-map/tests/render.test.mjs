@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import {after, before, test} from 'node:test';
 import {chromium} from 'playwright-core';
-import {HOSTILE, LONG_TITLE, buildPage, demo, hostile, sparse, wide} from './fixtures.mjs';
+import {HOSTILE, LONG_TITLE, buildPage, demo, hostile, protoIds, sparse, wide}
+  from './fixtures.mjs';
 
 const VIEWPORT = {width: 1440, height: 900};
 let browser;
@@ -139,9 +140,12 @@ test('hash links open the right state', async () => {
     let {page, errors} = await open(url + '#risks', ctx);
     assert.equal(await pressed(page, 'tab-risks'), 'true');
     assert.equal(await page.locator('svg#map').getAttribute('class'), 'risks');
+    assert.deepEqual(errors, [], '#risks');
     ({page, errors} = await open(url + '#flows=backup', ctx));
     assert.equal(await pressed(page, 'tab-flows'), 'true');
     assert.equal(await pressed(page, 'flow-backup'), 'true');
+    assert.equal(await id(page, 'flow-step-0').count(), 1, 'flow steps carry test ids');
+    assert.deepEqual(errors, [], '#flows=backup');
     ({page, errors} = await open(url + '#tour=2', ctx));
     assert.ok(await page.getByRole('dialog', {name: 'Guided tour'}).isVisible());
     assert.match(await page.locator('#tour').innerText(), /The portal[\s\S]*2 of 3/);
@@ -155,6 +159,52 @@ test('hash links open the right state', async () => {
     assert.equal(await page.locator('#tour').isVisible(), false);
     assert.equal(await pressed(page, 'tab-map'), 'true');
     assert.deepEqual(errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('hashes naming Object.prototype keys open the home tab', async () => {
+  const url = buildPage(demo());
+  const ctx = await browser.newContext({viewport: VIEWPORT});
+  try {
+    for (const hash of ['#constructor', '#__proto__', '#toString', '#hasOwnProperty']) {
+      const {page, errors} = await open(url + hash, ctx);
+      assert.equal(await pressed(page, 'tab-map'), 'true', hash);
+      await id(page, 'node-web').click();
+      assert.equal(await page.locator('aside .card h2').first().innerText(), 'Web portal', hash);
+      assert.deepEqual(errors, [], hash);
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('ids named constructor and __proto__ work', async () => {
+  const url = buildPage(protoIds());
+  const ctx = await browser.newContext({viewport: VIEWPORT});
+  try {
+    let {page, errors} = await open(url + '#constructor', ctx);
+    assert.equal(await pressed(page, 'tab-constructor'), 'true');
+    assert.ok(await id(page, 'constructor-row').count() > 0, 'explorer rows load');
+    await id(page, 'constructor-view-groups').click();
+    assert.ok(await page.locator('[data-testid^="constructor-group-"]').count() > 0);
+    await id(page, 'tab-map').click();
+    await id(page, 'node-__proto__').click();
+    assert.equal(await page.locator('aside .card h2').first().innerText(), 'Web portal');
+    assert.equal(await page.locator('aside .finding').count(), 1, 'its finding is listed');
+    await id(page, 'tab-risks').click();
+    await id(page, 'finding-__proto__').click();
+    await id(page, 'tab-flows').click();
+    assert.equal(await pressed(page, 'flow-constructor'), 'true');
+    assert.deepEqual(errors, [], '#constructor');
+    ({page, errors} = await open(url + '#flows=constructor', ctx));
+    assert.equal(await pressed(page, 'flow-constructor'), 'true');
+    assert.deepEqual(errors, [], '#flows=constructor');
+    ({page, errors} = await open(url + '#tour', ctx));
+    assert.equal(await pressed(page, 'tab-tour'), 'true', 'a tab named tour wins over #tour');
+    assert.equal(await page.locator('#tour').isVisible(), false);
+    assert.deepEqual(errors, [], '#tour');
   } finally {
     await ctx.close();
   }
