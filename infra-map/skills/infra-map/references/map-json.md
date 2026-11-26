@@ -122,6 +122,21 @@ explorer  {id: slug, title, sensitive?: boolean, search: string (placeholder),
   puts its key in the search box and switches to the source view.
 - `countBy` prints one summary line above the table: each distinct value of that column and
   its count.
+- How the template shows an explorer:
+  - Search matches any cell of a row, ignoring case. Cells render as plain text, without the
+    inline marks.
+  - Above a data view's table, a line says `N matches` (or the `countBy` line), followed by
+    `, first <max> shown` when more rows match than `max`. Without `max`, every row is drawn.
+  - Above a `groupOf` view's table: `N <label>; click one to list its <source label>`, both
+    labels lower-cased, the final `s` of the first dropped when N is 1.
+  - A header click sorts ascending; `rows`, `filled` and `status` columns start descending.
+    Empty cells sort last either way; numbers compare as numbers. A view without `sort`
+    keeps its row order; groups with equal values keep the order of their keys.
+  - A status cell that is not a parsable date has status `none`.
+  - Tile counts are worked out over all rows of the view, before any search or filter; only
+    `rows` counts get digit grouping (`1,422`).
+  - If any data view's rows are neither inline nor in a private file of this build, the
+    explorer shows its title and `missing` text only.
 - `tone` of a tile is one of `ok`, `soon`, `expired`.
 - In a data view, `rows` may be `null` only together with `private: "<section id>/<view id>"`,
   which the build writes (see Private data).
