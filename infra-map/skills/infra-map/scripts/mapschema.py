@@ -89,8 +89,8 @@ EXPLORER_TILE = ('oneof', lambda v: 'view' if 'view' in v else 'static', {
                   'key?': 'str', 'is?': STATUS_REF, 'tone?': STATUS_REF})})
 EXPLORER_VIEW = ('oneof', lambda v: 'groupOf' if 'groupOf' in v else 'data', {
     'data': _obj({'id': 'slug', 'label': 'str', 'columns': _list(VIEW_COLUMN),
-                  'rows': ('null', _list(_list('cell'))), 'max?': 'int', 'countBy?': 'str',
-                  'private?': 'str'}),
+                  'rows': ('null', _list(_list('cell'))), 'max?': 'int', 'maxNote?': 'bool',
+                  'countBy?': 'str', 'private?': 'str'}),
     'groupOf': _obj({'id': 'slug', 'label': 'str', 'groupOf': 'str', 'by': 'str',
                      'sort?': _obj({'key': 'str', 'dir': ('enum', (1, -1))}),
                      'columns': _list(GROUP_COLUMN)})})
