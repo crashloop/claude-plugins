@@ -4,29 +4,48 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title></title>
-<style></style>
+<style>
+/*PAGE_CSS*/
+</style>
 </head>
 <body>
 <header>
-<h1 data-testid="title"></h1>
-<p id="subtitle" data-testid="subtitle"></p>
-<nav data-testid="tabs"></nav>
+  <h1 data-testid="title"><span id="subtitle" data-testid="subtitle"></span></h1>
+  <nav aria-label="Map layers" data-testid="tabs">
+    <button id="themeBtn" aria-label="Switch colour theme" data-testid="theme"></button>
+    <button id="tourBtn" data-testid="tour">Guided tour</button>
+  </nav>
 </header>
-<main data-testid="main"></main>
+<main data-testid="main">
+  <div id="stage">
+    <svg id="map" role="img" data-testid="map"></svg>
+    <div id="hint">Drag to pan · scroll to zoom · click any box for details</div>
+    <div id="zoom">
+      <button class="btn" data-z="in" aria-label="Zoom in" data-testid="zoom-in">+</button>
+      <button class="btn" data-z="out" aria-label="Zoom out"
+        data-testid="zoom-out">&minus;</button>
+      <button class="btn" data-z="reset" aria-label="Reset view"
+        data-testid="zoom-reset">&#8634;</button>
+    </div>
+    <div id="tour" role="dialog" aria-label="Guided tour" data-testid="tour-dialog">
+      <h4 id="tourTitle"></h4>
+      <p id="tourText"></p>
+      <div class="row"><span id="tourStep"></span>
+        <button class="btn" id="tourPrev" data-testid="tour-prev">Back</button>
+        <button class="btn" id="tourNext" data-testid="tour-next">Next</button>
+        <button class="btn" id="tourClose" data-testid="tour-close">Close</button></div>
+    </div>
+  </div>
+  <div id="resizer" role="separator" aria-orientation="vertical" aria-label="Resize side panel"
+    tabindex="0" data-testid="panel-resizer">
+    <button class="btn" id="collapseBtn" aria-label="Hide side panel" title="Hide side panel"
+      data-testid="panel-collapse">&#9656;</button></div>
+  <aside id="panel" data-testid="panel"></aside>
+</main>
 <!--MAP_DATA-->
 <!--MAP_PRIVATE-->
 <script>
-const MAP = JSON.parse(document.getElementById('map-data').textContent);
-document.querySelector('h1').textContent = MAP.meta.title;
-document.getElementById('subtitle').textContent = MAP.meta.subtitle;
-const nav = document.querySelector('nav');
-for (const tab of MAP.tabs) {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.textContent = tab.title;
-  button.dataset.testid = 'tab-' + tab.id;
-  nav.appendChild(button);
-}
+/*PAGE_JS*/
 </script>
 </body>
 </html>

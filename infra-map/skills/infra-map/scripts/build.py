@@ -4,6 +4,7 @@ import copy
 import hashlib
 import html
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -11,7 +12,9 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 
 import mapschema  # noqa: E402
-TEMPLATE = HERE / 'template' / 'page.html'
+TEMPLATE_DIR = HERE / 'template'
+# page.html holds these markers inside its <style> and <script> elements
+INLINE = (('/*PAGE_CSS*/', 'page.css'), ('/*PAGE_JS*/', 'page.js'))
 WRAPPER = ['<!doctype html>\n', '<html lang="en">\n', '<head>\n', '<meta charset="utf-8">\n',
            '<meta name="viewport" content="width=device-width, initial-scale=1">\n',
            '</head>\n', '<body>\n', '</body>\n', '</html>\n']
@@ -48,6 +51,19 @@ def _split_private(doc):
     return page, private
 
 
+def _assemble_template():
+    """Returns page.html with page.css and page.js inlined at their markers."""
+    text = (TEMPLATE_DIR / 'page.html').read_text(encoding='utf-8')
+    for marker, name in INLINE:
+        part = (TEMPLATE_DIR / name).read_text(encoding='utf-8')
+        if text.count(marker) != 1:
+            raise ValueError(f'template must hold {marker} exactly once')
+        if re.search(r'</(script|style)|<!--', part, re.I):
+            raise ValueError(f'{name} must not hold </script, </style or <!--')
+        text = text.replace(marker, part)
+    return text
+
+
 def _read_template(page_text):
     for marker in ('<!--MAP_DATA-->', '<!--MAP_PRIVATE-->', '<title></title>'):
         if page_text.count(marker) != 1:
@@ -79,7 +95,7 @@ def build(doc, out, *, embed_private=False, artifact=False):
     page_doc, private = _split_private(doc)
     page_doc['build'] = bid
     payload = {'build': bid, 'rows': private}
-    text = _read_template(TEMPLATE.read_text(encoding='utf-8'))
+    text = _read_template(_assemble_template())
     text = text.replace('<title></title>',
                         '<title>' + html.escape(doc['meta']['title'], quote=False) + '</title>')
     data = '<script type="application/json" id="map-data">' + _inline_json(page_doc)

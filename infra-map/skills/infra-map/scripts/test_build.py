@@ -100,6 +100,24 @@ def test_build_is_deterministic(tmp_path):
         assert (tmp_path / 'a' / name).read_bytes() == (tmp_path / 'b' / name).read_bytes()
 
 
+def test_template_parts_are_inlined(tmp_path):
+    out = tmp_path / 'map.html'
+    build.build(demo(), out)
+    html = out.read_text()
+    for name, marker in (('page.css', '/*PAGE_CSS*/'), ('page.js', '/*PAGE_JS*/')):
+        assert (TEMPLATE_DIR / name).read_text(encoding='utf-8') in html
+        assert marker not in html
+
+
+def test_template_parts_cannot_close_their_element(tmp_path, monkeypatch):
+    monkeypatch.setattr(build, 'TEMPLATE_DIR', tmp_path)
+    for name in ('page.html', 'page.css'):
+        (tmp_path / name).write_text((TEMPLATE_DIR / name).read_text())
+    (tmp_path / 'page.js').write_text("const x = '</script>';\n")
+    with pytest.raises(ValueError, match='page.js'):
+        build.build(demo(), tmp_path / 'map.html')
+
+
 def test_template_names_no_target():
     text = ''.join(p.read_text() for p in TEMPLATE_DIR.rglob('*') if p.is_file())
     names = r'\b(hdds\w*|up6|hetzner|cloudflare|players?|licen[cs]es?|serials?)\b'
