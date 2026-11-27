@@ -237,6 +237,48 @@ def test_scan_bundle_gives_the_scanner_the_whole_bundle(tmp_path, monkeypatch):
                     scan.Hit('-', 'container:c1', 14, 'gitleaks:r')]
 
 
+MB = 1024 * 1024
+
+
+def test_check_timeouts_scale_with_the_bundle():
+    assert scan.mask_timeout(0) == scan.MASK_BASE_S
+    assert scan.mask_timeout(100 * MB) == pytest.approx(
+        scan.MASK_BASE_S + 100 * scan.MASK_S_PER_MB)
+    assert scan.scanner_timeout(0) == scan.SCANNER_BASE_S
+    assert scan.scanner_timeout(100 * MB) == pytest.approx(
+        scan.SCANNER_BASE_S + 100 * scan.SCANNER_S_PER_MB)
+    # The fixed limits they replace stay the floor; a 1 GB bundle gets far more.
+    assert scan.mask_timeout(0) >= 120 and scan.scanner_timeout(0) >= 600
+    assert scan.mask_timeout(1024 * MB) > 600
+
+
+def test_the_mask_rerun_gets_the_scaled_timeout(monkeypatch):
+    seen, real = {}, mask.run_bytes
+
+    def spy(data, **kwargs):
+        seen['timeout'], seen['size'] = kwargs.get('timeout'), len(data)
+        return real(data, **kwargs)
+    monkeypatch.setattr(mask, 'run_bytes', spy)
+    assert scan.scan_sections([sec('one\n' * 1000)]) == []
+    assert seen['timeout'] == scan.mask_timeout(seen['size'])
+
+
+def test_the_scanner_gets_the_scaled_timeout():
+    seen = {}
+
+    class Done:
+        returncode = 0
+        stdout = b''
+        stderr = b''
+
+    def run(argv, **kwargs):
+        seen['timeout'] = kwargs.get('timeout')
+        return Done()
+    text = 'one\n' * 1000
+    assert scan.external_hits('trufflehog', [sec(text)], run=run) == []
+    assert seen['timeout'] == scan.scanner_timeout(len(text))
+
+
 def test_a_failing_scanner_is_a_hit():
     class Failed:
         returncode = 2

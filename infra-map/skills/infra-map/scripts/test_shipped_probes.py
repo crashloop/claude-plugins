@@ -575,24 +575,32 @@ def file_tree(root):
     (root / 'keep' / 'link').symlink_to('../skip')
 
 
-def filelist_rows(script, root, *extra):
+def filelist_rows(script, root, *extra, names=False):
     """Runs a filelist.pl on `root`; returns its rows, the access time column blanked.
 
-    Each walk reads the folders, which can move their access times.
+    Each walk reads the folders, which can move their access times. `names`: the script
+    prints user and group name columns (the original); they are dropped.
     """
     cmd = ['perl', str(script), str(root), 'ext2,ext3,ext4,xfs,btrfs,tmpfs', *extra]
     proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr.decode(errors='replace')
     rows = [row.split('\t') for row in proc.stdout.decode().splitlines()]
-    return ['\t'.join(r[:13] + [''] + r[14:]) if len(r) == 16 else '\t'.join(r)
+    if names:
+        rows = [r[:4] + r[5:6] + r[7:] if len(r) == 16 else r for r in rows]
+    return ['\t'.join(r[:11] + [''] + r[12:]) if len(r) == 14 else '\t'.join(r)
             for r in rows]
+
+
+def filelist_paths(rows):
+    """The path column of the file rows (header and END line left out)."""
+    return [row.split('\t')[12] for row in rows[1:-1]]
 
 
 def test_filelist_prunes_excluded_paths(tmp_path):
     file_tree(tmp_path)
     skip = tmp_path / 'skip'
     rows = filelist_rows(FILELIST, tmp_path, f'/nowhere\n{skip}/\n')
-    paths = [row.split('\t')[14] for row in rows[1:-1]]
+    paths = filelist_paths(rows)
     assert not [p for p in paths if p == str(skip) or p.startswith(f'{skip}/')]
     assert f'{tmp_path}/skipper/e.txt' in paths and f'{tmp_path}/keep/sub/b.txt' in paths
     # The link is listed, never followed into the pruned folder.
@@ -600,13 +608,35 @@ def test_filelist_prunes_excluded_paths(tmp_path):
     assert rows[-1] == f'# END entries={len(paths)} errors=0'
 
 
+def test_filelist_prunes_container_roots_and_the_docker_data_root(shipped, tmp_path):
+    tree = tmp_path / 'tree'
+    for rel in ('var/lib/docker/overlay2/x', 'var/lib/containerd/y', 'data/docker/z',
+                'var/lib/dockerfile/kept'):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text(rel, encoding='utf-8')
+    config = tmp_path / 'daemon.json'
+    config.write_text(json.dumps({'data-root': f'{tree}/data/docker/'}), encoding='utf-8')
+    rows = filelist_rows(FILELIST, tree, '', str(config), f'{tree}/var/lib/docker',
+                         f'{tree}/var/lib/containerd')
+    paths = filelist_paths(rows)
+    assert f'{tree}/var/lib/dockerfile/kept' in paths and f'{tree}/data' in paths
+    assert not [p for p in paths if '/docker/' in p or p.endswith(('/docker', '/containerd'))
+                or '/containerd/' in p]
+    # Owners are numeric: uid and gid columns only, no names.
+    assert rows[0].split('\t')[3:5] == ['uid', 'gid'] and len(rows[0].split('\t')) == 14
+    # The body passes the same roots, and says what it pruned.
+    body = next(p for p in shipped if p.id == 'deep.filelist').body
+    roots = '/etc/docker/daemon.json /var/lib/docker /var/lib/containerd /var/lib/containers'
+    assert body.count(roots) == 2 and '## pruned' in body
+
+
 @pytest.mark.skipif(not Path(ORIGINAL_FILELIST).is_file() or not ORIGINAL_FILELIST,
                     reason='set IM_ORIGINAL_FILELIST to the original filelist.pl')
 def test_filelist_matches_the_original(tmp_path):
     file_tree(tmp_path)
     ours = filelist_rows(FILELIST, tmp_path)
-    assert ours == filelist_rows(Path(ORIGINAL_FILELIST), tmp_path)
-    assert ours == filelist_rows(FILELIST, tmp_path, '')
+    assert ours == filelist_rows(Path(ORIGINAL_FILELIST), tmp_path, names=True)
+    assert ours == filelist_rows(FILELIST, tmp_path, '', str(tmp_path / 'no-such.json'))
 
 
 def test_du_walks_each_start_and_sums_two_levels(shipped, tmp_path):

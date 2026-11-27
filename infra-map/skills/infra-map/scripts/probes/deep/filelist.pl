@@ -2,15 +2,22 @@
 # File inventory: one TSV row per entry with owner, mode, size and statx times (incl. birth).
 # Writes to stdout; the caller compresses. Reads metadata only, never file contents.
 # Usage: perl filelist.pl ROOT FSTYPE[,FSTYPE...]   (descends only into mounts of those types)
-# An optional third argument lists paths to prune, one per line, each with all under it.
+# Optional: PRUNE (paths, one per line), a docker daemon.json whose data-root is pruned too,
+# then more paths to prune; a pruned path is left out with all under it.
 use strict;
 use warnings;
 use POSIX qw(strftime);
 
-my ($root, $types, $prune) = @ARGV;
+my ($root, $types, $prune, $docker, @more) = @ARGV;
 die "usage: $0 ROOT FSTYPES\n" unless defined $types;
 my %ok_type = map { $_ => 1 } split /,/, $types;
-my @prune = grep { length } map { s{/+\z}{}r } split /\n/, $prune // '';
+my @prune = grep { length } map { s{/+\z}{}r } split(/\n/, $prune // ''), @more;
+if (defined $docker && open my $dj, '<', $docker) {
+    my $json = do { local $/; <$dj> } // '';
+    close $dj;
+    my $dr = $json =~ /"data-root"\s*:\s*"([^"]+)"/ ? $1 =~ s{/+\z}{}r : '';
+    push @prune, $dr if length $dr;
+}
 
 sub pruned {
     my $p = shift;
@@ -52,14 +59,12 @@ sub perm {
     return $p;
 }
 
-my (%user, %group);
-sub uname { my $u = shift; $user{$u} //= (getpwuid $u)[0] // ''; }
-sub gname { my $g = shift; $group{$g} //= (getgrgid $g)[0] // ''; }
+# Owners stay numeric: a name lookup can reach a directory service.
 sub esc { my $s = shift; $s =~ s/([\\\t\n\r])/sprintf '\\x%02x', ord $1/ge; $s; }
 
 my ($n, $err) = (0, 0);
 my $buf = "\0" x 256;
-print join("\t", qw(type perm mode uid user gid group size inode nlink
+print join("\t", qw(type perm mode uid gid size inode nlink
                     birth modify change access path link_target)), "\n";
 
 my @stack = ($root);
@@ -73,8 +78,8 @@ while (defined(my $path = pop @stack)) {
     my ($type) = map { $_->[1] } grep { ($mode & 0170000) == $_->[0] } @TYPE;
     $type //= '?';
     my $link = $type eq 'l' ? (readlink($path) // '') : '';
-    print join("\t", $type, perm($mode), sprintf('%04o', $mode & 07777), $uid, uname($uid),
-               $gid, gname($gid), $size, $ino, $nlink,
+    print join("\t", $type, perm($mode), sprintf('%04o', $mode & 07777), $uid,
+               $gid, $size, $ino, $nlink,
                ($mask & $STATX_BTIME) ? ts($bs, $bns) : '',
                ts($ms, $mns), ts($cs, $cns), ts($as, $ans), esc($path), esc($link)), "\n";
     $n++;

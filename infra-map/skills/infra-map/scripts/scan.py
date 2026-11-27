@@ -22,7 +22,22 @@ import bundle
 import mask
 
 SCANNERS = ('gitleaks', 'trufflehog')
-SCANNER_TIMEOUT = 600
+# Timeouts grow with the input: base + per MB. Measured 2026-11-27 on synthetic filelist rows:
+# mask re-run 137.3 s per 256 MB (full; named 122.3), trufflehog 3.90.8 1.5 s per 256 MB.
+# Rates are twice the measured ones (trufflehog rounded up); gitleaks was not installed.
+MASK_BASE_S, MASK_S_PER_MB = 120, 1.1
+SCANNER_BASE_S, SCANNER_S_PER_MB = 600, 0.02
+
+
+def mask_timeout(nbytes):
+    """Seconds the mask re-run may take over `nbytes` of input."""
+    return MASK_BASE_S + MASK_S_PER_MB * nbytes / (1024 * 1024)
+
+
+def scanner_timeout(nbytes):
+    """Seconds the external scanner may take over `nbytes` of input."""
+    return SCANNER_BASE_S + SCANNER_S_PER_MB * nbytes / (1024 * 1024)
+
 _PROT = rb'(?:SECRET:[0-9a-f]{12}(?![0-9A-Za-z_])|REDACTED(?![0-9A-Za-z_]))'
 _SCHEME = rb'(?:basic|bearer|digest|token|negotiate|aws4-hmac-sha256)'
 # Written here, apart from the mask tables, so one mistake cannot blind both checks.
@@ -119,7 +134,9 @@ def _mask_hits(sections):
         begins.append(f'@@IM1 {nonce} begin scan.s{i} {sec.mask}'.encode())
         ends.append(f'@@IM1 {nonce} end scan.s{i} ok 0 0 -'.encode())
         parts.append(begins[-1] + b'\n' + sec.text + b'\n' + ends[-1] + b'\n')
-    out = mask.run_bytes(b''.join(parts), salt=secrets.token_hex(32), nonce=nonce)
+    data = b''.join(parts)
+    out = mask.run_bytes(data, salt=secrets.token_hex(32), nonce=nonce,
+                         timeout=mask_timeout(len(data)))
     lines, at, hits = out.split(b'\n'), 0, {}
     for i, sec in enumerate(sections):
         try:
@@ -183,8 +200,9 @@ def _external(name, files, *, workdir=None, run=subprocess.run):
         for file_name, data in files.items():
             (folder / file_name).write_bytes(data)
         try:
+            size = sum(len(data) for data in files.values())
             proc = run(_scanner_argv(name, folder, report), capture_output=True,
-                       timeout=SCANNER_TIMEOUT, check=False)
+                       timeout=scanner_timeout(size), check=False)
             if proc.returncode != 0:
                 return None
             return _findings(name, proc, report)

@@ -193,8 +193,12 @@ def fingerprint(salt, secret):
     return hashlib.sha256(data).hexdigest()[:12]
 
 
-def run_bytes(data, *, salt, mode='full', tag=None, nonce='0' * 16, rules=None, env=None):
-    """Run the filter locally with `perl` on raw bytes; see `run_mask`."""
+def run_bytes(data, *, salt, mode='full', tag=None, nonce='0' * 16, rules=None, env=None,
+              timeout=120):
+    """Run the filter locally with `perl` on raw bytes; see `run_mask`.
+
+    `timeout` is in seconds; the second check scales it with the input size.
+    """
     if mode not in MODES:
         raise ValueError(f'unknown mode {mode!r}')
     if tag is not None and not TAG.match(tag):
@@ -215,7 +219,8 @@ def run_bytes(data, *, salt, mode='full', tag=None, nonce='0' * 16, rules=None, 
                     'IM_RULES': rules_text() if rules is None else rules, 'IM_NONCE': nonce,
                     'IM_TAG': tag or '', 'IM_MODE': mode, **(env or {})}
         proc = subprocess.run(['perl', '-e', mask_source()], input=data, env=full_env,
-                              pass_fds=(read,), capture_output=True, timeout=120, check=False)
+                              pass_fds=(read,), capture_output=True, timeout=timeout,
+                              check=False)
     finally:
         os.close(read)
     if proc.returncode != 0:
