@@ -9,4 +9,8 @@ curl -H 'Authorization: Bearer PlantedBearerTok8f3a9c2e1d7b' https://api.example
 export API_TOKEN=PlantedExportTok91
 mysql -e "CREATE USER 'app'@'%' IDENTIFIED BY 'PlantedIdentPw63'"
 git clone https://deploy:PlantedUrlPw24@git.example.org/repo.git
+echo PlantedPasswdPw31 | passwd --stdin bob
+echo PlantedChpasswdPw32 | chpasswd
+echo bob:PlantedChpasswdPw33 | chpasswd
+echo "PlantedDockerPw34" | docker login -u ci --password-stdin r.example.org
 echo done

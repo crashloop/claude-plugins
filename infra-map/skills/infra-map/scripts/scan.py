@@ -53,9 +53,11 @@ PATTERNS = (
         rb'(?!' + _PROT + rb')(?![/~.]/?)[^\s"\',;}]{6,}')),
     # A JSON argv pair, as docker inspect prints Args and Cmd: "--requirepass","value".
     # Also one command string: "redis-server --requirepass value".
+    # A flag that names where the secret comes from (--password-stdin r.example) holds none.
     ('argument', re.compile(
         rb'(?i)(?:"--?[A-Za-z0-9_.-]*(?:pass|secret|token|(?<![a-z])key)[A-Za-z0-9_.-]*"\s*,\s*"'
-        rb'|(?<![\w-])--[A-Za-z0-9_.-]*(?:pass|secret|token)[A-Za-z0-9_.-]*[ \t]+)'
+        rb'|(?<![\w-])--[A-Za-z0-9_.-]*(?:pass|secret|token)[A-Za-z0-9_.-]*'
+        rb'(?<!-stdin)(?<!_stdin)(?<!-fd)(?<!_fd)(?<!-file)(?<!_file)[ \t]+)'
         rb'(?!' + _PROT + rb')(?![/~.-])[^\s"\',;}]{6,}')),
     # A short password flag of a database client: -pVALUE, "-p","VALUE", -a VALUE.
     ('client-flag', re.compile(
@@ -66,6 +68,39 @@ PATTERNS = (
     ('aws-key-id', re.compile(rb'(?<![A-Z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}(?![A-Z0-9])')),
     ('jwt', re.compile(rb'\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}')),
 )
+# A password fed on stdin: a feeder's words piped into a command that reads one. Its own
+# list of the mask's consumer rows; test_stdin_consumers_stay_in_step_with_the_mask_table.
+_WORD = rb'["\']?+(?:[^\s|/]*+/)*+'
+# Possessive: a wrapper's words are read one way only, so a long line cannot backtrack.
+_WRAP = (rb'(?:(?:sudo|doas|env|nice|nohup|time|command|exec|stdbuf|timeout)'
+         rb'(?:\s++-[ugCDhpRTn]\s++\S++|\s++-\S++|\s++\w+=\S++|\s++\d++)*+\s++)*+')
+_CONSUMERS = tuple(re.compile(p) for p in (
+    rb'\A\s*+' + _WRAP + _WORD
+    + rb'(?:passwd|chpasswd|smbpasswd|ldappasswd|kpasswd|vncpasswd|mkpasswd|cryptsetup|kinit'
+    rb'|su|mysql|mariadb|psql|sshpass)["\']?(?=[\s<>]|\Z)',
+    rb'\A\s*+' + _WORD + rb'sudo\s[^|]*?(?<=\s)(?:-[A-Za-z]*S|--stdin)(?=[\s<>]|\Z)',
+    rb'\A\s*+' + _WRAP + _WORD + rb'htpasswd\s[^|]*?(?<=\s)-[A-Za-z]*i(?=[\s<>]|\Z)',
+    rb'\A\s*+' + _WRAP + _WORD + rb'vault\s++login\s[^|]*?(?<=\s)(?:\w+=)?-(?=[\s<>]|\Z)',
+    rb'(?<=\s)(?:--?(?:pass(?:word|phrase)?-)?stdin|--pass(?:word|phrase)?-fd|--with-token'
+    rb'|-(?:pass|passin|passout|kpass)\s++stdin)(?![\w-])'))
+_FEEDER = re.compile(rb'(?:\A|[\s:;(`])' + _WORD + rb'(?:echo|printf|print|yes)(?=\s|\Z)(.*)')
+_PIPELINES = re.compile(rb'\|\||&&|[;&]')
+
+
+def _fed_secret(line):
+    """True when a feeder's unmasked word is piped into a stdin password reader."""
+    for pipeline in _PIPELINES.split(line):
+        parts = pipeline.split(b'|')
+        for k in range(1, len(parts)):
+            if not any(c.search(parts[k]) for c in _CONSUMERS):
+                continue
+            for part in parts[:k]:
+                fed = _FEEDER.search(part)
+                if fed and any(w.strip(b'"\'') != b'REDACTED' for w in fed[1].split()):
+                    return True
+    return False
+
+
 _SPLIT = re.compile(b'(' + _PROT + b')')
 _MASKED = re.compile(_PROT)
 _RUN = re.compile(rb'([.~]?)([A-Za-z0-9+/_=-]{24,})')
@@ -91,6 +126,8 @@ def pattern_hits(text):
         # A fingerprint reads as REDACTED, so its own `SECRET:` is no assignment.
         line = _MASKED.sub(b'REDACTED', line)
         found.extend((rule, num) for rule, regex in PATTERNS if regex.search(line))
+        if b'|' in line and _fed_secret(line):
+            found.append(('stdin-feed', num))
     return found
 
 

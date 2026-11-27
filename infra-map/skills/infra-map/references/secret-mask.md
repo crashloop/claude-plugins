@@ -70,6 +70,20 @@ A row's `sample` is one line the row is needed for, and `expect` marks the maske
 and untouched without it. To cover a new password reader, add a `consumer` row; to see
 through a new prefix command, add a `wrapper` row (name its options that take an argument).
 
+The second check backs this rule up on its own (`scan.py`, rule `stdin-feed`): a feeder
+word anywhere in a command, even behind a prefix such as `path:` or a count, piped into a
+command that reads a password on stdin, flags the line unless every fed word is `SECRET:` or
+`REDACTED`. Its consumer list is written apart from this table. When you add a `consumer`
+row, `test_stdin_consumers_stay_in_step_with_the_mask_table` fails until `scan.py` knows the
+command too.
+
+Known gaps, left on purpose:
+
+- `mysql -u root -p X db`: with a space after `-p`, mysql prompts for the password and reads
+  `X` as the database, so `X` is not masked.
+- The `stdin-feed` check does not follow carriers (`ssh host passwd`), here-strings or
+  here-documents; the mask does.
+
 ## Write the row
 
 1. `regex` is Perl. Put the secret inside the named capture `s`. Use `(?:` for every other

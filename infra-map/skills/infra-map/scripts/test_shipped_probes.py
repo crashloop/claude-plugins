@@ -569,20 +569,27 @@ def test_histories_print_every_line_and_skip_excluded_homes(shipped, tmp_path):
     for user in ('ann', 'um9'):
         (tmp_path / 'home' / user).mkdir(parents=True)
     (tmp_path / 'root').mkdir()
-    lines = [f'ls /srv/{n}' for n in range(500)] + PLANTED.read_text().splitlines()
+    lines = ([f'ls /srv/{n}' for n in range(500)] + PLANTED.read_text().splitlines()
+             + ['echo done'] * 3)
     (tmp_path / 'home' / 'ann' / '.bash_history').write_text('\n'.join(lines) + '\n')
+    (tmp_path / 'root' / '.zsh_history').write_text(': 1700000000:0;ls /opt\n')
     (tmp_path / 'home' / 'um9' / '.bash_history').write_text('ls /excluded-marker\n')
     code, out = run_body(item, '/usr/bin:/bin', [f'{tmp_path}/home/um9'])
     assert code == 0
-    got = parts(out)['lines']
+    got = parts(out)
     name = f'{tmp_path}/home/ann/.bash_history'
-    assert got == [f'{name}:{line}' for line in lines]
+    assert got[f'file {name}'] == lines  # every line, bare: the mask sees each command
+    assert got[f'file {tmp_path}/root/.zsh_history'] == [': 1700000000:0;ls /opt']
+    top = got['top commands']
+    assert top[:2] == ['count 4', 'echo done'] and len(top) == 80
     assert 'excluded-marker' not in out and 'um9' not in out
-    masked = parts(mask.run_mask(out, salt='test-salt', mode='full'))['lines']
-    assert len(masked) == len(lines)
-    assert 'Planted' not in '\n'.join(masked)  # every made-up value is masked
-    for kept in ('passwd', 'gcc -pthread -o app app.c', 'git log --oneline', 'echo done'):
-        assert f'{name}:{kept}' in masked, kept
+    masked = mask.run_mask(out, salt='test-salt', mode='full')
+    assert 'Planted' not in masked  # every made-up value is masked
+    assert scan.pattern_hits(masked.encode()) == []
+    kept = parts(masked)[f'file {name}']
+    assert len(kept) == len(lines)
+    for line in ('passwd', 'gcc -pthread -o app app.c', 'git log --oneline', 'echo done'):
+        assert line in kept, line
 
 
 def apt_history(tmp_path):

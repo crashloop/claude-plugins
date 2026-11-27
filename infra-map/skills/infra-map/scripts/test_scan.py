@@ -4,6 +4,7 @@ import ast
 import gzip
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -59,6 +60,66 @@ def test_clean_run_output_has_no_hit():
 ])
 def test_own_patterns_hit(line, rule):
     assert (rule, 2) in {(r, n) for r, n in scan.pattern_hits(f'first\n{line}\n'.encode())}
+
+
+PW = 'Planted' + 'Pw7q2x'
+# Passwords fed on stdin, as a shell history holds them.
+PIPED = [
+    f'echo {PW} | passwd --stdin bob',
+    f'echo {PW} | chpasswd',
+    f'echo bob:{PW} | chpasswd',
+    f'echo "{PW}" | docker login -u ci --password-stdin r.example.org',
+    f'echo -n {PW} | podman login --password-stdin r.example.org',
+    f"printf '%s\\n' {PW} | sudo -S true",
+    f': 1700000000:0;echo {PW} | chpasswd',
+]
+# How a history line reaches the mask: bare after a `## file` header, behind a uniq count,
+# and behind the per-line path prefix of grep -H (the form the mask cannot see).
+VARIANTS = {'bare': '{}', 'header': '## file /home/ann/.bash_history\n{}',
+            'count': '      5 {}', 'path': '/home/ann/.bash_history:{}'}
+
+
+@pytest.mark.parametrize('variant', VARIANTS)
+@pytest.mark.parametrize('line', PIPED)
+def test_piped_stdin_secret_is_masked_or_flagged(line, variant):
+    raw = VARIANTS[variant].format(line) + '\n'
+    assert 'stdin-feed' in {r for r, _ in scan.pattern_hits(raw.encode())}
+    masked = mask.run_mask(raw, salt='test-salt', mode='full')
+    if variant == 'path' and PW in masked:  # the mask missed it; the second check must not
+        assert 'stdin-feed' in {r for r, _ in scan.pattern_hits(masked.encode())}
+    else:
+        assert PW not in masked
+        assert scan.pattern_hits(masked.encode()) == []
+
+
+@pytest.mark.parametrize('line', [
+    'echo hello | tr a-z A-Z', 'echo REDACTED | chpasswd', 'yes | passwd bob',
+    'echo SECRET:0123456789ab | docker login --password-stdin r.example.org',
+    "printf 'SECRET:0123456789ab' REDACTED | sudo -S true", 'passwd bob', 'echo done',
+    'docker login --password-stdin r.example.org'])
+def test_no_stdin_feed_hit_without_an_unmasked_fed_value(line):
+    assert scan.pattern_hits(f'{line}\n'.encode()) == []
+
+
+@pytest.mark.parametrize('line', [
+    b'echo x | sudo ' + b'-n 5 ' * 200000 + b'true', b'echo x | ' + b'a/' * 500000 + b'b',
+    b'echo ' + b'x ' * 500000 + b'| passwd', b'echo x | htpasswd ' + b'-b ' * 300000,
+    b'| ' * 500000], ids=['sudo-options', 'folders', 'fed-words', 'htpasswd-options', 'pipes'])
+def test_stdin_feed_stays_linear_on_a_1_mb_line(line):
+    start = time.perf_counter()
+    scan.pattern_hits(line)
+    assert time.perf_counter() - start < 2.0
+
+
+def test_stdin_consumers_stay_in_step_with_the_mask_table():
+    rows = [r for r in mask.read_table(mask.PARAMS, mask.PARAM_COLUMNS)
+            if r['kind'] == 'consumer']
+    assert rows
+    for row in rows:
+        hits = {r for r, _ in scan.pattern_hits(row['sample'].encode() + b'\n')}
+        assert 'stdin-feed' in hits, row['id']
+        done = row['expect'].replace('§', 'SECRET:0123456789ab')
+        assert 'stdin-feed' not in {r for r, _ in scan.pattern_hits(done.encode())}, row['id']
 
 
 def test_short_values_and_paths_are_no_assignment():
