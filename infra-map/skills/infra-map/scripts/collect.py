@@ -1,0 +1,354 @@
+"""The collector: runs each host's bootstrap, writes the run folder, then the second check.
+
+CLI: `python3 -I collect.py TARGET_DIR [--profile quick|deep] [--only ID] [--host ID]
+[--no-outside] [--dry-run]`. Exit codes: 0 done; 2 bad target or arguments; 3 quarantined;
+4 a host was unreachable or its stream was cut (the others are still collected).
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+import bundle
+import mask
+import probes
+import scan
+import stream
+import target
+
+HERE = Path(__file__).parent
+SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
+               '-o', 'ServerAliveInterval=15')
+MAX_HOSTS = 4
+DEADLINE_SLACK = 60
+DEADLINE_CAP = 1800
+CHUNK = 65536
+EXIT_OK, EXIT_BAD, EXIT_QUARANTINED, EXIT_PARTIAL = 0, 2, 3, 4
+STREAM_LINE = re.compile(rb'^@@IM1 ([0-9a-f]{16}) (stream|done) (S[0-9]+)(?: (\S+))?\Z')
+
+
+def available_probes():
+    """The shipped probes, loaded and linted."""
+    return probes.load_probes([HERE / 'probes'])
+
+
+def transport_command(host):
+    """The command that runs a bootstrap read on stdin: `ssh ALIAS sh -s` or `sh -s`."""
+    if host.get('local') is True:
+        return ['sh', '-s']
+    return ['ssh', *SSH_OPTIONS, host['ssh'], 'sh', '-s']
+
+
+class _Process:
+    """The stdout chunks of a transport command; `close` kills it.
+
+    Raises OSError from iteration when the command exits 255 having printed nothing: ssh
+    could not reach the host.
+    """
+
+    def __init__(self, argv, script):
+        self.argv, self.got = argv, False
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.writer = threading.Thread(target=self._feed, args=(script.encode(),),
+                                       daemon=True)
+        self.writer.start()
+
+    def _feed(self, data):
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.close()
+        except (BrokenPipeError, ValueError, OSError):
+            pass
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        chunk = self.proc.stdout.read1(CHUNK)
+        if chunk:
+            self.got = True
+            return chunk
+        self.writer.join(5)
+        code = self.proc.wait()
+        if code == 255 and not self.got:
+            raise OSError(f'{self.argv[0]} exited 255: the host was not reached')
+        raise StopIteration
+
+    def close(self):
+        """Kills the command; what it printed so far stays with the reader."""
+        if self.proc.returncode is None:
+            self.proc.kill()
+
+
+def default_transport(host, script):
+    """Runs `script` on a host through `transport_command`; yields stdout as it comes."""
+    return _Process(transport_command(host), script)
+
+
+def host_deadline(chosen):
+    """The wall-clock limit of one host session: the probe timeouts plus slack, capped."""
+    return min(sum(p.timeout for p in chosen) + DEADLINE_SLACK, DEADLINE_CAP)
+
+
+def _receive(transport, host, script, deadline):
+    """Reads a transport until it ends or the deadline passes.
+
+    Returns:
+        (raw bytes, state): state is `ok`, `unreachable` (OSError, nothing read) or `cut`
+        (OSError after some output, or the deadline passed and the transport was closed).
+    """
+    try:
+        source = iter(transport(host, script))
+    except OSError:
+        return b'', 'unreachable'
+    chunks, box = [], {}
+
+    def pump():
+        try:
+            for chunk in source:
+                chunks.append(chunk)
+        except OSError:
+            box['oserror'] = True
+        except BaseException as exc:  # re-raised in the caller's thread
+            box['error'] = exc
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    reader.join(deadline)
+    expired = reader.is_alive()
+    if expired:
+        try:
+            getattr(source, 'close', lambda: None)()
+        except ValueError:
+            pass  # a generator still running in the reader: left to end on its own
+        reader.join(5)
+    if 'error' in box:
+        raise box['error']
+    raw = b''.join(list(chunks))
+    if box.get('oserror'):
+        return raw, 'cut' if raw else 'unreachable'
+    return raw, 'cut' if expired else 'ok'
+
+
+def _demux(raw):
+    """Streams of a raw output; a last record cut mid-way is dropped."""
+    recs = stream.records(raw)
+    try:
+        return stream.demux(recs)
+    except stream.StreamError:
+        return stream.demux(recs[:-1])
+
+
+def _expected(streams, nonce, host_ids, container_ids):
+    """Targets named by `stream` markers, each with its probe ids, and whether all are done."""
+    expected, opened, done = {'host': host_ids}, set(), set()
+    for tag, lines in streams.items():
+        for line in lines:
+            match = STREAM_LINE.match(line)
+            if not match or match[1].decode() != nonce or match[3].decode() != tag:
+                continue
+            if match[2] == b'done':
+                done.add(tag)
+            elif match[4] is not None:
+                opened.add(tag)
+                name = match[4].decode()
+                expected[name] = host_ids if name == 'host' else container_ids
+    return expected, 'S0' in opened and opened <= done
+
+
+def _collect_host(host, chosen, nonce, doc, run, transport):
+    """Collects one host and writes its bundle; returns its result record."""
+    start = time.monotonic()
+    host_ids = [p.id for p in chosen if p.scope in ('host', 'both')]
+    container_ids = [p.id for p in chosen if p.scope in ('container', 'both')]
+    script = stream.build_bootstrap(chosen, nonce=nonce, exclude=doc.get('exclude', []),
+                                    blackout=doc.get('heavy_blackout', []))
+    raw, state = _receive(transport, host, script, host_deadline(chosen))
+    result = {'id': host['id'], 'reachable': state != 'unreachable', 'privilege': None,
+              'gzip': None, 'state': state, 'sections': [], 'expected': {'host': host_ids}}
+    if state != 'unreachable':
+        try:
+            result['gzip'], result['privilege'] = stream.header(raw)
+            streams = _demux(raw)
+        except stream.StreamError:
+            streams, result['state'] = {}, 'cut'
+        result['expected'], complete = _expected(streams, nonce, host_ids, container_ids)
+        if not complete:
+            result['state'] = 'cut'
+        bundle.write_bundle(run / 'bundle' / f'{host["id"]}.txt.gz', streams, nonce)
+        result['sections'] = bundle.parse_streams(streams, nonce)
+    result['elapsed_s'] = round(time.monotonic() - start, 1)
+    return result
+
+
+def _write_private(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as out:
+        out.write(text)
+
+
+def _write_json(path, value):
+    _write_private(path, json.dumps(value, indent=2) + '\n')
+
+
+def _supplied(doc, folder):
+    """`{id, sha256, bytes}` for each supplied file; raises ValueError for a missing one."""
+    out = []
+    for i, item in enumerate(doc.get('supplied', [])):
+        if 'file' not in item:
+            continue
+        path = folder / item['file']
+        if not path.is_file():
+            raise ValueError(f'supplied[{i}].file: no such file')
+        data = path.read_bytes()
+        out.append({'id': item['id'], 'sha256': hashlib.sha256(data).hexdigest(),
+                    'bytes': len(data)})
+    return out
+
+
+def _fail(message):
+    print(message, file=sys.stderr)
+    return EXIT_BAD
+
+
+def _hosts(doc, only_host):
+    """The hosts with a transport, or the one named; raises ValueError for a bad name."""
+    hosts = [h for h in doc['hosts'] if 'ssh' in h or 'local' in h]
+    if only_host is None:
+        return hosts
+    named = [h for h in doc['hosts'] if h['id'] == only_host]
+    if not named:
+        raise ValueError(f'host: no host "{only_host}" in the target file')
+    if named[0] not in hosts:
+        raise ValueError(f'host: "{only_host}" has no ssh or local entry')
+    return named
+
+
+def _summary(results):
+    """The summary table: one row per host, statuses counted from coverage."""
+    rows = [('host', 'state', *bundle.STATUSES, 'seconds')]
+    for res in results:
+        counts = dict.fromkeys(bundle.STATUSES, 0)
+        for probes_ in res['coverage'].values():
+            for value in probes_.values():
+                counts[value['status']] += 1
+        rows.append((res['id'], res['state'], *(str(counts[s]) for s in bundle.STATUSES),
+                     f'{res["elapsed_s"]:.1f}'))
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return '\n'.join('  '.join(cell.ljust(w) if i < 2 else cell.rjust(w)
+                               for i, (cell, w) in enumerate(zip(row, widths)))
+                     for row in rows)
+
+
+def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry_run=False,
+            transport=None):
+    """Collects a target: every host with a transport, in parallel, at most four at once.
+
+    Args:
+        target_dir: The folder holding `target.json`; the run goes to `runs/<stamp>`.
+        profile: `quick` or `deep`; None takes the target file's, else `quick`.
+        only: One probe id to run alone.
+        host: One host id to collect alone.
+        outside: Run the outside probes; this collector does not have them yet.
+        dry_run: Print each host's bootstrap and contact nothing.
+        transport: `transport(host, script) -> Iterator[bytes]`, raising OSError when the
+            host cannot be reached; None runs `ssh` or `sh` (see `transport_command`).
+
+    Returns:
+        The exit code: 0, 2, 3 or 4 (see the module docstring).
+    """
+    del outside  # accepted for the CLI; the outside probes come later
+    folder = Path(target_dir)
+    try:
+        doc = target.load_target(folder / 'target.json')
+    except target.TargetError as exc:
+        return _fail('\n'.join(exc.errors))
+    profile = profile or doc.get('profile', 'quick')
+    try:
+        chosen = probes.select(available_probes(), profile=profile, only=only)
+        hosts = _hosts(doc, host)
+        supplied = _supplied(doc, folder)
+        scripts = {h['id']: stream.build_bootstrap(
+            chosen, nonce=secrets.token_hex(8), exclude=doc.get('exclude', []),
+            blackout=doc.get('heavy_blackout', [])) for h in hosts} if dry_run else {}
+    except probes.ProbeError as exc:
+        return _fail('\n'.join(exc.errors))
+    except ValueError as exc:
+        return _fail(str(exc))
+    if dry_run:
+        for hid, script in scripts.items():
+            print(f'# host: {hid}\n{script}')
+        return EXIT_OK
+    try:
+        run = target.new_run(folder, datetime.now(timezone.utc))
+    except FileExistsError:
+        return _fail('a run with the same stamp exists; retry in a second')
+    return _run(run, doc, hosts, chosen, profile, only, supplied,
+                transport or default_transport)
+
+
+def _run(run, doc, hosts, chosen, profile, only, supplied, transport):
+    start, nonce = time.monotonic(), secrets.token_hex(8)
+    with ThreadPoolExecutor(max_workers=max(1, min(MAX_HOSTS, len(hosts)))) as pool:
+        results = list(pool.map(
+            lambda h: _collect_host(h, chosen, nonce, doc, run, transport), hosts))
+    cover, summary = {}, dict.fromkeys(bundle.STATUSES, 0)
+    for res in results:
+        got = bundle.coverage(res['sections'], res['expected'])
+        res['coverage'] = cover[res['id']] = got['targets']
+        for status, count in got['summary'].items():
+            summary[status] += count
+    _write_json(run / 'coverage.json', {'hosts': cover, 'summary': summary})
+    hits = [(res['id'], hit) for res in results for hit in scan.scan_sections(res['sections'])]
+    if hits:
+        _write_private(run / 'QUARANTINED', ''.join(
+            f'{hid}: {h.probe} {h.target} line {h.line} {h.rule}\n' for hid, h in hits))
+    _write_json(run / 'run.json', {
+        'schema': 1, 'stamp': run.name, 'target': doc['id'], 'profile': profile,
+        'only': only,
+        'hosts': [{k: res[k] for k in ('id', 'reachable', 'elapsed_s', 'privilege', 'gzip')}
+                  for res in results],
+        'elapsed_s': round(time.monotonic() - start, 1),
+        'rules': {'params': hashlib.sha256(mask.PARAMS.read_bytes()).hexdigest(),
+                  'tokens': hashlib.sha256(mask.TOKENS.read_bytes()).hexdigest()},
+        'scanner': scan.external_scanner(), 'supplied': supplied,
+        'quarantined': bool(hits)})
+    print(_summary(results))
+    print(f'run: {run}')
+    if hits:
+        print(f'QUARANTINED: {len(hits)} hits; the run must not be read or reported')
+        for hid, h in hits:
+            print(f'  {hid}: {h.probe} {h.target} line {h.line} {h.rule}')
+        return EXIT_QUARANTINED
+    return EXIT_PARTIAL if any(res['state'] != 'ok' for res in results) else EXIT_OK
+
+
+def main(argv=None):
+    """Command line entry point; returns the exit code."""
+    parser = argparse.ArgumentParser(prog='collect.py')
+    parser.add_argument('target_dir')
+    parser.add_argument('--profile', choices=('quick', 'deep'))
+    parser.add_argument('--only')
+    parser.add_argument('--host')
+    parser.add_argument('--no-outside', action='store_true')
+    parser.add_argument('--dry-run', action='store_true')
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_OK if exc.code == 0 else EXIT_BAD
+    return collect(Path(args.target_dir), profile=args.profile, only=args.only,
+                   host=args.host, outside=not args.no_outside, dry_run=args.dry_run)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

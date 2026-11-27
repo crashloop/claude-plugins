@@ -429,6 +429,25 @@ def test_records_reads_both_headers():
     assert stream.records(b'IM1 gzip\n' + gzip.compress(body)) == [b'S0.\ta', b'S0.\tb']
     with pytest.raises(stream.StreamError):
         stream.records(b'hello\n' + body)
+    assert stream.records(b'IM1 plain sudo\n' + body) == [b'S0.\ta', b'S0.\tb']
+    for bad in (b'IM1 plain admin\n', b'IM1 gzip root \n'):
+        with pytest.raises(stream.StreamError):
+            stream.records(bad + body)
+
+
+def test_header_reads_compression_and_privilege():
+    assert stream.header(b'IM1 gzip root\n\x1f\x8b') == (True, 'root')
+    assert stream.header(b'IM1 plain none\nS0.\tx\n') == (False, 'none')
+    assert stream.header(b'IM1 plain\n') == (False, None)
+    for bad in (b'', b'IM1 gzip', b'IM1 zip root\n', b'IM1 gzip admin\n'):
+        with pytest.raises(stream.StreamError):
+            stream.header(bad)
+
+
+@pytest.mark.parametrize('priv', ['root', 'sudo', 'none'])
+def test_first_line_names_the_privilege(priv):
+    raw, _ = run_fake(build([p for p in QUICK if p.id == 't.ok'], nonce=NONCE), priv=priv)
+    assert stream.header(raw) == (True, priv)
 
 
 @pytest.mark.skipif(shutil.which('strace') is None, reason='strace is not installed')

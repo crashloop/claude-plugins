@@ -15,6 +15,7 @@ NONCE = re.compile(r'^[0-9a-f]{16}\Z')
 PROBE_ID = re.compile(r'^[a-z0-9_]+\.[a-z0-9_]+\Z')
 COMMAND = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.+-]*\Z')
 RECORD = re.compile(rb'(S(?:0|[1-9][0-9]*))([.+])\t')
+HEADER = re.compile(rb'^IM1 (gzip|plain)(?: (root|sudo|none))?\Z')
 SYSTEM_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 NO_TMP = '/nonexistent-infra-map'
 SIDECAR_FD = '/dev/fd/3'
@@ -334,10 +335,10 @@ im_main() {
         im_gz=
     fi
     if [ -n "$im_gz" ]; then
-        printf 'IM1 gzip\n'
+        printf 'IM1 gzip %s\n' "$im_priv"
         im_all | "$im_gz" -c
     else
-        printf 'IM1 plain\n'
+        printf 'IM1 plain %s\n' "$im_priv"
         im_all | cat
     fi
 }
@@ -434,6 +435,23 @@ def build_bootstrap(probes, *, nonce, exclude=(), blackout=(), max_streams=4,
                       LIB, funcs, HOST, main])
 
 
+def header(raw):
+    """Reads the first line of a host's raw output: `IM1 gzip|plain [root|sudo|none]`.
+
+    Returns:
+        (compressed, privilege): privilege is None when the line does not name it.
+
+    Raises:
+        StreamError: The first line is missing or malformed.
+    """
+    head, newline, _ = raw.partition(b'\n')
+    match = HEADER.match(head)
+    if not newline or not match:
+        raise StreamError('the first line is not IM1 gzip or IM1 plain')
+    priv = match[2].decode() if match[2] else None
+    return match[1] == b'gzip', priv
+
+
 def records(raw):
     """Splits a host's raw output into wire records, after its `IM1` first line.
 
@@ -444,17 +462,17 @@ def records(raw):
         The records, without their newlines.
 
     Raises:
-        StreamError: The first line is not `IM1 gzip` or `IM1 plain`.
+        StreamError: The first line is not `IM1 gzip` or `IM1 plain`, with an optional
+            privilege word.
     """
-    head, _, body = raw.partition(b'\n')
-    if head == b'IM1 gzip':
+    compressed, _ = header(raw)
+    body = raw.partition(b'\n')[2]
+    if compressed:
         inflate = zlib.decompressobj(31)
         try:
             body = inflate.decompress(body)
         except zlib.error as exc:
             raise StreamError('the gzip stream is corrupt') from exc
-    elif head != b'IM1 plain':
-        raise StreamError('the first line is not IM1 gzip or IM1 plain')
     lines = body.split(b'\n')
     if lines and lines[-1] == b'':
         lines.pop()

@@ -88,6 +88,25 @@ def test_coverage_counts(shell):
         'status': 'error', 'reason': '-', 'rc': None, 'ms': None, 'bytes': 0}
 
 
+def test_read_run_reads_each_host_bundle(tmp_path):
+    (tmp_path / 'bundle').mkdir()
+    bundle.write_bundle(tmp_path / 'bundle' / 'web.txt.gz', _streams(), NONCE)
+    bundle.write_bundle(tmp_path / 'bundle' / 'db.txt.gz', {'S0': _streams()['S0']}, NONCE)
+    got = bundle.read_run(tmp_path)
+    assert sorted(got) == ['db', 'web']
+    assert got['web'] == bundle.parse_streams(_streams(), NONCE)
+    assert [s.probe for s in got['db']] == ['t.ok', 't.bin', 't.root']
+
+
+def test_read_run_refuses_quarantined(tmp_path):
+    (tmp_path / 'bundle').mkdir()
+    bundle.write_bundle(tmp_path / 'bundle' / 'web.txt.gz', _streams(), NONCE)
+    (tmp_path / 'QUARANTINED').write_text('web: t.ok host line 1 mask\n', encoding='utf-8')
+    with pytest.raises(bundle.Quarantined):
+        bundle.read_run(tmp_path)
+    assert sorted(bundle.read_run(tmp_path, allow_quarantined=True)) == ['web']
+
+
 def test_coverage_keeps_sections_it_did_not_expect():
     sections = bundle.parse_streams(_streams(), NONCE)
     cov = bundle.coverage(sections, {'host': ['t.ok']})

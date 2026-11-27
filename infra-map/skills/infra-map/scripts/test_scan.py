@@ -1,0 +1,166 @@
+"""Tests for the second secret check. Planted values are made up; most are built by joining
+parts, so no scanner of this repository reads them as live secrets."""
+import ast
+import json
+from pathlib import Path
+
+import pytest
+
+import bundle
+import mask
+import scan
+
+HERE = Path(__file__).parent
+AWS = 'AKIA' + 'PLANTEDXXQWERTY7'
+JWT = 'eyJ' + 'hbGciOiJIUzI1NiJ9' + '.eyJ' + 'zdWIiOiJwbGFudGVkIn0' + '.' + 'c2lnbmF0dXJlcGxhbnRlZA'
+KEY = '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----'
+
+
+@pytest.fixture(autouse=True)
+def _no_external_scanner(monkeypatch):
+    monkeypatch.setattr(scan, 'external_scanner', lambda: None)
+
+
+def sec(text, *, probe='t.ok', target='host', mode='full'):
+    return bundle.Section(probe, target, mode, 'ok', '-', 0, 1, text.encode())
+
+
+@pytest.mark.parametrize('mode', ['full', 'named'])
+def test_scan_ignores_masked_forms(mode):
+    text = ('one\nmysql -uroot -pSECRET:0123456789ab\npassword=SECRET:0123456789ab\n'
+            'token: REDACTED\nAuthorization: SECRET:0123456789ab\n'
+            'x https://bob:SECRET:0123456789ab@h/x\nPasswordAuthentication yes\n'
+            'token_file=/etc/x/token\n')
+    assert scan.scan_sections([sec(text, mode=mode)]) == []
+
+
+def test_clean_run_output_has_no_hit():
+    assert scan.scan_sections([sec('one\ntwo\n'), sec('', probe='t.root'),
+                               sec('Linux\n', target='container:c1')]) == []
+
+
+@pytest.mark.parametrize('line, rule', [
+    (KEY, 'private-key'),
+    ('url https://bob:' + 'PLANTED_9q' + '@db.example/x', 'url-credential'),
+    ('Authorization: Basic ' + 'UExBTlRFRDpYWQ', 'authorization'),
+    ('DB_PASSWORD=' + 'PLANTED_7z', 'assignment'),
+    ('"api_token": "' + 'PLANTED_5k' + '"', 'assignment'),
+    ('client_secret: ' + 'PLANTED_3m', 'assignment'),
+    (AWS, 'aws-key-id'),
+    ('bearer ' + JWT, 'jwt'),
+])
+def test_own_patterns_hit(line, rule):
+    assert (rule, 2) in {(r, n) for r, n in scan.pattern_hits(f'first\n{line}\n'.encode())}
+
+
+def test_short_values_and_paths_are_no_assignment():
+    assert scan.pattern_hits(b'secret=abc\ntoken_file=/etc/x/token\npass: ~/k\n') == []
+
+
+def test_a_hit_names_a_line_never_a_value():
+    hits = scan.scan_sections([sec('ok\nDB_PASSWORD=' + 'PLANTED_7z' + '\n', probe='t.env',
+                                   target='container:c1')])
+    assert hits
+    assert {(h.probe, h.target, h.line) for h in hits} == {('t.env', 'container:c1', 2)}
+    assert scan.Hit._fields == ('probe', 'target', 'line', 'rule')
+    assert all('PLANTED' not in repr(h) for h in hits)
+
+
+def test_mask_check_finds_what_the_target_filter_missed():
+    hits = scan.scan_sections([sec('a\nb\nmysql -uroot -p' + 'PLANTED_1x' + '\n')])
+    assert ('mask', 3) in {(h.rule, h.line) for h in hits}
+
+
+def test_random_token_rule_in_full_sections_only():
+    token = 'Zq8' + 'vR2mX7pL4kN9tB6wC3yH5jD1'
+    assert {h.rule for h in scan.scan_sections([sec(f'id {token}\n')])} >= {'random-token'}
+    assert scan.scan_sections([sec(f'id {token}\n', mode='named')]) == []
+    assert scan.scan_sections([sec('/usr/lib/x86_64-linux-gnu/libsystemd.so.0\n')]) == []
+
+
+def test_sections_are_checked_apart():
+    # Masks are stateful; a key block opened in one section must not run into the next.
+    hits = scan.scan_sections([sec(KEY + '\n', probe='t.a'), sec('plain\n', probe='t.b')])
+    assert {h.probe for h in hits} == {'t.a'}
+
+
+def test_scan_patterns_are_independent(monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError('the own patterns read the mask tables')
+    monkeypatch.setattr(mask, 'read_table', refuse)
+    monkeypatch.setattr(mask, 'rules_text', refuse)
+    assert [r for r, _ in scan.pattern_hits(f'{AWS}\n'.encode())] == ['aws-key-id']
+    tree = ast.parse((HERE / 'scan.py').read_text(encoding='utf-8'))
+    names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+             and isinstance(n.value, ast.Name) and n.value.id == 'mask'}
+    assert names <= {'run_bytes'}
+    source = (HERE / 'scan.py').read_text(encoding='utf-8')
+    assert 'params.tsv' not in source and 'tokens.tsv' not in source
+
+
+def test_external_scanner_prefers_gitleaks(monkeypatch):
+    monkeypatch.undo()
+    found = {'gitleaks': '/x/gitleaks', 'trufflehog': '/x/trufflehog'}
+    monkeypatch.setattr(scan.shutil, 'which', found.get)
+    assert scan.external_scanner() == 'gitleaks'
+    del found['gitleaks']
+    assert scan.external_scanner() == 'trufflehog'
+    found.clear()
+    assert scan.external_scanner() is None
+
+
+class FakeRun:
+    """Stands in for subprocess.run: records argv, writes a report, keeps the folder name."""
+
+    def __init__(self, report):
+        self.report, self.calls, self.folders = report, [], []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        folder = Path(argv[-1])
+        self.folders.append(folder)
+        files = sorted(p.name for p in folder.iterdir())
+        out = self.report(argv, folder, files)
+
+        class Done:
+            returncode = 0
+            stdout = out
+            stderr = b''
+        return Done()
+
+
+def test_gitleaks_runs_redacted_on_a_removed_copy():
+    def report(argv, folder, files):
+        path = Path(argv[argv.index('--report-path') + 1])
+        path.write_text(json.dumps([{'File': str(folder / files[1]), 'StartLine': 2,
+                                     'RuleID': 'generic-api-key', 'Secret': 'REDACTED'}]))
+        return b''
+    run = FakeRun(report)
+    sections = [sec('a\n', probe='t.a'), sec('b\nc\n', probe='t.b', target='container:c1')]
+    hits = scan.external_hits('gitleaks', sections, run=run)
+    assert hits == [scan.Hit('t.b', 'container:c1', 2, 'gitleaks:generic-api-key')]
+    assert '--redact' in run.calls[0] and run.calls[0][:2] == ['gitleaks', 'dir']
+    assert not run.folders[0].exists()
+
+
+def test_trufflehog_never_verifies():
+    def report(argv, folder, files):
+        row = {'DetectorName': 'AWS', 'Raw': 'never kept',
+               'SourceMetadata': {'Data': {'Filesystem': {'file': str(folder / files[0]),
+                                                          'line': 1}}}}
+        return (json.dumps(row) + '\n').encode()
+    run = FakeRun(report)
+    hits = scan.external_hits('trufflehog', [sec('a\n', probe='t.a')], run=run)
+    assert hits == [scan.Hit('t.a', 'host', 1, 'trufflehog:AWS')]
+    argv = run.calls[0]
+    assert '--no-verification' in argv and '--no-update' in argv
+    assert not run.folders[0].exists()
+
+
+def test_a_failing_scanner_is_a_hit():
+    class Failed:
+        returncode = 2
+        stdout = b''
+        stderr = b'boom'
+    hits = scan.external_hits('trufflehog', [sec('a\n')], run=lambda *a, **k: Failed())
+    assert hits == [scan.Hit('-', '-', 0, 'trufflehog:failed')]

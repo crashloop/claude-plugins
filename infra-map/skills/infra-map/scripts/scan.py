@@ -1,0 +1,217 @@
+"""The second secret check: runs on the workstation over the sections of a finished run.
+
+Four checks, each independent of the target filter's result: (1) the mask, run again here,
+changes nothing; (2) a short pattern list of this file, not the rule tables; (3) in `full`
+sections, the random-token rule; (4) gitleaks or trufflehog, when installed, over a plain
+copy in a temp folder that is removed. A hit names a section and a line, never a value.
+"""
+import json
+import math
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
+
+import mask
+
+SCANNERS = ('gitleaks', 'trufflehog')
+SCANNER_TIMEOUT = 600
+_PROT = rb'(?:SECRET:[0-9a-f]{12}(?![0-9A-Za-z_])|REDACTED(?![0-9A-Za-z_]))'
+_SCHEME = rb'(?:basic|bearer|digest|token|negotiate|aws4-hmac-sha256)'
+# Written here, apart from the mask tables, so one mistake cannot blind both checks.
+PATTERNS = (
+    ('private-key', re.compile(rb'-----BEGIN[ A-Z0-9_-]*PRIVATE KEY')),
+    ('url-credential', re.compile(rb'[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]+:(?!' + _PROT
+                                  + rb')[^\s/@]+@')),
+    ('authorization', re.compile(
+        rb'(?i)\bauthorization["\']?\s*[:=]\s*["\']?(?:' + _SCHEME + rb'\s+(?!' + _PROT
+        + rb')[^\s"\']{4,}|(?!' + _PROT + rb')(?!' + _SCHEME + rb'\b)[^\s"\']{6,})')),
+    ('assignment', re.compile(
+        rb'(?i)[A-Za-z0-9_.-]*(?:pass|secret|token)[A-Za-z0-9_.-]*["\']?\s*(?:=|:)\s*["\']?'
+        rb'(?!' + _PROT + rb')(?![/~.]/?)[^\s"\',;}]{6,}')),
+    ('aws-key-id', re.compile(rb'(?<![A-Z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}(?![A-Z0-9])')),
+    ('jwt', re.compile(rb'\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}')),
+)
+_SPLIT = re.compile(b'(' + _PROT + b')')
+_MASKED = re.compile(_PROT)
+_RUN = re.compile(rb'([.~]?)([A-Za-z0-9+/_=-]{24,})')
+_HEX = re.compile(rb'(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])')
+
+
+class Hit(NamedTuple):
+    """One finding: the section (probe, target), its 1-based line and the rule. No value."""
+    probe: str
+    target: str
+    line: int
+    rule: str
+
+
+def pattern_hits(text):
+    """Applies the pattern list to a section's bytes.
+
+    Returns:
+        (rule, line) pairs, one per rule and line, lines numbered from 1.
+    """
+    found = []
+    for num, line in enumerate(text.split(b'\n'), 1):
+        # A fingerprint reads as REDACTED, so its own `SECRET:` is no assignment.
+        line = _MASKED.sub(b'REDACTED', line)
+        found.extend((rule, num) for rule, regex in PATTERNS if regex.search(line))
+    return found
+
+
+def _entropy(word):
+    counts = Counter(word)
+    return -sum(n / len(word) * math.log2(n / len(word)) for n in counts.values())
+
+
+def _tokenish(word):
+    return (len(word) >= 24 and re.search(rb'[0-9]', word) is not None
+            and re.search(rb'[A-Za-z]', word) is not None and _entropy(word) >= 4.0)
+
+
+def _random_word(pre, word):
+    # A path (holds / and no =, starts with / or follows . or ~) is tested per segment.
+    if b'/' in word and b'=' not in word and (pre or word.startswith(b'/')):
+        return any(_tokenish(part) for part in word.split(b'/'))
+    return _tokenish(word)
+
+
+def random_token_lines(text):
+    """Lines (from 1) holding a random-looking token or a long hex run outside masked forms."""
+    found = []
+    for num, line in enumerate(text.split(b'\n'), 1):
+        gaps = _SPLIT.split(line)[::2]
+        if any(_random_word(m[1], m[2]) for gap in gaps for m in _RUN.finditer(gap)) or any(
+                _HEX.search(gap) for gap in gaps):
+            found.append(num)
+    return found
+
+
+def _mask_hits(sections):
+    """Runs the mask once over all sections, each between its own markers (check 1).
+
+    Returns:
+        A dict from section index to its hit, at the first line the mask changes.
+    """
+    nonce = secrets.token_hex(8)
+    begins, ends, parts = [], [], []
+    for i, sec in enumerate(sections):
+        begins.append(f'@@IM1 {nonce} begin scan.s{i} {sec.mask}'.encode())
+        ends.append(f'@@IM1 {nonce} end scan.s{i} ok 0 0 -'.encode())
+        parts.append(begins[-1] + b'\n' + sec.text + b'\n' + ends[-1] + b'\n')
+    out = mask.run_bytes(b''.join(parts), salt=secrets.token_hex(32), nonce=nonce)
+    lines, at, hits = out.split(b'\n'), 0, {}
+    for i, sec in enumerate(sections):
+        try:
+            start = lines.index(begins[i], at) + 1
+            stop = lines.index(ends[i], start)
+        except ValueError:
+            hits[i] = Hit(sec.probe, sec.target, 1, 'mask')
+            continue
+        got, want = lines[start:stop], sec.text.split(b'\n')
+        at = stop + 1
+        if got != want:
+            diff = next((n for n, (a, b) in enumerate(zip(got, want)) if a != b),
+                        min(len(got), len(want)))
+            hits[i] = Hit(sec.probe, sec.target, diff + 1, 'mask')
+    return hits
+
+
+def external_scanner():
+    """The installed external scanner: `gitleaks`, else `trufflehog`, else None."""
+    return next((name for name in SCANNERS if shutil.which(name)), None)
+
+
+def _scanner_argv(name, folder, report):
+    if name == 'gitleaks':
+        return ['gitleaks', 'dir', '--no-banner', '--redact', '--exit-code', '0',
+                '--report-format', 'json', '--report-path', str(report), str(folder)]
+    # Never verify: verification sends the found value to its service.
+    return ['trufflehog', 'filesystem', '--no-verification', '--no-update', '--json',
+            '--no-color', str(folder)]
+
+
+def _findings(name, proc, report):
+    """(file name, line, rule) per finding; a value is never read into the result."""
+    if name == 'gitleaks':
+        rows = json.loads(report.read_text(encoding='utf-8') or '[]')
+        return [(Path(r['File']).name, int(r['StartLine']), r['RuleID']) for r in rows]
+    out = []
+    for raw in proc.stdout.splitlines():
+        if raw.strip():
+            row = json.loads(raw)
+            meta = row['SourceMetadata']['Data']['Filesystem']
+            out.append((Path(meta['file']).name, int(meta.get('line', 0)),
+                        row['DetectorName']))
+    return out
+
+
+def external_hits(name, sections, *, run=subprocess.run):
+    """Runs an external scanner over a plain copy of the sections, one file per section.
+
+    The copy lives in a private temp folder removed afterwards. A scanner that fails, or
+    whose report does not parse, counts as one hit: the check fails closed.
+
+    Args:
+        name: `gitleaks` or `trufflehog`.
+        sections: The sections to scan.
+        run: `subprocess.run` or a stand-in for tests.
+
+    Returns:
+        The hits, rule `<name>:<rule id>`.
+    """
+    root = Path(tempfile.mkdtemp(prefix='im-scan-'))
+    try:
+        folder, report = root / 'data', root / 'report.json'
+        folder.mkdir(mode=0o700)
+        for i, sec in enumerate(sections):
+            (folder / f'{i}.txt').write_bytes(sec.text)
+        proc = run(_scanner_argv(name, folder, report), capture_output=True,
+                   timeout=SCANNER_TIMEOUT, check=False)
+        try:
+            if proc.returncode != 0:
+                raise ValueError('scanner failed')
+            found = _findings(name, proc, report)
+        except (ValueError, KeyError, TypeError, OSError):
+            return [Hit('-', '-', 0, f'{name}:failed')]
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    hits = []
+    for file_name, line, rule in found:
+        stem = file_name.removesuffix('.txt')
+        sec = sections[int(stem)] if stem.isdigit() and int(stem) < len(sections) else None
+        hits.append(Hit(sec.probe if sec else '-', sec.target if sec else '-', line,
+                        f'{name}:{rule}'))
+    return hits
+
+
+def scan_sections(sections):
+    """Runs the four checks over sections of one host.
+
+    Args:
+        sections: `bundle.Section` values.
+
+    Returns:
+        The hits in section order, then the external scanner's; empty when clean.
+    """
+    sections = list(sections)
+    if not sections:
+        return []
+    hits = []
+    masked = _mask_hits(sections)
+    for i, sec in enumerate(sections):
+        if i in masked:
+            hits.append(masked[i])
+        hits.extend(Hit(sec.probe, sec.target, n, rule) for rule, n in pattern_hits(sec.text))
+        if sec.mask == 'full':
+            hits.extend(Hit(sec.probe, sec.target, n, 'random-token')
+                        for n in random_token_lines(sec.text))
+    name = external_scanner()
+    if name is not None:
+        hits.extend(external_hits(name, sections))
+    return hits

@@ -8,6 +8,7 @@ import gzip
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 STATUSES = ('ok', 'skipped', 'missing', 'timeout', 'error')
 HEADER = re.compile(rb'^IM1 ([0-9a-f]{16})\Z')
@@ -16,6 +17,10 @@ TAG = re.compile(r'^S(?:0|[1-9][0-9]*)\Z')
 
 class BundleError(Exception):
     """A bundle file is malformed."""
+
+
+class Quarantined(Exception):
+    """The run holds a `QUARANTINED` marker: its second check found a secret."""
 
 
 @dataclass(frozen=True)
@@ -144,6 +149,26 @@ def read_bundle(path):
     if lines[-1] == b'':
         lines.pop()
     return _parse(lines[1:], match[1].decode())
+
+
+def read_run(run_dir, *, allow_quarantined=False):
+    """Reads every host bundle of a run folder.
+
+    Args:
+        run_dir: The run folder, holding `bundle/<host id>.txt.gz`.
+        allow_quarantined: Read a quarantined run too (to inspect the hits, never to report).
+
+    Returns:
+        A dict from host id to its sections, in host id order.
+
+    Raises:
+        Quarantined: The run holds a `QUARANTINED` file and `allow_quarantined` is False.
+    """
+    run_dir = Path(run_dir)
+    if (run_dir / 'QUARANTINED').exists() and not allow_quarantined:
+        raise Quarantined(f'{run_dir}: quarantined, the second check found a secret')
+    return {path.name[:-len('.txt.gz')]: read_bundle(path)
+            for path in sorted((run_dir / 'bundle').glob('*.txt.gz'))}
 
 
 def coverage(sections, expected):

@@ -1,0 +1,403 @@
+"""Tests for the collect driver. Every host is the fake target; nothing is contacted."""
+import dataclasses
+import gzip
+import hashlib
+import io
+import json
+import stat
+import threading
+import time
+import zlib
+
+import pytest
+
+import bundle
+import collect
+import mask
+import scan
+import stream
+from conftest import FAKEBIN, run_fake
+from test_stream import ALL
+
+FAST = [p for p in ALL if p.id in ('t.ok', 't.fail', 't.needs', 't.root', 't.container',
+                                   't.heavy')]
+RUN_KEYS = {'schema', 'stamp', 'target', 'profile', 'only', 'hosts', 'elapsed_s', 'rules',
+            'scanner', 'supplied', 'quarantined'}
+HOST_KEYS = {'id', 'reachable', 'elapsed_s', 'privilege', 'gzip'}
+LEAK = 'PLANTED_LEAK_77'
+
+
+@pytest.fixture(autouse=True)
+def _fixture_probes(monkeypatch):
+    monkeypatch.setattr(collect, 'available_probes', lambda: list(FAST))
+    monkeypatch.setattr(scan, 'external_scanner', lambda: None)
+
+
+def make_target(folder, hosts=None, **extra):
+    doc = {'schema': 1, 'id': 'demo', 'hosts': hosts or [{'id': 'web', 'ssh': 'web-alias'}],
+           **extra}
+    (folder / 'target.json').write_text(json.dumps(doc), encoding='utf-8')
+    return folder
+
+
+def fake(calls=None, *, containers=None, no_shell=(), priv='root', mangle=None):
+    """A transport running each script on the fake target; `containers` maps host id."""
+    def transport(host, script):
+        if calls is not None:
+            calls.append((host['id'], script))
+        boot = script.replace(f'PATH="{stream.SYSTEM_PATH}:',
+                              f'PATH="{FAKEBIN}:{stream.SYSTEM_PATH}:')
+        raw, _ = run_fake(boot, priv=priv, containers=(containers or {}).get(host['id'], ()),
+                          no_shell=no_shell)
+        if mangle is not None:
+            raw = mangle(host, raw)
+        for at in range(0, len(raw), 4096):
+            yield raw[at:at + 4096]
+    return transport
+
+
+def plain(raw):
+    """A raw host output as (first line, uncompressed body)."""
+    head, _, body = raw.partition(b'\n')
+    if head.startswith(b'IM1 gzip'):
+        body = zlib.decompress(body, 31)
+    return head.replace(b'gzip', b'plain'), body
+
+
+def run_dir(folder):
+    (one,) = (folder / 'runs').iterdir()
+    return one
+
+
+def load(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def test_quick_run_writes_the_run_folder(tmp_path, capsys):
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake(containers={'web': ['c1']})) == 0
+    run = run_dir(target)
+    assert stat.S_IMODE((run / 'bundle' / 'web.txt.gz').stat().st_mode) == 0o600
+    meta = load(run / 'run.json')
+    assert set(meta) == RUN_KEYS
+    assert (meta['schema'], meta['target'], meta['profile'], meta['only']) == (
+        1, 'demo', 'quick', None)
+    assert meta['stamp'] == run.name and meta['quarantined'] is False
+    assert meta['scanner'] is None and meta['supplied'] == []
+    assert meta['rules'] == {
+        'params': hashlib.sha256(mask.PARAMS.read_bytes()).hexdigest(),
+        'tokens': hashlib.sha256(mask.TOKENS.read_bytes()).hexdigest()}
+    (host,) = meta['hosts']
+    assert set(host) == HOST_KEYS
+    assert (host['id'], host['reachable'], host['privilege'], host['gzip']) == (
+        'web', True, 'root', True)
+    cov = load(run / 'coverage.json')
+    assert sorted(cov['hosts']['web']) == ['container:c1', 'host']
+    assert cov['hosts']['web']['host']['t.ok']['status'] == 'ok'
+    assert cov['hosts']['web']['host']['t.fail']['status'] == 'error'
+    assert cov['hosts']['web']['container:c1']['t.container']['status'] == 'ok'
+    assert 't.heavy' not in cov['hosts']['web']['host']
+    assert cov['summary'] == {'ok': 4, 'skipped': 0, 'missing': 1, 'timeout': 0, 'error': 1}
+    sections = bundle.read_run(run)['web']
+    assert {(s.target, s.probe) for s in sections} >= {('host', 't.ok'),
+                                                        ('container:c1', 't.ok')}
+    out = capsys.readouterr().out
+    assert 'web' in out and 'ok' in out and not (run / 'QUARANTINED').exists()
+
+
+def test_profile_comes_from_the_target_file(tmp_path):
+    target = make_target(tmp_path, profile='deep')
+    calls = []
+    assert collect.collect(target, transport=fake(calls)) == 0
+    assert 'im_run t.heavy' in calls[0][1]
+    assert load(run_dir(target) / 'run.json')['profile'] == 'deep'
+
+
+def test_only_runs_one_probe(tmp_path, capsys):
+    target = make_target(tmp_path)
+    calls = []
+    assert collect.collect(target, only='t.ok', transport=fake(calls)) == 0
+    assert 'im_run t.ok ' in calls[0][1] and 'im_run t.fail ' not in calls[0][1]
+    cov = load(run_dir(target) / 'coverage.json')
+    assert list(cov['hosts']['web']['host']) == ['t.ok']
+    assert load(run_dir(target) / 'run.json')['only'] == 't.ok'
+    assert collect.collect(target, only='t.nothing', transport=fake()) == 2
+    assert 't.nothing' in capsys.readouterr().err
+
+
+def test_dry_run_contacts_nothing(tmp_path, capsys):
+    target = make_target(tmp_path, hosts=[{'id': 'web', 'ssh': 'web-alias'},
+                                          {'id': 'db', 'ssh': 'db-alias'}])
+
+    def refuse(host, script):
+        raise AssertionError('the dry run called the transport')
+    assert collect.collect(target, dry_run=True, transport=refuse) == 0
+    out = capsys.readouterr().out
+    assert out.count('# infra-map bootstrap') == 2
+    assert 'im_run t.ok ' in out and '<<' not in out
+    assert not (target / 'runs').exists()
+
+
+def test_two_hosts_in_one_run(tmp_path):
+    target = make_target(tmp_path, hosts=[{'id': 'web', 'ssh': 'web-alias'},
+                                          {'id': 'db', 'ssh': 'db-alias'}])
+    calls = []
+    assert collect.collect(target, transport=fake(calls, containers={'web': ['c1']})) == 0
+    run = run_dir(target)
+    assert sorted(p.name for p in (run / 'bundle').iterdir()) == ['db.txt.gz', 'web.txt.gz']
+    assert sorted(h for h, _ in calls) == ['db', 'web']
+    nonces = {s.split('im_n=')[1][:16] for _, s in calls}
+    assert len(nonces) == 1
+    cov = load(run / 'coverage.json')
+    assert sorted(cov['hosts']) == ['db', 'web']
+    assert sorted(cov['hosts']['db']) == ['host']
+    assert [h['id'] for h in load(run / 'run.json')['hosts']] == ['web', 'db']
+
+
+def test_host_option_picks_one_host(tmp_path):
+    target = make_target(tmp_path, hosts=[{'id': 'web', 'ssh': 'web-alias'},
+                                          {'id': 'db', 'ssh': 'db-alias'}, {'id': 'cdn'}])
+    calls = []
+    assert collect.collect(target, host='db', transport=fake(calls)) == 0
+    assert [h for h, _ in calls] == ['db']
+    assert collect.collect(target, host='nope', transport=fake()) == 2
+    assert collect.collect(target, host='cdn', transport=fake()) == 2
+
+
+def test_unreachable_host(tmp_path, capsys):
+    target = make_target(tmp_path, hosts=[{'id': 'a', 'ssh': 'a-alias'},
+                                          {'id': 'b', 'ssh': 'b-alias'}])
+    good = fake()
+
+    def transport(host, script):
+        if host['id'] == 'b':
+            raise OSError('ssh exited 255')
+        return good(host, script)
+    assert collect.collect(target, transport=transport) == 4
+    run = run_dir(target)
+    hosts = {h['id']: h for h in load(run / 'run.json')['hosts']}
+    assert hosts['a']['reachable'] is True and hosts['b']['reachable'] is False
+    assert hosts['b']['privilege'] is None
+    assert (run / 'bundle' / 'a.txt.gz').exists()
+    assert not (run / 'bundle' / 'b.txt.gz').exists()
+    cov = load(run / 'coverage.json')
+    assert {r['status'] for r in cov['hosts']['b']['host'].values()} == {'error'}
+    assert cov['hosts']['a']['host']['t.ok']['status'] == 'ok'
+    assert 'unreachable' in capsys.readouterr().out
+
+
+def cut_in_t_ok(host, raw):
+    head, body = plain(raw)
+    at = body.index(b'\tone\n') + 3
+    return head + b'\n' + body[:at]
+
+
+def test_cut_stream_keeps_partial_bundle(tmp_path, capsys):
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake(mangle=cut_in_t_ok)) == 4
+    run = run_dir(target)
+    got = {s.probe: s for s in bundle.read_run(run)['web']}
+    assert (got['t.fail'].status, got['t.needs'].status) == ('error', 'missing')
+    assert got['t.fail'].rc == 3
+    assert (got['t.ok'].status, got['t.ok'].rc) == ('error', None)
+    cov = load(run / 'coverage.json')['hosts']['web']['host']
+    assert cov['t.root'] == {'status': 'error', 'reason': '-', 'rc': None, 'ms': None,
+                             'bytes': 0}
+    assert load(run / 'run.json')['hosts'][0]['reachable'] is True
+    assert 'cut' in capsys.readouterr().out
+
+
+def test_cut_inside_a_record_drops_only_that_piece(tmp_path):
+    def mangle(host, raw):
+        head, body = plain(raw)
+        return head + b'\n' + body[:body.index(b'\tone\n') - 2]
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake(mangle=mangle)) == 4
+    got = {s.probe: s for s in bundle.read_run(run_dir(target))['web']}
+    assert got['t.needs'].status == 'missing'
+
+
+def test_container_without_shell_shows_as_error(tmp_path):
+    target = make_target(tmp_path)
+    transport = fake(containers={'web': ['c1', 'c2']}, no_shell=['c2'])
+    assert collect.collect(target, transport=transport) == 0
+    cov = load(run_dir(target) / 'coverage.json')['hosts']['web']
+    assert {r['status'] for r in cov['container:c2'].values()} == {'error'}
+    assert sorted(cov['container:c2']) == ['t.container', 't.ok']
+    assert cov['container:c1']['t.ok']['status'] == 'ok'
+
+
+class Hanging:
+    """A transport stream that sends a first part, then waits until it is closed."""
+
+    def __init__(self, first):
+        self.first, self.closed, self.sent = first, threading.Event(), False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if not self.sent:
+            self.sent = True
+            return self.first
+        self.closed.wait(60)
+        raise StopIteration
+
+    def close(self):
+        self.closed.set()
+
+
+def test_deadline_kills_a_hanging_transport(tmp_path, monkeypatch):
+    ok = [p for p in FAST if p.id == 't.ok']
+    raw, _ = run_fake(stream.build_bootstrap(ok, nonce='0' * 16, path_prefix=str(FAKEBIN)))
+    streams = {}
+
+    def transport(host, script):
+        nonce = script.split('im_n=')[1][:16].encode()
+        head, body = plain(raw)
+        body = body.replace(b'0' * 16, nonce)
+        streams['it'] = Hanging(head + b'\n' + body[:body.index(b'\tone\n') + 5])
+        return streams['it']
+    monkeypatch.setattr(collect, 'host_deadline', lambda probes: 1.0)
+    monkeypatch.setattr(collect, 'available_probes', lambda: ok)
+    target = make_target(tmp_path)
+    start = time.monotonic()
+    assert collect.collect(target, transport=transport) == 4
+    assert time.monotonic() - start < 10
+    assert streams['it'].closed.is_set()
+    (sec,) = bundle.read_run(run_dir(target))['web']
+    assert (sec.probe, sec.status, sec.text) == ('t.ok', 'error', b'one')
+
+
+def test_host_deadline():
+    light = [dataclasses.replace(FAST[0], timeout=10)] * 3
+    assert collect.host_deadline(light) == 90
+    assert collect.host_deadline([dataclasses.replace(FAST[0], timeout=900)] * 3) == 1800
+
+
+def test_quarantine_on_hit(tmp_path, capsys):
+    def mangle(host, raw):
+        head, body = plain(raw)
+        at = body.index(b'\tone\n')
+        line = f'S0.\tpassword={LEAK}\n'.encode()
+        return head + b'\n' + body[:at - 3] + line + body[at - 3:]
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake(mangle=mangle)) == 3
+    run = run_dir(target)
+    assert (run / 'QUARANTINED').exists()
+    assert load(run / 'run.json')['quarantined'] is True
+    out = capsys.readouterr()
+    for text in (out.out, out.err, (run / 'QUARANTINED').read_text(encoding='utf-8'),
+                 (run / 'run.json').read_text(encoding='utf-8'),
+                 (run / 'coverage.json').read_text(encoding='utf-8')):
+        assert LEAK not in text
+    assert 't.ok host line 1' in (run / 'QUARANTINED').read_text(encoding='utf-8')
+    assert 't.ok' in out.out
+    with pytest.raises(bundle.Quarantined):
+        bundle.read_run(run)
+    assert LEAK.encode() in gzip.decompress((run / 'bundle' / 'web.txt.gz').read_bytes())
+
+
+def test_supplied_file_is_recorded(tmp_path):
+    (tmp_path / 'notes.txt').write_bytes(b'rack 4, row 2\n')
+    target = make_target(tmp_path, supplied=[{'id': 'notes', 'file': 'notes.txt'},
+                                             {'id': 'said', 'statement': 'no backups'}])
+    assert collect.collect(target, transport=fake()) == 0
+    assert load(run_dir(target) / 'run.json')['supplied'] == [
+        {'id': 'notes', 'sha256': hashlib.sha256(b'rack 4, row 2\n').hexdigest(),
+         'bytes': 14}]
+
+
+def test_missing_supplied_file_is_refused(tmp_path, capsys):
+    target = make_target(tmp_path, supplied=[{'id': 'notes', 'file': 'gone.txt'}])
+    assert collect.collect(target, transport=fake()) == 2
+    assert 'supplied' in capsys.readouterr().err and not (target / 'runs').exists()
+
+
+def test_bad_target_is_refused(tmp_path, capsys):
+    assert collect.collect(tmp_path, transport=fake()) == 2
+    (tmp_path / 'target.json').write_text('{"schema": 2}', encoding='utf-8')
+    assert collect.collect(tmp_path, transport=fake()) == 2
+    assert 'schema' in capsys.readouterr().err
+
+
+def test_overhead_budget(tmp_path, monkeypatch):
+    ok = [p for p in FAST if p.id == 't.ok'][0]
+    many = [dataclasses.replace(ok, id=f't.ok_{i:03d}') for i in range(150)]
+    monkeypatch.setattr(collect, 'available_probes', lambda: many)
+    target = make_target(tmp_path)
+    start = time.monotonic()
+    code = collect.collect(target, transport=fake(containers={'web': ['c1', 'c2', 'c3']}))
+    assert code == 0
+    assert time.monotonic() - start < 10
+    assert load(run_dir(target) / 'coverage.json')['summary']['ok'] == 600
+
+
+def test_ssh_command_line():
+    assert collect.transport_command({'id': 'web', 'ssh': 'web-alias'}) == [
+        'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
+        '-o', 'ServerAliveInterval=15', 'web-alias', 'sh', '-s']
+
+
+class FakePopen:
+    """Records argv and stdin; stdout and the exit code are set by the test."""
+    made = []
+
+    def __init__(self, argv, *, out=b'', code=0, **kwargs):
+        self.argv, self.kwargs, self.code = argv, kwargs, code
+        self.stdin, self.stdout = io.BytesIO(), io.BytesIO(out)
+        self.stdin.close = lambda: None
+        self.returncode, self.killed = None, False
+        FakePopen.made.append(self)
+
+    def wait(self, timeout=None):
+        self.returncode = self.code
+        return self.code
+
+    def kill(self):
+        self.killed = True
+
+
+def test_local_host_uses_sh(monkeypatch):
+    assert collect.transport_command({'id': 'me', 'local': True}) == ['sh', '-s']
+    FakePopen.made.clear()
+    monkeypatch.setattr(collect.subprocess, 'Popen',
+                        lambda argv, **kw: FakePopen(argv, out=b'IM1 plain root\n', **kw))
+    got = b''.join(collect.default_transport({'id': 'me', 'local': True}, 'echo hi\n'))
+    assert got == b'IM1 plain root\n'
+    (proc,) = FakePopen.made
+    assert proc.argv == ['sh', '-s'] and proc.stdin.getvalue() == b'echo hi\n'
+
+
+def test_ssh_failure_is_unreachable(monkeypatch):
+    monkeypatch.setattr(collect.subprocess, 'Popen',
+                        lambda argv, **kw: FakePopen(argv, code=255, **kw))
+    with pytest.raises(OSError):
+        list(collect.default_transport({'id': 'web', 'ssh': 'web-alias'}, 'true\n'))
+
+
+def test_cli(tmp_path, capsys):
+    target = make_target(tmp_path)
+    assert collect.main([str(target), '--dry-run', '--profile', 'deep']) == 0
+    assert 'im_run t.heavy' in capsys.readouterr().out
+    assert collect.main([str(target), '--profile', 'huge']) == 2
+    assert collect.main([str(target), '--dry-run', '--only', 't.ok', '--host', 'web',
+                         '--no-outside']) == 0
+
+
+def test_process_reads_stdout_and_feeds_stdin():
+    got = b''.join(collect._Process(['cat'], 'IM1 plain root\nS0.\tx\n'))
+    assert got == b'IM1 plain root\nS0.\tx\n'
+    with pytest.raises(OSError):
+        list(collect._Process(['sh', '-c', 'exit 255'], ''))
+    assert list(collect._Process(['sh', '-c', 'exit 3'], '')) == []
+
+
+def test_deadline_kills_a_hanging_process():
+    start = time.monotonic()
+
+    def transport(host, script):
+        return collect._Process(['sh', '-c', 'echo IM1 plain root; exec sleep 30'], script)
+    raw, state = collect._receive(transport, {'id': 'web'}, '', 1.0)
+    assert (raw, state) == (b'IM1 plain root\n', 'cut')
+    assert time.monotonic() - start < 10
