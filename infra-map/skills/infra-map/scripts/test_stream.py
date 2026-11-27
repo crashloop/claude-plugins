@@ -1,0 +1,476 @@
+"""Tests for the stream bootstrap: run on the fake target under dash and bash."""
+import gzip
+import hashlib
+import re
+import shutil
+import subprocess
+
+import pytest
+
+import bundle
+import mask
+import probelint
+import probes
+import stream
+from conftest import FAKEBIN, HERE, fake_env, new_sandbox, run_fake
+
+FIX = HERE / 'fixtures' / 'probes'
+ALLOWED = probes.read_allowed(probes.DEFAULT_ALLOWED) | probes.read_allowed(FIX / 'allowed.txt')
+HASHES = probes.read_sidecars(FIX / 'sidecars.sha256')
+ALL = probes.load_probes([FIX], ALLOWED, HASHES)
+QUICK = probes.select(ALL, profile='quick', only=None)
+DEEP = probes.select(ALL, profile='deep', only=None)
+NONCE = '0123456789abcdef'
+SHELLS = ['dash', 'bash']
+WRITE_FLAGS = re.compile(r'O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND')
+
+
+def make_probe(pid, body, *, lint=True, **fields):
+    """A Probe built in memory; its body passes the lint unless `lint` is False."""
+    values = dict(id=pid, about='test', scope='host', root='no', cost='light', timeout=10,
+                  mask='full', needs=(), limit=256, sidecar=None, body=body,
+                  path=FIX / 't' / 'x.sh')
+    values.update(fields)
+    if lint:
+        problems = probelint.check(body, ALLOWED, cost=values['cost'], limit=values['limit'],
+                                   sidecar=values['sidecar'] is not None)
+        assert problems == [], problems
+    return probes.Probe(**values)
+
+
+def collect(probe_list, *, shell='dash', exclude=(), blackout=(), max_streams=4, **fake):
+    """Builds, runs and parses one bootstrap; returns (sections by key, streams, records)."""
+    boot = stream.build_bootstrap(probe_list, nonce=NONCE, exclude=list(exclude),
+                                  blackout=list(blackout), max_streams=max_streams)
+    raw, _ = run_fake(boot, shell=shell, **fake)
+    records = stream.records(raw)
+    streams = stream.demux(records)
+    sections = bundle.parse_streams(streams, NONCE)
+    return {(s.target, s.probe): s for s in sections}, streams, records
+
+
+def marker(verb, *fields):
+    return ' '.join(('@@IM1', NONCE, verb) + fields).encode()
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_all_fixture_probes_report(shell):
+    got, _, _ = collect(QUICK, shell=shell)
+    want = {'t.ok': ('ok', 0, '-'), 't.fail': ('error', 3, '-'), 't.slow': ('timeout', 124, '-'),
+            't.needs': ('missing', 127, '-'), 't.big': ('ok', 0, 'cut'),
+            't.root': ('ok', 0, '-'), 't.secret': ('ok', 0, '-')}
+    assert sorted(got) == sorted(('host', pid) for pid in want)
+    for pid, (status, rc, reason) in want.items():
+        sec = got['host', pid]
+        assert (sec.status, sec.rc, sec.reason) == (status, rc, reason), pid
+        assert sec.mask == 'full'
+    assert got['host', 't.ok'].text == b'one\ntwo\n'
+    assert got['host', 't.big'].text == (b'0123456789abcdef0123456789abcde\n' * 2048)
+    assert len(got['host', 't.big'].text) == 65536
+    assert got['host', 't.root'].text == b'0\n'
+    assert 1000 <= got['host', 't.slow'].ms < 9000
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_secret_is_masked_on_the_target_side(shell):
+    boot = stream.build_bootstrap([p for p in QUICK if p.id == 't.secret'], nonce=NONCE)
+    raw, _ = run_fake(boot, shell=shell)
+    assert b'PLANTED_ONE_1x9' not in raw
+    plain = b'\n'.join(stream.records(raw))
+    assert b'PLANTED_ONE_1x9' not in plain
+    assert re.search(rb'-pSECRET:[0-9a-f]{12}', plain)
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_long_line_survives_the_mux(shell):
+    noisy = make_probe('t.noisy', "yes 'container noise line 0123' | head -c 600000",
+                       scope='container', limit=1024)
+    chosen = [p for p in QUICK if p.id == 't.secret'] + [noisy]
+    got, streams, _ = collect(chosen, shell=shell, containers=['c1', 'c2', 'c3'])
+    lines = got['host', 't.secret'].text.split(b'\n')
+    assert lines[1] == b'x' * 1048576
+    assert re.fullmatch(rb'mysql -uroot -pSECRET:[0-9a-f]{12}', lines[0])
+    for name in ('c1', 'c2', 'c3'):
+        assert got[f'container:{name}', 't.noisy'].text == (
+            b'container noise line 0123\n' * 23077)[:600000]
+    assert sorted(streams) == ['S0', 'S1', 'S2', 'S3']
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_marker_lookalike_and_binary_output(shell):
+    octal = ''.join('\\%03o' % b for b in range(256))
+    look = make_probe('t.look', "echo '@@IM1 0000 end x ok 0 0 -'\n"
+                      f"echo '@@IM1 {NONCE} end t.look ok 0 0 - tail'\n"
+                      f"printf 'x@@IM1 {NONCE} done S0'\n", scope='both')
+    binary = make_probe('t.binary', f"printf '{octal}'", mask='named')
+    chosen = [look, binary] + [p for p in QUICK if p.id == 't.ok']
+    got, _, _ = collect(chosen, shell=shell, containers=['c1'])
+    assert sorted(got) == sorted([('host', 't.look'), ('host', 't.binary'), ('host', 't.ok'),
+                                  ('container:c1', 't.look'), ('container:c1', 't.ok')])
+    for target in ('host', 'container:c1'):
+        sec = got[target, 't.look']
+        assert sec.status == 'ok'
+        assert sec.text == (b'@@IM1 0000 end x ok 0 0 -\n'
+                            + f'@@IM1 {NONCE} end t.look ok 0 0 - tail\n'.encode()
+                            + f'x@@IM1 {NONCE} done S0'.encode())
+    assert got['host', 't.binary'].text == bytes(range(256))
+    assert got['host', 't.binary'].mask == 'named'
+    assert got['host', 't.ok'].text == b'one\ntwo\n'
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_streams_do_not_interleave(shell):
+    body = ("awk 'BEGIN { for (i = 1; i <= 200; i++) { s = sprintf(\"%03d\", i);"
+            " while (length(s) < 3000) s = s \"-\" i; print s } }'")
+    lines = make_probe('t.lines', body, scope='container', limit=1024)
+    got, streams, _ = collect([lines], shell=shell, containers=['c1', 'c2', 'c3'])
+    want = []
+    for i in range(1, 201):
+        s = '%03d' % i
+        while len(s) < 3000:
+            s += '-%d' % i
+        want.append(s.encode())
+    for name in ('c1', 'c2', 'c3'):
+        assert got[f'container:{name}', 't.lines'].text == b'\n'.join(want) + b'\n'
+    assert sorted(streams) == ['S0', 'S1', 'S2', 'S3']
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_same_secret_same_fingerprint_across_streams(shell):
+    leak = make_probe('t.leak', "echo 'mysql -uroot -pPLANTED_TWO_2y8'", scope='both')
+    got, _, records = collect([leak], shell=shell, containers=['c1', 'c2'])
+    assert not any(b'PLANTED_TWO' in r for r in records)
+    prints = set()
+    for target in ('host', 'container:c1', 'container:c2'):
+        found = re.findall(rb'-pSECRET:([0-9a-f]{12})', got[target, 't.leak'].text)
+        assert len(found) == 1, target
+        prints.update(found)
+    assert len(prints) == 1
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_no_privilege(shell):
+    got, _, _ = collect(QUICK, shell=shell, priv='none')
+    root = got['host', 't.root']
+    assert (root.status, root.reason, root.text) == ('skipped', 'priv', b'')
+    assert got['host', 't.ok'].status == 'ok'
+    assert got['host', 't.fail'].status == 'error'
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_sudo_is_used_when_available(shell):
+    got, _, _ = collect([p for p in QUICK if p.id in ('t.root', 't.ok')], shell=shell,
+                        priv='sudo')
+    assert (got['host', 't.root'].status, got['host', 't.root'].text) == ('ok', b'0\n')
+    assert got['host', 't.ok'].text == b'one\ntwo\n'
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_no_docker(shell):
+    got, streams, _ = collect(QUICK, shell=shell, containers=['c1'], docker=False)
+    assert list(streams) == ['S0']
+    assert {target for target, _ in got} == {'host'}
+    assert streams['S0'][0] == marker('stream', 'S0', 'host')
+    assert streams['S0'][-1] == marker('done', 'S0')
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_container_without_shell(shell):
+    chosen = [p for p in QUICK if p.scope != 'host']
+    got, streams, _ = collect(chosen, shell=shell, containers=['c1', 'c2'], no_shell=['c2'])
+    assert streams['S2'] == [marker('stream', 'S2', 'container:c2'), marker('done', 'S2')]
+    assert got['container:c1', 't.container'].status == 'ok'
+    ids = sorted(p.id for p in chosen)
+    cov = bundle.coverage(list(got.values()), {'container:c1': ids, 'container:c2': ids})
+    assert {cov['targets']['container:c2'][pid]['status'] for pid in ids} == {'error'}
+    assert {cov['targets']['container:c2'][pid]['reason'] for pid in ids} == {'-'}
+    assert cov['targets']['container:c1']['t.ok']['status'] == 'ok'
+
+
+def _marks(records):
+    """(index, verb, tag, probe) for each begin and end record, in wire order."""
+    out = []
+    for i, rec in enumerate(records):
+        tag, _, data = rec.partition(b'\t')
+        parts = data.split(b' ')
+        if data.startswith(b'@@IM1 ' + NONCE.encode()) and parts[2] in (b'begin', b'end'):
+            out.append((i, parts[2], tag[:-1], parts[3]))
+    return out
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_heavy_runs_last_and_alone(shell):
+    heavy_c = make_probe('t.heavyc', 'echo heavy in container', scope='container',
+                         cost='heavy', timeout=300, limit=65536)
+    chosen = [p for p in DEEP if p.id in ('t.ok', 't.heavy', 't.container')] + [heavy_c]
+    got, _, records = collect(chosen, shell=shell, containers=['c1', 'c2'])
+    assert got['host', 't.heavy'].text == b'heavy\n'
+    assert got['container:c2', 't.heavyc'].text == b'heavy in container\n'
+    marks = _marks(records)
+    heavy = [m for m in marks if m[3] in (b't.heavy', b't.heavyc')]
+    light = [m for m in marks if m[3] not in (b't.heavy', b't.heavyc')]
+    assert len(heavy) == 6 and len(light) == 2 * 5
+    assert min(m[0] for m in heavy) > max(m[0] for m in light)
+    assert [(m[1], m[2]) for m in heavy] == [
+        (b'begin', b'S0'), (b'end', b'S0'), (b'begin', b'S1'), (b'end', b'S1'),
+        (b'begin', b'S2'), (b'end', b'S2')]
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_blackout_skips_heavy(shell):
+    chosen = [p for p in DEEP if p.id in ('t.ok', 't.heavy')]
+    got, _, _ = collect(chosen, shell=shell, blackout=['00:00-23:59', '23:59-00:00'])
+    heavy = got['host', 't.heavy']
+    assert (heavy.status, heavy.reason, heavy.rc, heavy.text) == ('skipped', 'blackout', 0, b'')
+    assert got['host', 't.ok'].status == 'ok'
+    got, _, _ = collect(chosen, shell=shell, blackout=[])
+    assert got['host', 't.heavy'].status == 'ok'
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+@pytest.mark.parametrize('priv', ['root', 'sudo'])
+def test_excluded_paths_reach_the_probe(shell, priv):
+    body = ('echo "$IM_PRUNE"\necho "$IM_EXCLUDE"\n'
+            'if im_skip /home/um; then echo a; fi\n'
+            'if im_skip /home/um/x/y; then echo b; fi\n'
+            'if im_skip /home/umx; then echo c; fi\n'
+            'if im_skip /srv/a.b; then echo d; fi\n'
+            'if im_skip /srv; then echo e; fi')
+    probe = make_probe('t.excl', body, root='prefer')
+    got, _, _ = collect([probe], shell=shell, priv=priv, exclude=['/home/um', '/srv/a.b'])
+    assert got['host', 't.excl'].text == (
+        b'-path /home/um -prune -o -path /srv/a.b -prune -o\n/home/um\n/srv/a.b\na\nb\nd\n')
+    got, _, _ = collect([probe], shell=shell, priv=priv)
+    assert got['host', 't.excl'].text == b'\n\n'
+
+
+def test_prune_fragment_works_in_find(tmp_path):
+    for sub in ('keep', 'skip/deep'):
+        (tmp_path / sub).mkdir(parents=True)
+        (tmp_path / sub / 'f').write_text('x', encoding='utf-8')
+    skip = str(tmp_path / 'skip')
+    frag = stream.prune_fragment([skip])
+    proc = subprocess.run(['dash', '-c', 'find "$1" $2 -type f -print', 'sh', str(tmp_path),
+                           frag], capture_output=True, text=True, timeout=30, check=True)
+    assert proc.stdout.split() == [str(tmp_path / 'keep' / 'f')]
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_probe_runs_in_root_with_no_stdin_and_no_temp_folder(shell):
+    body = ('pwd\numask\necho "$TMPDIR $TMP $TEMP"\ncat\necho end\n'
+            'ps -o comm= -p $$\nif [ -n "$IM_SALT" ]; then echo salt; fi')
+    probe = make_probe('t.where', body, lint=False, root='prefer')
+    for priv in ('root', 'sudo'):
+        got, _, _ = collect([probe], shell=shell, priv=priv)
+        assert got['host', 't.where'].text == (
+            b'/\n0077\n/nonexistent-infra-map /nonexistent-infra-map /nonexistent-infra-map\n'
+            b'end\ndash\n')
+
+
+def _sidecar_probe(tmp_path):
+    pack = tmp_path / 't'
+    pack.mkdir()
+    (pack / 'side.pl').write_text(
+        "print \"sidecar ran\\n\";\nprint \"arg $ARGV[0]\\n\";\nprint \"it's here\\n\";\n",
+        encoding='utf-8')
+    (pack / 'side.sh').write_text(
+        '# id: t.side\n# about: Runs its sidecar.\n# scope: both\n# sidecar: side.pl\n\n'
+        'perl "$IM_SIDECAR" "$IM_EXCLUDE"\necho "$IM_SIDECAR"\n', encoding='utf-8')
+    digest = hashlib.sha256((pack / 'side.pl').read_bytes()).hexdigest()
+    return probes.load_files([pack / 'side.sh'], ALLOWED,
+                             {(pack / 'side.pl').resolve(): digest})
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+@pytest.mark.parametrize('priv', ['root', 'sudo'])
+def test_sidecar_reaches_perl_through_fd_3(tmp_path, shell, priv):
+    side = _sidecar_probe(tmp_path)
+    assert side[0].sidecar is not None
+    got, _, _ = collect(side, shell=shell, priv=priv, exclude=['/srv/x'],
+                        containers=['c1'])
+    for target in ('host', 'container:c1'):
+        assert got[target, 't.side'].text == (
+            b"sidecar ran\narg /srv/x\nit's here\n/dev/fd/3\n"), target
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_nothing_is_written(shell, tmp_path):
+    chosen = QUICK + _sidecar_probe(tmp_path)
+    boot = stream.build_bootstrap(chosen, nonce=NONCE, exclude=['/srv/x'])
+    for priv in ('root', 'sudo', 'none'):
+        _, sandbox = run_fake(boot, shell=shell, priv=priv, containers=['c1', 'c2'],
+                              no_shell=['c2'])
+        assert sorted(p.name for p in sandbox.rglob('*')) == ['home', 'tmp']
+
+
+def test_bootstrap_has_no_heredoc(tmp_path):
+    boot = stream.build_bootstrap(DEEP + _sidecar_probe(tmp_path), nonce=NONCE,
+                                  exclude=['/srv/x'], blackout=['01:00-02:00'])
+    assert '<<' not in boot
+    assert '<<' in mask.mask_source()
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_bootstrap_passes_shell_syntax_check(shell, tmp_path):
+    boot = stream.build_bootstrap(DEEP + _sidecar_probe(tmp_path), nonce=NONCE,
+                                  exclude=['/srv/x'], blackout=['01:00-02:00'])
+    proc = subprocess.run([shell, '-n'], input=boot.encode(), capture_output=True,
+                          timeout=60, check=False)
+    assert (proc.returncode, proc.stderr) == (0, b'')
+    heavy_c = make_probe('t.heavyc', 'echo h', scope='container', cost='heavy', timeout=300,
+                         limit=65536)
+    for light, heavy in (([], []), (DEEP, []), ([], [heavy_c]), (DEEP, [heavy_c])):
+        inner = stream._container_script(light, heavy, ['/srv/x'], NONCE)
+        proc = subprocess.run([shell, '-n'], input=inner.encode(), capture_output=True,
+                              timeout=60, check=False)
+        assert (proc.returncode, proc.stderr) == (0, b''), (len(light), len(heavy))
+
+
+@pytest.mark.parametrize('text', ['', 'a', "it's", "''", 'a<<b', '<<<', "x'<<'y", '\n\t $`"\\',
+                                  'é ü', '%s %d'])
+def test_shq_is_one_word(text):
+    proc = subprocess.run(['dash', '-c', 'printf %s ' + stream.shq(text) + '; printf "|%s" $#',
+                           'sh'], capture_output=True, timeout=30, check=True)
+    assert proc.stdout == text.encode() + b'|0'
+    assert '<<' not in stream.shq(text)
+
+
+def test_shq_refuses_nul():
+    with pytest.raises(ValueError):
+        stream.shq('a\0b')
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'exclude': ['/a b']}, {'exclude': ['/a|b']}, {'exclude': ['-a']}, {'exclude': ['/a*']},
+    {'exclude': ['relative']}, {'exclude': ['/a/../b']}, {'exclude': ['/a/']},
+    {'blackout': ['24:00-01:00']}, {'blackout': ['1:00-2:00']}, {'max_streams': 0},
+    {'nonce': 'XYZ'},
+])
+def test_builder_refuses_unsafe_values(kwargs):
+    args = {'nonce': NONCE, **kwargs}
+    with pytest.raises(ValueError):
+        stream.build_bootstrap(QUICK, **args)
+
+
+def test_builder_refuses_unsafe_sidecar_text(tmp_path):
+    side = _sidecar_probe(tmp_path)[0]
+    (tmp_path / 't' / 'side.pl').write_text('print 1;\0\n', encoding='utf-8')
+    with pytest.raises(ValueError):
+        stream.build_bootstrap([side], nonce=NONCE)
+
+
+def test_demux_joins_pieces_and_refuses_unknown_tags():
+    got = stream.demux([b'S0+\tab', b'S1.\tz', b'S0+\tcd', b'S0.\tef\n', b'S0.\t', b'S1.\ty'])
+    assert got == {'S0': [b'abcdef', b''], 'S1': [b'z', b'y']}
+    for bad in (b'X0.\tx', b'S0\tx', b'S0.x', b'S0?\tx', b'plain line', b'S01x.\t'):
+        with pytest.raises(stream.StreamError):
+            stream.demux([bad])
+
+
+def test_records_reads_both_headers():
+    body = b'S0.\ta\nS0.\tb\n'
+    assert stream.records(b'IM1 plain\n' + body) == [b'S0.\ta', b'S0.\tb']
+    assert stream.records(b'IM1 gzip\n' + gzip.compress(body)) == [b'S0.\ta', b'S0.\tb']
+    with pytest.raises(stream.StreamError):
+        stream.records(b'hello\n' + body)
+
+
+@pytest.mark.skipif(shutil.which('strace') is None, reason='strace is not installed')
+def test_filter_writes_whole_records(tmp_path):
+    text = b'x' * 20000 + b'\n' + b'short\n' * 3000 + b'y' * 3899 + b'\n'
+    out = tmp_path / 'trace'
+    env = {'PATH': '/usr/bin:/bin', 'IM_SALT': 's', 'IM_RULES': mask.rules_text(),
+           'IM_NONCE': NONCE, 'IM_TAG': 'S12', 'IM_MODE': 'full'}
+    proc = subprocess.run(['strace', '-qq', '-e', 'trace=write', '-s', '0', '-o', str(out),
+                           'perl', '-e', mask.mask_source()], input=text,
+                          env=env, capture_output=True, timeout=120, check=True)
+    sizes = [int(m) for m in re.findall(r'^write\(1, .*\) += (\d+)$', out.read_text(),
+                                        re.M)]
+    assert sizes and max(sizes) <= 4096
+    assert sum(sizes) == len(proc.stdout)
+    at = 0
+    for size in sizes:
+        chunk = proc.stdout[at:at + size]
+        assert chunk.endswith(b'\n') and chunk.startswith(b'S12')
+        at += size
+
+
+def _strace(boot, sandbox, shell, trace, extra=()):
+    out = sandbox / 'trace'
+    env = fake_env(sandbox, priv='sudo', containers=['c1', 'c2'], no_shell=['c2'])
+    proc = subprocess.run(['strace', '-f', '-qq', '-o', str(out), '-e', f'trace={trace}',
+                           *extra, shell, '-s'], input=boot.encode(), env=env,
+                          cwd=sandbox / 'home', capture_output=True, timeout=240,
+                          check=False)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    text = out.read_text(encoding='utf-8', errors='replace')
+    out.unlink()
+    return proc.stdout, text
+
+
+@pytest.mark.skipif(shutil.which('strace') is None, reason='strace is not installed')
+@pytest.mark.parametrize('shell', SHELLS)
+def test_strace_sees_no_write_but_to_stdout_stderr_and_dev_null(shell, tmp_path):
+    chosen = DEEP + _sidecar_probe(tmp_path)
+    boot = stream.build_bootstrap(chosen, nonce=NONCE, exclude=['/srv/x'])
+    sandbox = new_sandbox()
+    calls = ('openat,open,creat,mkdir,mkdirat,unlink,unlinkat,rename,renameat,renameat2,'
+             'truncate,link,linkat,symlink,symlinkat')
+    _, text = _strace(boot, sandbox, shell, calls)
+    seen, bad = 0, []
+    for line in text.splitlines():
+        # Unfinished calls hold their arguments too; resumed lines hold only the result.
+        call = re.match(r'^\d+ +(\w+)\((.*)', line)
+        if not call:
+            continue
+        seen += 1
+        name, args = call[1], call[2]
+        if name in ('open', 'openat'):
+            path = re.search(r'"((?:[^"\\]|\\.)*)"', args)[1]
+            if WRITE_FLAGS.search(args) and path not in ('/dev/null', '/dev/tty'):
+                bad.append(line)
+        else:
+            bad.append(line)
+    assert seen > 100
+    assert bad == []
+    assert sorted(p.name for p in sandbox.rglob('*')) == ['home', 'tmp']
+
+
+STRACE_STR = re.compile(r'"((?:[^"\\]|\\.)*)"(?:\.\.\.)?')
+
+
+def _argv(line):
+    """The argv strings of one strace execve line, parsed string by string."""
+    start = re.match(r'^\d+ +execve\("(?:[^"\\]|\\.)*", \[', line)
+    assert start, line[:200]
+    pos, args = start.end(), []
+    while line.startswith('"', pos):
+        item = STRACE_STR.match(line, pos)
+        args.append(item[1])
+        pos = item.end() + (2 if line.startswith(', ', item.end()) else 0)
+    assert line.startswith(']', pos), line[:200]
+    return args
+
+
+@pytest.mark.skipif(shutil.which('strace') is None, reason='strace is not installed')
+@pytest.mark.parametrize('shell', SHELLS)
+def test_salt_is_never_in_argv_or_output(shell, tmp_path):
+    chosen = QUICK + _sidecar_probe(tmp_path)
+    boot = stream.build_bootstrap(chosen, nonce=NONCE)
+    sandbox = new_sandbox()
+    raw, text = _strace(boot, sandbox, shell, 'execve', ('-v', '-s', '200000'))
+    salts = set(re.findall(r'"IM_SALT=([0-9a-f]*)"', text))
+    assert len(salts) == 1
+    salt = salts.pop()
+    assert len(salt) == 64
+    execs = [line for line in text.splitlines() if 'execve(' in line]
+    assert len(execs) > 20
+    for line in execs:
+        argv = _argv(line)
+        assert all(salt not in arg for arg in argv), line[:200]
+        if 'IM_SALT=' in line:
+            assert argv[:2] == ['perl', '-e'], line[:200]
+    data = b'\n'.join(stream.records(raw))
+    assert salt.encode() not in raw and salt.encode() not in data
+    assert bytes.fromhex(salt) not in data
+    assert str(FAKEBIN) in text

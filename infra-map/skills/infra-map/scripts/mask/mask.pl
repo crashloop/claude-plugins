@@ -473,10 +473,31 @@ sub out_line {
     }
     my $at = 0;
     while (length($text) - $at > $PIECE) {
-        print $TAG, "+\t", substr($text, $at, $PIECE), "\n";
+        put_record($TAG . "+\t" . substr($text, $at, $PIECE) . "\n");
         $at += $PIECE;
     }
-    print $TAG, ".\t", substr($text, $at), "\n";
+    put_record($TAG . ".\t" . substr($text, $at) . "\n");
+}
+
+# Wire records leave in writes of whole records, at most PIPE_BUF (4096) bytes each, so
+# streams that share one pipe never interleave inside a record.
+my $WIRE = '';
+
+sub put_record {
+    my ($record) = @_;
+    flush_wire() if length($WIRE) + length($record) > 4096;
+    $WIRE .= $record;
+}
+
+sub flush_wire {
+    while (length $WIRE) {
+        my $n = syswrite STDOUT, $WIRE;
+        if (!defined $n) {
+            next if $!{EINTR};
+            die "mask: write failed\n";
+        }
+        substr($WIRE, 0, $n) = '';
+    }
 }
 
 my @pend;        # physical lines [text, newline] of one logical line
@@ -715,3 +736,4 @@ while (defined(my $line = <STDIN>)) {
     flush_pend();
 }
 reset_state();
+flush_wire();

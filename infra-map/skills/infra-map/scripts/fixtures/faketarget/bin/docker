@@ -1,0 +1,35 @@
+#!/bin/sh
+# Fake docker for the bootstrap tests. `ps --format '{{.Names}}'` lists FAKE_CONTAINERS;
+# `exec -i -u 0 NAME sh -s ARGS` runs a local `sh -s` with FAKE_CONTAINER=NAME, or exits 126
+# for a name in FAKE_NO_SHELL. FAKE_DOCKER=0 acts as a missing command (exit 127), because
+# the bootstrap appends the standard folders to PATH and must never reach a real docker.
+if [ "$FAKE_DOCKER" = 0 ]; then
+    echo 'docker: not found' >&2
+    exit 127
+fi
+case $1 in
+    ps)
+        if [ $# -eq 3 ] && [ "$2" = --format ] && [ "$3" = '{{.Names}}' ]; then
+            for name in $FAKE_CONTAINERS; do echo "$name"; done
+            exit 0
+        fi
+        ;;
+    exec)
+        if [ "$2" = -i ] && [ "$3" = -u ] && [ "$4" = 0 ] && [ "$6" = sh ] \
+            && [ "$7" = -s ]; then
+            name=$5
+            shift 7
+            for bad in $FAKE_NO_SHELL; do
+                if [ "$bad" = "$name" ]; then
+                    echo 'OCI runtime exec failed: "sh": executable file not found' >&2
+                    exit 126
+                fi
+            done
+            FAKE_CONTAINER=$name
+            export FAKE_CONTAINER
+            exec sh -s "$@"
+        fi
+        ;;
+esac
+echo "docker: fake does not support: $*" >&2
+exit 1

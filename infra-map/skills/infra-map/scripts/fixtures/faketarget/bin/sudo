@@ -1,0 +1,16 @@
+#!/bin/sh
+# Fake sudo for the bootstrap tests. Only `sudo -n CMD`; it works when FAKE_PRIV is sudo or
+# root. Like real sudo it closes fds 3 to 9 and resets the environment.
+if [ "$1" != -n ] || [ $# -lt 2 ]; then
+    echo 'sudo: fake supports only -n' >&2
+    exit 1
+fi
+shift
+case $FAKE_PRIV in
+    sudo|root) ;;
+    *) echo 'sudo: a password is required' >&2; exit 1 ;;
+esac
+exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+exec env -i PATH="$PATH" HOME="$HOME" LC_ALL=C FAKE_PRIV=root \
+    FAKE_DOCKER="$FAKE_DOCKER" FAKE_CONTAINERS="$FAKE_CONTAINERS" \
+    FAKE_NO_SHELL="$FAKE_NO_SHELL" "$@"

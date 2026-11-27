@@ -1,0 +1,7 @@
+#!/bin/sh
+# Fake id for the bootstrap tests: `id -u` is 0 when FAKE_PRIV is root, else 1000.
+if [ "$1" = -u ]; then
+    if [ "$FAKE_PRIV" = root ]; then echo 0; else echo 1000; fi
+    exit 0
+fi
+if [ "$FAKE_PRIV" = root ]; then echo 'uid=0(root) gid=0(root)'; else echo 'uid=1000(u)'; fi

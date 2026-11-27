@@ -53,7 +53,8 @@ def _is_ip(v):
 EXCLUDE = re.compile(r'^(/[^/\s\x00-\x1f\x7f\'"$*?\[\]\\`|]+)+\Z')
 
 
-def _is_exclude(v):
+def is_exclude(v):
+    """True when `v` is a valid `exclude` entry: see `EXCLUDE`."""
     return (isinstance(v, str) and EXCLUDE.match(v) is not None
             and not any(part in ('.', '..') for part in v.split('/')))
 
@@ -175,7 +176,7 @@ def validate(doc):
     if 'profile' in doc and doc['profile'] not in ('quick', 'deep'):
         errors.append('profile: expected "quick" or "deep"')
     if 'exclude' in doc:
-        _check_list(doc['exclude'], 'exclude', _is_exclude, errors,
+        _check_list(doc['exclude'], 'exclude', is_exclude, errors,
                     'a normalised absolute path with no shell or glob character')
     if 'heavy_blackout' in doc:
         _check_list(doc['heavy_blackout'], 'heavy_blackout',
