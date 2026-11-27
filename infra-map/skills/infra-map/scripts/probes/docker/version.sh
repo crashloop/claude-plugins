@@ -9,8 +9,13 @@
 echo '## version'
 docker version 2>&1 || true
 echo '## daemon.json'
-if [ -r /etc/docker/daemon.json ]; then
-    cat /etc/docker/daemon.json
+# Only as a regular file of at most 64 KB: a device or FIFO would hang or flood the read.
+conf=$(find /etc/docker $IM_PRUNE -xdev -maxdepth 1 -name daemon.json -size -65k -type f \
+    -print0 2>/dev/null | xargs -0 -r head -c 65536 --)
+if [ -n "$conf" ]; then
+    printf '%s\n' "$conf"
+elif [ -e /etc/docker/daemon.json ] || [ -L /etc/docker/daemon.json ]; then
+    echo 'ignored: not a regular file of at most 64 KB'
 else
     echo 'absent'
 fi

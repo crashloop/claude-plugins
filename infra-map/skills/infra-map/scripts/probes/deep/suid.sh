@@ -18,10 +18,27 @@ if command -v dpkg >/dev/null 2>&1; then
 else
     echo '## owner unsupported: no dpkg'
 fi
+# Container storage roots are pruned as in deep.filelist: the container walks list those
+# files, and the host's dpkg would call every image's setuid binary unowned.
+# daemon.json only as a regular file of at most 64 KB: a device or FIFO would hang.
+conf=$(find /etc/docker $IM_PRUNE -xdev -maxdepth 1 -name daemon.json -size -65k -type f \
+    -print0 2>/dev/null | xargs -0 -r head -c 65536 --)
+data=$(printf '%s\n' "$conf" | tr '\n' ' ' \
+    | sed -n 's/.*"data-root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed 's,/*$,,')
+if [ -n "$conf" ]; then
+    state=read
+elif [ -e /etc/docker/daemon.json ] || [ -L /etc/docker/daemon.json ]; then
+    state=ignored
+else
+    state=absent
+fi
+echo "## pruned $(printf '%s\n' $IM_EXCLUDE /var/lib/docker /var/lib/containerd \
+    /var/lib/containers $data | tr '\n' ' ')(daemon.json $state)"
 files=$(for m in $mounts; do
     if ! im_skip "$m"; then
-        find "/${m#/}" $IM_PRUNE -xdev -type f \( -perm -4000 -o -perm -2000 \) -print \
-            2>/dev/null
+        find "/${m#/}" $IM_PRUNE \( -path /var/lib/docker -o -path /var/lib/containerd \
+            -o -path /var/lib/containers -o -path "${data:-/var/lib/docker}" \) -prune \
+            -o -xdev -type f \( -perm -4000 -o -perm -2000 \) -print 2>/dev/null
     fi
 done | sort -u)
 echo '## setuid and setgid files'

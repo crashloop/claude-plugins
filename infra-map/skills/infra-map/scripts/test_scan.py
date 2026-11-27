@@ -234,6 +234,26 @@ def test_a_finding_not_found_in_the_text_keeps_its_line(tmp_path, monkeypatch):
     assert hits == [scan.Hit('t.ok', 'host', 2, 'trufflehog:Gitlab')]
 
 
+@pytest.mark.parametrize('line', range(0, 13))
+def test_a_finding_placed_by_its_reported_line_always_stands(tmp_path, monkeypatch, line):
+    # Reported lines are chunk-relative: one that lands on a filelist row must not be dropped.
+    monkeypatch.setattr(scan, 'external_scanner', lambda: 'trufflehog')
+    hits = scan.scan_bundle(_paths_bundle(tmp_path / 'b.txt.gz'), workdir=tmp_path,
+                            run=_gitlab_run('decoded-elsewhere', line))
+    assert [h.rule for h in hits] == ['trufflehog:Gitlab']
+
+
+def test_section_scan_keeps_a_finding_not_found_in_its_text():
+    sections = [sec(f'/opt/gitlab/{TOKEN}.py\n', probe='deep.filelist', mode='named')]
+
+    def report(argv, folder, files):
+        return (json.dumps({'DetectorName': 'Gitlab', 'Raw': 'decoded-elsewhere',
+                            'SourceMetadata': {'Data': {'Filesystem': {
+                                'file': str(folder / files[0]), 'line': 1}}}}) + '\n').encode()
+    hits = scan.external_hits('trufflehog', sections, run=FakeRun(report))
+    assert hits == [scan.Hit('deep.filelist', 'host', 1, 'trufflehog:Gitlab')]
+
+
 def test_other_detectors_still_apply_to_filelist_rows(tmp_path, monkeypatch):
     monkeypatch.setattr(scan, 'external_scanner', lambda: 'trufflehog')
 

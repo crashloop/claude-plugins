@@ -12,15 +12,24 @@ if [ ! -e /etc/rsyncd.conf ] && [ ! -d /etc/rsyncd.d ]; then
     exit 127
 fi
 set -f
+# busybox zcat -f refuses plain text, and the lint lets no other reader feed one aggregator:
+# such a log is reported unsupported rather than counted as zero.
+zf=
+if printf x | zcat -f >/dev/null 2>&1; then
+    zf=1
+fi
 logs=$(grep -h -s -E '^[[:space:]]*log file[[:space:]]*=' /etc/rsyncd.conf /etc/rsyncd.d/* \
     | sed 's/^[^=]*=[[:space:]]*//' | sort -u)
 if [ -z "$logs" ]; then
     echo '## log syslog not read: rsyncd.conf names no log file'
 fi
 printf '%s\n' "$logs" | while read -r p; do
-    case "$p" in
-        '') ;;
+    case "$zf$p" in
+        ''|1) ;;
         /var/log/*)
+            echo "## log $p unsupported: zcat -f refuses plain text (busybox)"
+            ;;
+        1/var/log/*)
             echo "## log $p"
             find /var/log $IM_PRUNE -xdev -type f -path "$p*" -print0 2>/dev/null \
                 | xargs -0 -r zcat -f -- 2>/dev/null | LC_ALL=C awk '

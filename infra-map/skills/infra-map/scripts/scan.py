@@ -181,14 +181,15 @@ def _match_lines(data, found):
 
 
 def _findings(name, proc, report, files):
-    """(file name, line, rule) per finding; a value is never kept in the result.
+    """(file name, line, rule, placed) per finding; a value is never kept in the result.
 
     trufflehog 3.90 numbers lines from the start of a chunk, not of the file, so a finding
-    is placed on every line that holds its match; one not found keeps the reported line.
+    is placed on every line that holds its match (`placed` True); one not found keeps the
+    reported line, which may be anywhere, so it is never excluded (`placed` False).
     """
     if name == 'gitleaks':
         rows = json.loads(report.read_text(encoding='utf-8') or '[]')
-        return [(Path(r['File']).name, int(r['StartLine']), r['RuleID']) for r in rows]
+        return [(Path(r['File']).name, int(r['StartLine']), r['RuleID'], True) for r in rows]
     out = []
     for raw in proc.stdout.splitlines():
         if raw.strip():
@@ -196,9 +197,10 @@ def _findings(name, proc, report, files):
             meta = row['SourceMetadata']['Data']['Filesystem']
             file_name = Path(meta['file']).name
             match = str(row.get('Raw') or '').encode('utf-8', 'surrogateescape')
-            lines = _match_lines(files.get(file_name, b''), match) or [
-                int(meta.get('line', 0))]
-            out.extend((file_name, line, row['DetectorName']) for line in lines)
+            lines = _match_lines(files.get(file_name, b''), match)
+            placed = bool(lines)
+            out.extend((file_name, line, row['DetectorName'], placed)
+                       for line in lines or [int(meta.get('line', 0))])
     return out
 
 
@@ -209,9 +211,9 @@ def _findings(name, proc, report, files):
 NOT_APPLIED = {'trufflehog:Gitlab': frozenset({'deep.filelist'})}
 
 
-def _applies(hit):
-    """False for a hit of a rule that is not applied to its probe's sections."""
-    return hit.probe not in NOT_APPLIED.get(hit.rule, ())
+def _applies(hit, placed):
+    """False for a hit placed by its match in a section its rule is not applied to."""
+    return not placed or hit.probe not in NOT_APPLIED.get(hit.rule, ())
 
 
 def _external(name, files, *, workdir=None, run=subprocess.run):
@@ -221,8 +223,8 @@ def _external(name, files, *, workdir=None, run=subprocess.run):
     kill stays beside the bundle it copies, and is removed afterwards.
 
     Returns:
-        (file name, line, rule) per finding, or None when the scanner could not run, failed
-        or gave a report that does not parse.
+        (file name, line, rule, placed) per finding, or None when the scanner could not run,
+        failed or gave a report that does not parse.
     """
     root = Path(tempfile.mkdtemp(prefix='im-scan-', dir=workdir))
     try:
@@ -263,12 +265,14 @@ def external_hits(name, sections, *, run=subprocess.run, workdir=None):
     if found is None:
         return [Hit('-', '-', 0, f'{name}:failed')]
     hits = []
-    for file_name, line, rule in found:
+    for file_name, line, rule, placed in found:
         stem = file_name.removesuffix('.txt')
         sec = sections[int(stem)] if stem.isdigit() and int(stem) < len(sections) else None
-        hits.append(Hit(sec.probe if sec else '-', sec.target if sec else '-', line,
-                        f'{name}:{rule}'))
-    return [hit for hit in hits if _applies(hit)]
+        hit = Hit(sec.probe if sec else '-', sec.target if sec else '-', line,
+                  f'{name}:{rule}')
+        if _applies(hit, placed):
+            hits.append(hit)
+    return hits
 
 
 def _local_hits(sections):
@@ -383,6 +387,8 @@ def scan_bundle(path, *, workdir=None, run=subprocess.run):
         found = _external(name, {'bundle.txt': data}, workdir=workdir, run=run)
         if found is None:
             return hits + [Hit('-', '-', 0, f'{name}:failed')]
-        hits.extend(hit for hit in (Hit(*place.get(line, ('-', '-', line)), f'{name}:{rule}')
-                                    for _, line, rule in found) if _applies(hit))
+        for _, line, rule, placed in found:
+            hit = Hit(*place.get(line, ('-', '-', line)), f'{name}:{rule}')
+            if _applies(hit, placed):
+                hits.append(hit)
     return hits

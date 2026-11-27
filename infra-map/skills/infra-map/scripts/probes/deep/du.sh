@@ -15,8 +15,14 @@ fi
 set -f
 starts=/
 if command -v docker >/dev/null 2>&1; then
-    data=$(sed -n 's/.*"data-root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        /etc/docker/daemon.json 2>/dev/null | head -n 1)
+    # daemon.json only as a regular file of at most 64 KB: a device or FIFO would hang.
+    conf=$(find /etc/docker $IM_PRUNE -xdev -maxdepth 1 -name daemon.json -size -65k -type f \
+        -print0 2>/dev/null | xargs -0 -r head -c 65536 --)
+    data=$(printf '%s\n' "$conf" | tr '\n' ' ' \
+        | sed -n 's/.*"data-root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed 's,/*$,,')
+    if [ -z "$conf" ] && { [ -e /etc/docker/daemon.json ] || [ -L /etc/docker/daemon.json ]; }; then
+        echo '## daemon.json ignored: not a regular file of at most 64 KB'
+    fi
     starts="$starts ${data:-/var/lib/docker}"
     ids=$(docker ps -q --no-trunc 2>/dev/null)
     if [ -n "$ids" ]; then

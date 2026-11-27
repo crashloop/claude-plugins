@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -628,6 +629,225 @@ def test_filelist_prunes_container_roots_and_the_docker_data_root(shipped, tmp_p
     body = next(p for p in shipped if p.id == 'deep.filelist').body
     roots = '/etc/docker/daemon.json /var/lib/docker /var/lib/containerd /var/lib/containers'
     assert body.count(roots) == 2 and '## pruned' in body
+
+
+def odd_daemon_json(path, kind, data_root):
+    """Makes `path` a daemon.json of one kind: good, devzero, fifo, big or link."""
+    text = json.dumps({'data-root': data_root})
+    if kind == 'devzero':
+        path.symlink_to('/dev/zero')
+    elif kind == 'fifo':
+        os.mkfifo(path)
+    elif kind == 'link':
+        (path.parent / 'real.json').write_text(text, encoding='utf-8')
+        path.symlink_to('real.json')
+    else:
+        path.write_text(text + (' ' * 70000 if kind == 'big' else ''), encoding='utf-8')
+
+
+@pytest.mark.parametrize('kind', ['good', 'devzero', 'fifo', 'big', 'link'])
+def test_filelist_reads_daemon_json_only_as_a_small_regular_file(tmp_path, kind):
+    tree = tmp_path / 'tree'
+    (tree / 'data' / 'docker').mkdir(parents=True)
+    (tree / 'data' / 'docker' / 'z').write_text('z', encoding='utf-8')
+    config = tmp_path / 'conf' / 'daemon.json'
+    config.parent.mkdir()
+    odd_daemon_json(config, kind, f'{tree}/data/docker')
+    start = time.monotonic()
+    paths = filelist_paths(filelist_rows(FILELIST, tree, '', str(config)))
+    assert time.monotonic() - start < 10
+    assert (f'{tree}/data/docker/z' in paths) == (kind != 'good')
+
+
+DAEMON_GUARD = ('find /etc/docker $IM_PRUNE -xdev -maxdepth 1 -name daemon.json -size -65k '
+                '-type f -print0')
+
+
+@pytest.mark.parametrize('kind', ['good', 'devzero', 'fifo', 'big', 'link', 'absent'])
+def test_filelist_body_reads_daemon_json_only_as_a_small_regular_file(shipped, tmp_path,
+                                                                      kind):
+    conf = tmp_path / 'docker'
+    conf.mkdir()
+    if kind != 'absent':
+        odd_daemon_json(conf / 'daemon.json', kind, '/srv/dockerdata/')
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    (fake / 'perl').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    (fake / 'perl').chmod(0o755)
+    probe = next(p for p in shipped if p.id == 'deep.filelist')
+    item = dataclasses.replace(probe, body=probe.body.replace('/etc/docker', str(conf)))
+    start = time.monotonic()
+    code, out = run_body(item, f'{fake}:/usr/bin:/bin')
+    assert code == 0 and time.monotonic() - start < 10
+    pruned = next(line for line in out.splitlines() if line.startswith('## pruned '))
+    assert '  ' not in pruned
+    want = {'good': 'read', 'absent': 'absent'}.get(kind, 'ignored')
+    assert pruned.endswith(f'(daemon.json {want})')
+    assert ('/srv/dockerdata ' in pruned) == (kind == 'good')
+
+
+def test_daemon_json_guard_is_the_same_in_every_reader(shipped):
+    readers = {p.id for p in shipped if '/etc/docker/daemon.json' in p.body}
+    assert readers == {'deep.filelist', 'deep.du', 'deep.suid', 'docker.version'}
+    for item in shipped:
+        if item.id in readers:
+            assert DAEMON_GUARD in ' '.join(item.body.replace('\\\n', ' ').split()), item.id
+
+
+@pytest.mark.parametrize('kind', ['good', 'devzero', 'fifo', 'big', 'link', 'absent'])
+def test_docker_version_prints_daemon_json_only_as_a_small_regular_file(shipped, tmp_path,
+                                                                        kind):
+    conf = tmp_path / 'docker'
+    conf.mkdir()
+    if kind != 'absent':
+        odd_daemon_json(conf / 'daemon.json', kind, '/srv/dockerdata')
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    (fake / 'docker').write_text('#!/bin/sh\necho fake\n', encoding='utf-8')
+    (fake / 'docker').chmod(0o755)
+    probe = next(p for p in shipped if p.id == 'docker.version')
+    item = dataclasses.replace(probe, body=probe.body.replace('/etc/docker', str(conf)))
+    start = time.monotonic()
+    code, out = run_body(item, f'{fake}:/usr/bin:/bin')
+    assert code == 0 and time.monotonic() - start < 10
+    got = parts(out)['daemon.json']
+    if kind == 'good':
+        assert got == [json.dumps({'data-root': '/srv/dockerdata'})]
+    else:
+        assert got == [{'absent': 'absent'}.get(kind, 'ignored: not a regular file of at '
+                                                      'most 64 KB')]
+
+
+def suid_tree(tree):
+    """A tree with one setuid file kept and one in each container storage root."""
+    for rel in ('bin/kept', 'var/lib/docker/overlay2/l/diff/su', 'var/lib/containerd/su',
+                'var/lib/containers/su', 'data/docker/su'):
+        path = tree / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('x', encoding='utf-8')
+        path.chmod(0o4755)
+    (tree / 'etc' / 'docker').mkdir(parents=True)
+    (tree / 'etc' / 'docker' / 'daemon.json').write_text(
+        json.dumps({'data-root': f'{tree}/data/docker/'}), encoding='utf-8')
+    (tree / 'mounts').write_text(f'/dev/x {tree} ext4 rw 0 0\n', encoding='utf-8')
+
+
+def test_suid_prunes_the_container_storage_roots(shipped, tmp_path):
+    tree = tmp_path / 'tree'
+    suid_tree(tree)
+    probe = next(p for p in shipped if p.id == 'deep.suid')
+    body = probe.body.replace('/proc/self/mounts', str(tree / 'mounts'))
+    for root in ('/var/lib/', '/etc/docker'):
+        body = body.replace(root, f'{tree}{root}')
+    code, out = run_body(dataclasses.replace(probe, body=body), '/usr/bin:/bin')
+    assert code == 0
+    rows = parts(out)['setuid and setgid files']
+    assert [r for r in rows if r.endswith(f'{tree}/bin/kept')]
+    assert not [r for r in rows if '/su' in r.split(' ')[-1]], rows
+    pruned = next(line for line in out.splitlines() if line.startswith('## pruned '))
+    assert f'{tree}/var/lib/docker {tree}/var/lib/containerd' in pruned
+    assert pruned.endswith(f' {tree}/data/docker (daemon.json read)')
+
+
+def nginx_fixture(tmp_path):
+    """Logs, an empty config folder and a fake nginx; returns (bin folder, body edits)."""
+    logs = tmp_path / 'log'
+    (logs / 'nginx').mkdir(parents=True)
+    lines = ACCESS_LOG.read_text(encoding='utf-8').splitlines(keepends=True)
+    (logs / 'nginx' / 'access.log').write_text(''.join(lines[15:]), encoding='utf-8')
+    with gzip.open(logs / 'nginx' / 'access.log.2.gz', 'wt', encoding='utf-8') as out:
+        out.write(''.join(lines[:15]))
+    (tmp_path / 'conf').mkdir()
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    (fake / 'nginx').write_text(
+        f'#!/bin/sh\necho "--prefix=/x --http-log-path={logs}/nginx/access.log" >&2\n',
+        encoding='utf-8')
+    (fake / 'nginx').chmod(0o755)
+    return fake, {'/var/log': str(logs), '/etc/nginx': str(tmp_path / 'conf')}
+
+
+def rsync_fixture(tmp_path):
+    """An rsync log with a plain and a gz rotation, and its config; returns body edits."""
+    logs = tmp_path / 'log'
+    logs.mkdir()
+    row = '2026/11/{} 0{}:00:01 [7] sent 1,000 bytes  received 9 bytes  total size 5\n'
+    (logs / 'rsyncd.log').write_text(row.format(10, 8) * 2, encoding='utf-8')
+    with gzip.open(logs / 'rsyncd.log.1.gz', 'wt', encoding='utf-8') as out:
+        out.write(row.format(11, 9) * 3)
+    conf = tmp_path / 'rsyncd.conf'
+    conf.write_text(f'log file = {logs}/rsyncd.log\n', encoding='utf-8')
+    return {'/etc/rsyncd.conf': str(conf), '/etc/rsyncd.d': str(tmp_path / 'none'),
+            '/var/log': str(logs)}
+
+
+def edited(probe, edits):
+    """The probe with each path of `edits` replaced in its body."""
+    body = probe.body
+    for old, new in edits.items():
+        body = body.replace(old, new)
+    return dataclasses.replace(probe, body=body)
+
+
+@pytest.mark.skipif(BUSYBOX is None, reason='needs busybox')
+@pytest.mark.parametrize('probe_id', ['deep.web_traffic', 'deep.rsync_traffic'])
+def test_busybox_logs_are_unsupported_never_miscounted(shipped, tmp_path, probe_id):
+    probe = next(p for p in shipped if p.id == probe_id)
+    if probe_id == 'deep.web_traffic':
+        fake, edits = nginx_fixture(tmp_path)
+        want = 'total 30 7150'
+    else:
+        fake, edits = tmp_path / 'bin', rsync_fixture(tmp_path)
+        fake.mkdir()
+        want = 'total 5 5000'
+    item = edited(probe, edits)
+    busy = tmp_path / 'busy'
+    busy.mkdir()
+    for tool in ('zcat', 'find', 'xargs'):
+        (busy / tool).symlink_to(BUSYBOX)
+    _, gnu = run_body(item, f'{fake}:/usr/bin:/bin')
+    code, out = run_body(item, f'{busy}:{fake}:/usr/bin:/bin')
+    assert code == 0 and want in gnu.splitlines()
+    log = next(line for line in gnu.splitlines() if line.startswith('## log '))
+    assert out.splitlines() == [log + ' unsupported: zcat -f refuses plain text (busybox)']
+
+
+CUSTOM_LOG = [  # $remote_addr after "$request": the old status key was the address
+    '- - [10/Nov/2026:08:00:01 +0000] "GET /a HTTP/1.1" 192.0.2.55 200 100 "-" "x"',
+    '- - [10/Nov/2026:08:00:02 +0000] "GET /b HTTP/1.1" 2001:db8::5 200 100 "-" "x"',
+    '- - [10/Nov/2026:08:00:03 +0000] "GET /198.51.100.7/c HTTP/1.1" 200 10 "-" "x"',
+    '- - [10/Nov/2026:08:00:04 +0000] "GET /2001:db8::9/d HTTP/1.1" 200 10 "-" "x"',
+    '203.0.113.9 - - [10/Nov/2026:08:00:05 +0000] "GET /e HTTP/1.1" 200 203.0.113.8 "-"',
+]
+
+
+def test_web_traffic_prints_no_address_under_a_custom_format(shipped):
+    probe = next(p for p in shipped if p.id == 'deep.web_traffic')
+    proc = subprocess.run(['awk', awk_program(probe.body)],
+                          input='\n'.join(CUSTOM_LOG + ['']).encode(),
+                          env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'},
+                          capture_output=True, timeout=30, check=True)
+    out = proc.stdout.decode()
+    assert not re.search(r'192\.0\.2|198\.51\.100|203\.0\.113|2001:db8|:', out), out
+    rows = out.splitlines()
+    # Bytes count only beside a valid status, and only as digits.
+    assert 'total 5 20' in rows and 'withheld 0' in rows
+    assert sorted(r for r in rows if r.startswith('status ')) == [
+        'status 200 3', 'status other 2']
+    assert sorted(r.split()[-1] for r in rows if r.startswith('segment ')) == [
+        'a', 'b', 'e', 'other']
+
+
+def test_web_traffic_output_guard_drops_an_address_line(shipped):
+    # A key that slips past validation still never reaches the output.
+    program = awk_program(next(p for p in shipped if p.id == 'deep.web_traffic').body)
+    assert 'function out(' in program
+    probe = program + '\nBEGIN {out("status 192.0.2.1 1"); out("seg [2001:db8::1]"); out("ok")}'
+    proc = subprocess.run(['awk', probe], input=b'', env={'LC_ALL': 'C', 'PATH': '/usr/bin'},
+                          capture_output=True, timeout=30, check=True)
+    out = proc.stdout.decode()
+    assert 'ok' in out.splitlines() and 'withheld 2' in out.splitlines()
+    assert not re.search(r'192\.0\.2|2001:db8', out)
 
 
 @pytest.mark.skipif(not Path(ORIGINAL_FILELIST).is_file() or not ORIGINAL_FILELIST,

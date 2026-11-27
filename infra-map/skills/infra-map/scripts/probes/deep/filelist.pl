@@ -7,13 +7,19 @@
 use strict;
 use warnings;
 use POSIX qw(strftime);
+use Fcntl qw(O_RDONLY O_NONBLOCK O_NOFOLLOW);
 
 my ($root, $types, $prune, $docker, @more) = @ARGV;
 die "usage: $0 ROOT FSTYPES\n" unless defined $types;
 my %ok_type = map { $_ => 1 } split /,/, $types;
 my @prune = grep { length } map { s{/+\z}{}r } split(/\n/, $prune // ''), @more;
-if (defined $docker && open my $dj, '<', $docker) {
-    my $json = do { local $/; <$dj> } // '';
+# daemon.json counts only as a regular file of at most 64 KB, checked before and after the
+# open: a link to a device, a FIFO or a huge file would hang or fill memory.
+my $DJ_MAX = 65536;
+if (defined $docker && lstat $docker && -f _ && -s _ <= $DJ_MAX
+    && sysopen my $dj, $docker, O_RDONLY | O_NONBLOCK | O_NOFOLLOW) {
+    my $json = '';
+    read $dj, $json, $DJ_MAX if -f $dj && -s _ <= $DJ_MAX;
     close $dj;
     my $dr = $json =~ /"data-root"\s*:\s*"([^"]+)"/ ? $1 =~ s{/+\z}{}r : '';
     push @prune, $dr if length $dr;
