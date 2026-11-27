@@ -519,3 +519,72 @@ def test_every_row_is_linear_on_a_1_mb_line():
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(timed, jobs))
     assert [(rid, round(t, 1)) for t, rid in results if t >= 5.0] == []
+
+
+# Fix round 3.
+@pytest.mark.parametrize('head,term', [
+    ('sudo -S ls <<\\EOF', 'EOF'),
+    ("passwd bob <<'END-PW'", 'END-PW'),
+    ('sudo -S tee /x <<E"O"F', 'EOF'),
+    ('passwd bob <<END.PW', 'END.PW'),
+    ('passwd bob << "two"', 'two'),
+    ('passwd bob <<-EOF', '\t\tEOF'),
+])
+def test_every_here_document_terminator_form(head, term):
+    text = f'{head}\nPLANTED_t1\n{term}\nafter\n'
+    assert run(text, mode='named') == f'{head}\n{secret_fp("PLANTED_t1")}\n{term}\nafter\n'
+
+
+def test_two_here_documents_on_one_line():
+    text = 'sudo -S ls <<A 3<<B\nPLANTED_t2\nA\nPLANTED_t3\nB\nafter\n'
+    want = (f'sudo -S ls <<A 3<<B\n{secret_fp("PLANTED_t2")}\nA\n{secret_fp("PLANTED_t3")}'
+            '\nB\nafter\n')
+    assert run(text, mode='named') == want
+
+
+def test_here_document_after_a_continuation():
+    text = 'sudo -S apt \\\n  update <<EOF\nPLANTED_t4\nEOF\n'
+    assert run(text, mode='named') == (
+        f'sudo -S apt \\\n  update <<EOF\n{secret_fp("PLANTED_t4")}\nEOF\n')
+
+
+def test_here_document_state_stops_after_200_lines():
+    body = [f'line {n}' for n in range(250)]
+    text = 'sudo -S ls <<EOF\n' + '\n'.join(body) + '\ndb_password = PLANTED_t5\n'
+    for mode in ('named', 'full'):
+        got = run(text, mode=mode).split('\n')
+        assert got[1] == secret_fp('\n'.join(body[:200]))
+        assert got[2:52] == body[200:] and 'PLANTED' not in got[52]
+
+
+@pytest.mark.parametrize('text', [
+    'mysql> SELECT 1 <<2;\n| 1 << 2 |\nvisible\n',
+    "awk 'BEGIN { print 1 << 2 }' | mysql -N\nvisible\n",
+    'cat > /etc/mysql/conf.d/x.cnf <<EOF\n[mysqld]\nEOF\n',
+])
+def test_no_false_here_document(text):
+    assert run(text, mode='named') == text
+
+
+def test_pair_with_a_nested_object_between():
+    line = '{"name": "DB_PASSWORD", "meta": {"a": {"b": 2}}, "value": "PLANTED_t6"}\n'
+    assert run(line, mode='named') == line.replace('PLANTED_t6', secret_fp('PLANTED_t6'))
+
+
+def test_stdin_consumer_at_the_end_of_a_pipeline():
+    line = 'yes PLANTED_t7 | head -n 2 | passwd bob\n'
+    assert run(line, mode='named') == line.replace('PLANTED_t7', secret_fp('PLANTED_t7'))
+
+
+@pytest.mark.parametrize('text,masked', [
+    ('- name: KEYCLOAK_URL\n  value: https://sso.example/auth\n', False),
+    ('- name: AUTHOR\n  value: ops-team\n', False),
+    ('{"name": "MONKEY_COUNT", "value": "3"}\n', False),
+    ('- name: SMTPPassword\n  value: PLANTED_t8\n', True),
+    ('{"name": "clientSecret", "value": "PLANTED_t8"}\n', True),
+    ('{"name": "fs.s3a.secret.key", "value": "PLANTED_t8"}\n', True),
+    ('- name: API_KEY\n  value: PLANTED_t8\n', True),
+])
+def test_pair_labels_use_whole_words(text, masked):
+    want = text.replace('PLANTED_t8', secret_fp('PLANTED_t8')) if masked else text
+    assert run(text, mode='named') == want

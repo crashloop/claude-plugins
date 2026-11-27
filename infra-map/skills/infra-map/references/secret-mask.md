@@ -26,7 +26,7 @@ Three kinds hold state across lines, and a marker line resets them:
 | `block` | A YAML block scalar opens: the following lines that are blank or more indented than this line become one `SECRET:` line. |
 | `pair` | A name line holding a credential word: for the next 3 lines, `value` rows mask. |
 | `value` | Masks only inside a `pair` window. |
-| `heredoc` | Its capture `s` is the terminator of a here-document fed to a password reader (`sudo -S`, `passwd`, `mysql` and others): the body up to the terminator becomes one `SECRET:` line. |
+| `heredoc` | Its match opens the here-documents of the line, from the one at capture `s` on, when a password reader (`sudo -S`, `passwd`, `mysql` and others) is the command. Every POSIX terminator form works (`<<W`, `<<-W`, `<<'W'`, `<<"W"`, `<<\W`, `<<W"X"`); bodies follow in order, each becomes one `SECRET:` line, and the state stops after 200 lines. |
 
 Their `sample` is a line the row leaves unchanged and `expect` repeats it; their tests are
 `test_yaml_block_scalars` and `test_name_value_pairs_across_lines`. Put them last in the
@@ -42,7 +42,9 @@ table.
    occurrence of the command: the regex text from its first `\b` to its first `{A}`. That
    keeps a match inside one command and the scan linear; `{K}` is a word that
    makes a name a secret holder (`pass`, `pwd`, `pw`, `secret`, `token`, `key`, `credential`,
-   `auth`, `salt`, `psk`); `{P}`, placed before a value, exempts a path-like value (starts
+   `auth`, `salt`, `psk`); `{N}` is a pair label (a `name` or `key` field's value) holding
+   a credential word as a whole word, split on `_ - . /` and case changes; `{P}`, placed
+   before a value, exempts a path-like value (starts
    with `/`, `./` or `~/`, or ends in `.pem`, `.key`, `.crt` or `.pub`) and a public key
    line. Every rule must stay close to linear time on a 1 MB line
    (`test_every_row_is_linear_on_a_1_mb_line`): anchor at `^`, or start at a literal, and

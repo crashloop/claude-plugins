@@ -189,7 +189,9 @@ my @run;         # held base64-like lines [text, newline, short]: maybe a key wi
 my $armor = 0;   # inside a public PEM block such as a certificate
 my $yaml;        # a YAML block scalar being read, after a credential key
 my $pair = 0;    # lines left in which value rows apply, after a credential name line
-my $heredoc;     # a here-document body being read: {term, tabs, body}
+my $heredoc;     # here-document bodies being read: {queue => [[term, tabs]], body}
+my $HDOC_MAX = 200;    # lines; a false start, such as a << shift, cannot hide a probe
+my $HDOC = qr/(?<!<)<<(?!<)(-?)[ \t]*((?:[^\s;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)/;
 
 # Key body lines: 64 to 76 base64 characters, not all hex; a short line may end the body.
 my $LONG = qr{\A(?=[^\r]*[g-zG-Z+/])[A-Za-z0-9+/]{64,76}={0,2}\r?\z};
@@ -220,32 +222,60 @@ sub flush_pend {
         next unless $raw =~ $r->[1];
         my $i = 1;
         $i++ while $i < @- && !defined $-[$i];
-        my $term = substr($raw, $-[$i], $+[$i] - $-[$i]);
-        my $tabs = substr($raw, 0, $-[$i]) =~ /<<-\s*['"]?\z/ ? 1 : 0;
-        $heredoc = {term => $term, tabs => $tabs, body => []};
+        # Every here-document from the matched one on: bodies follow in that order.
+        my $rest = substr($raw, rindex($raw, '<<', $-[$i]));
+        my @queue;
+        while ($rest =~ /$HDOC/g) { push @queue, [unquote($2), $1 eq '-' ? 1 : 0] }
+        $heredoc = {queue => \@queue, body => []} if @queue;
         last;
     }
 }
 
+# The shell's terminator: the word with its quotes and backslashes removed.
+sub unquote {
+    my ($w) = @_;
+    my $out = '';
+    while ($w =~ /\G(?:'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)|([^'"\\]))/gs) {
+        if (defined $1) { $out .= $1 }
+        elsif (defined $2) { (my $d = $2) =~ s/\\(.)/$1/gs; $out .= $d }
+        else { $out .= defined $3 ? $3 : $4 }
+    }
+    return $out;
+}
+
 # A here-document body becomes one SECRET line; the terminator line passes.
-sub close_heredoc {
-    my $h = $heredoc;
-    $heredoc = undef;
-    return unless $h && @{$h->{body}};
-    my @b = @{$h->{body}};
+sub flush_heredoc_body {
+    my @b = @{$heredoc->{body}};
+    $heredoc->{body} = [];
+    return unless @b;
     out_line(@b == 1 && $b[0] =~ /\A(?:$PROT)\z/ ? $b[0] : fp(join "\n", @b), 1);
 }
 
+sub close_heredoc {
+    return unless $heredoc;
+    flush_heredoc_body();
+    $heredoc = undef;
+}
+
+# Body lines up to each terminator in turn; after HDOC_MAX lines the state ends.
 sub heredoc_line {
     my ($line, $nl) = @_;
+    my ($term, $tabs) = @{$heredoc->{queue}[0]};
     my $bare = no_cr($line);
-    $bare =~ s/\A\t+// if $heredoc->{tabs};
-    if ($bare eq $heredoc->{term}) {
-        close_heredoc();
+    $bare =~ s/\A\t+// if $tabs;
+    if ($bare eq $term) {
+        flush_heredoc_body();
         out_line($line, $nl);
-        return;
+        shift @{$heredoc->{queue}};
+        $heredoc = undef unless @{$heredoc->{queue}};
+        return 1;
+    }
+    if (@{$heredoc->{body}} >= $HDOC_MAX) {
+        close_heredoc();
+        return 0;
     }
     push @{$heredoc->{body}}, no_cr($line);
+    return 1;
 }
 
 sub emit_raw {
@@ -368,10 +398,7 @@ while (defined(my $line = <STDIN>)) {
         $MODE = $mode if defined $mode;
         next;
     }
-    if ($heredoc) {
-        heredoc_line($line, $nl);
-        next;
-    }
+    next if $heredoc && heredoc_line($line, $nl);
     next if $yaml && yaml_takes($line);
     if ($blk) {
         block_line($line, $nl);

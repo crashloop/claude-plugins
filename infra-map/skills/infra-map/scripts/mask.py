@@ -42,6 +42,11 @@ MACROS = {
     '{A}': r'(?:(?!{CMD})[\s\S])*?',
     # Words that make a variable or key name a secret holder.
     '{K}': (r'(?i:pass|pwd|pw|secret|token|key|credential|auth|salt|psk)'),
+    # A pair label holding a credential word as a whole word: split on _ - . / and case.
+    '{N}': (r'(?=[\w./-]*?(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))'
+            r'(?i:passwords?|passwd|passphrase|pass|pwd|pw|secrets?|tokens?|keys?|apikey'
+            r'|credentials?|creds|auth|salt|psk)(?:(?![A-Za-z])|(?<=[a-z])(?=[A-Z])))'
+            r'[\w./-]+'),
     # Not a path-like value nor a public key line: those stay, whatever the name.
     '{P}': (r'''(?!['"]?''' + _PATH + r'''['"]?(?:[\s;,})\]]|$))'''
             r'''(?!['"]?(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-\S+|sk-\S+)\s+(?:AAAA|SECRET:))'''),
