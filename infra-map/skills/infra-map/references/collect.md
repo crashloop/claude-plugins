@@ -82,23 +82,69 @@ applies.
 - `reason`: `-`, `priv` (no privilege), `blackout`, `cut` (output reached `limit`).
 - On the wire every record is `<tag><c>\t<data>\n`, at most 4,000 bytes, where `<c>` is `.`
   for a whole line or its last piece and `+` when more pieces follow. Tags are `S0` (host),
-  `S1` and up (containers, in `docker ps` order). The merged stream is gzip-compressed when
-  `pigz` or `gzip` exists on the host; the first line is the plain text `IM1 gzip` or
-  `IM1 plain`.
+  `S1` and up (running containers only, in `docker ps --filter status=running` order; a
+  restarting or paused container is not probed, and `docker.containers` lists its state).
+  The merged stream is gzip-compressed when `pigz` or `gzip` exists on the host. The first
+  line is plain text: `IM1 <gzip|plain> <root|sudo|none>`, the compression and then the
+  privilege the probes ran with.
+
+## Privilege and the host's logs
+
+Probes write nothing on a host. Under a root login nothing else is written either. Under a
+login that reaches root through sudo, each `root: yes` or `prefer` probe, and each docker
+call, is one `sudo -n` call. sudo logs each call in the host's auth log, the command
+included. A quick run then adds dozens of such entries.
 
 ## Run folder
 
 ```
 runs/<stamp>/             stamp: UTC, YYYYMMDDTHHMMSSZ
   bundle/<host id>.txt.gz  the host's streams, marker lines kept, mux tags removed
-  net/outside.json         outside probes
+  net/outside.json         outside probes (below)
   coverage.json            {hosts: {<host>: {<target>: {<probe>: {status, reason, rc, ms,
                            bytes}}}}, summary: {ok, skipped, missing, timeout, error}}
   run.json                 {schema: 1, stamp, target, profile, only, hosts: [{id, reachable,
-                           elapsed_s, privilege: "root" | "sudo" | "none", gzip}],
-                           elapsed_s, rules: {params, tokens: sha256}, scanner, supplied:
-                           [{id, sha256, bytes}], quarantined: boolean}
-  QUARANTINED              present only after a hit: one line per hit
+                           elapsed_s, privilege: "root" | "sudo" | "none" | null,
+                           gzip: boolean | null}], elapsed_s, rules: {params, tokens:
+                           sha256}, scanner, supplied: [{id, sha256, bytes}],
+                           quarantined: boolean, quarantine_reason}
+  QUARANTINED              written before any host is contacted; removed only after a
+                           clean second check
 ```
+
+- `privilege` and `gzip` are `null` for a host that was not reached.
+- `quarantine_reason`: `null` (clean), `pending` (the run never finished: a crash or a kill),
+  `hits` (the second check found secrets), `error: <class>` (an error after the marker was
+  written), `interrupted` (SIGINT or SIGTERM: every host session was closed; exit 130 or
+  143).
+- `QUARANTINED` holds one line: `pending: ...`, `error: <class>: ...` or `interrupted: ...`;
+  after hits, one line per hit, `<host>: <probe> <target> line <n> <rule>`, never a value.
+  Readers refuse a run while the file exists.
+
+### `net/outside.json`
+
+```
+{tools: {dig: boolean, openssl: boolean},
+ names: {<name>: {dns: {zone, records: {<type>: {resolver, nameserver, agree}}},
+                  tls: {<address>: {subject, issuer, not_before, not_after, names, sha256}
+                                   | {error}},
+                  http: {<address>: {http | https: {status, location, location_error,
+                         server, title, body_bytes, body_sha256, body_capped, hsts,
+                         cookies: [{name, secure, httponly, samesite}]} | {error}}},
+                  ports: {<address>: {<port>: "open" | "closed" | "filtered"}},
+                  skipped: [{address, parts: ["tls" | "http" | "ports"],
+                             reason: "not listed"}],
+                  timeout?: ["dns" | "tls" | "http" | "ports"]}},
+ not_probed: [{name, reason}], elapsed_s, error?}
+```
+
+- `timeout` lists the parts still open at the deadline; the parts it does not list are
+  whole. A call cut at the deadline reads `{error: "Timeout"}`.
+- `skipped`: an address a name resolves to that is not listed under a host gets no port
+  probe, and, for a name allowed only by its address, no TLS or HTTP either.
+- `not_probed` reasons: `invalid` (not a host name), `not allowed` (a certificate name that
+  is not the target's own), `not a probe target` (CNAME, MX and NS targets, redirect
+  hosts), `timeout` (its lookup ran out of time). These names were never contacted.
+- `error` is present only when the outside probes failed as a whole; `names` is then empty.
 
 Everything under `runs/` is secret: keep it git-ignored and never quote it.

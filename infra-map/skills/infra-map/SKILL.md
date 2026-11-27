@@ -32,13 +32,16 @@ python3 -I scripts/collect.py TARGET_DIR [--only ID] [--host ID] [--no-outside]
 
 - Probes are read-only: no write, state change, service control, fetch, or binary found on
   the target. `scripts/probelint.py` enforces it. Paths in `exclude` are never read.
+- Under a sudo login each root probe (and each docker call) is one `sudo -n` call, which sudo
+  logs in the host's auth log with the command; nothing else is written. Tell the user.
 - Every byte is masked on the host, then checked again on the workstation. Still, never quote
   a bundle or anything under `runs/`, and keep `runs/` git-ignored.
 - To mask a new form, add a row with a made-up sample to `scripts/mask/params.tsv` or
   `tokens.tsv` (`references/secret-mask.md`) and rerun the mask tests.
 - Exit 3 means quarantined: a `QUARANTINED` file in the run folder, readers refuse it. Report
   only the probe, target, line and rule of each hit, never a value; fix the rule, collect
-  again, then delete the quarantined folder.
+  again, then delete the quarantined folder. Exit 130 or 143: interrupted, every host
+  session closed, the run quarantined (`interrupted`).
 
 ## Private data rule
 

@@ -53,6 +53,9 @@ port probes of public names, and `--profile deep` adds the heavy probes.
 - **Read-only.** Probes write nothing on a host, change no state, start or stop no service,
   fetch nothing and run no binary found there. `probelint.py` refuses any body that could, and
   every probe passes it before it is sent. Paths in `exclude` are never read.
+- **sudo logins.** Under a login that reaches root through sudo, each root probe and each
+  docker call is one `sudo -n` call, which sudo logs in the host's auth log with the
+  command. Nothing else is written. A root login adds no such entries.
 - **Secrets.** The mask runs on the host before any byte leaves: a secret becomes `SECRET:`
   plus 12 hex digits of a salted hash, a blanked value `REDACTED`. The workstation then checks
   the run a second time. Run folders stay secret anyway: keep `runs/` git-ignored and never
@@ -60,14 +63,17 @@ port probes of public names, and `--profile deep` adds the heavy probes.
 - **Adding a mask rule.** Add a row with a made-up sample to `scripts/mask/params.tsv` or
   `scripts/mask/tokens.tsv` and rerun the mask tests; see
   `skills/infra-map/references/secret-mask.md`.
-- **Quarantined run.** When the second check finds a secret, or the run fails before it ends,
-  the run folder gets a `QUARANTINED` file, `run.json` reads `quarantined: true` and
-  `collect.py` exits 3. Readers refuse it. Do not open or report it: fix the rule, collect
-  again, then delete the quarantined folder.
+- **Quarantined run.** Every run folder gets a `QUARANTINED` file before any host is
+  contacted, and loses it only after a clean second check. A secret found, an error or an
+  interrupt leaves it, with `quarantined: true` and a `quarantine_reason` in `run.json`.
+  Readers refuse such a run. Do not open or report it: fix the rule, collect again, then
+  delete the quarantined folder.
+- **Stopping a run.** Ctrl-C or SIGTERM closes every host session and leaves the run
+  quarantined, reason `interrupted`.
 
 Exit codes: 0 done, 2 bad target or arguments, 3 quarantined, 4 a host was unreachable or its
-stream was cut. The target file, probe format, stream protocol and run folder are in
-`skills/infra-map/references/collect.md`.
+stream was cut, 130 or 143 interrupted. The target file, probe format, stream protocol, run
+folder and `outside.json` are in `skills/infra-map/references/collect.md`.
 
 ## Test
 
