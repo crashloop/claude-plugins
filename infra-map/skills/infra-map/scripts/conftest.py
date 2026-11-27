@@ -21,12 +21,12 @@ def _remove_sandboxes():
         shutil.rmtree(_SANDBOXES.pop(), ignore_errors=True)
 
 
-def fake_env(sandbox, *, priv='root', containers=(), no_shell=(), docker=True):
+def fake_env(sandbox, *, priv='root', containers=(), no_shell=(), docker=True, stopped=()):
     """The environment of a fake target run: fake commands first, sandbox HOME and TMPDIR."""
     return {'PATH': f'{FAKEBIN}:/usr/bin:/bin', 'HOME': str(sandbox / 'home'),
             'TMPDIR': str(sandbox / 'tmp'), 'LANG': 'C', 'FAKE_PRIV': priv,
             'FAKE_CONTAINERS': ' '.join(containers), 'FAKE_NO_SHELL': ' '.join(no_shell),
-            'FAKE_DOCKER': '1' if docker else '0'}
+            'FAKE_STOPPED': ' '.join(stopped), 'FAKE_DOCKER': '1' if docker else '0'}
 
 
 def check_fake_path(bootstrap):
@@ -48,7 +48,7 @@ def new_sandbox():
 
 
 def run_fake(bootstrap, *, shell='dash', priv='root', containers=(), no_shell=(),
-             docker=True):
+             docker=True, stopped=()):
     """Runs a bootstrap on stdin of `SHELL -s` against the fake target.
 
     Args:
@@ -58,6 +58,7 @@ def run_fake(bootstrap, *, shell='dash', priv='root', containers=(), no_shell=()
         containers: Names the fake `docker ps` lists.
         no_shell: Containers whose `docker exec` of `sh` fails with 126.
         docker: False makes the fake docker act as a missing command.
+        stopped: Names a plain `docker ps` also lists (restarting, paused), not running.
 
     Returns:
         (stdout bytes, sandbox folder). The sandbox holds the run's HOME (`home`, also the
@@ -66,7 +67,7 @@ def run_fake(bootstrap, *, shell='dash', priv='root', containers=(), no_shell=()
     check_fake_path(bootstrap)
     sandbox = new_sandbox()
     env = fake_env(sandbox, priv=priv, containers=containers, no_shell=no_shell,
-                   docker=docker)
+                   docker=docker, stopped=stopped)
     proc = subprocess.run([shell, '-s'], input=bootstrap.encode(), env=env,
                           cwd=sandbox / 'home', capture_output=True, timeout=240,
                           check=False)

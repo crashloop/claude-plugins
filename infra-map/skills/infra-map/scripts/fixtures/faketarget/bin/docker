@@ -1,5 +1,7 @@
 #!/bin/sh
-# Fake docker for the bootstrap tests. `ps --format '{{.Names}}'` lists FAKE_CONTAINERS;
+# Fake docker for the bootstrap tests. `ps --format '{{.Names}}'` lists FAKE_CONTAINERS and
+# FAKE_STOPPED (restarting or paused: a plain docker ps lists them too); with
+# `--filter status=running` first, only FAKE_CONTAINERS. A FAKE_STOPPED name fails exec.
 # `exec -i -u 0 NAME sh -s ARGS` runs a local `sh -s` with FAKE_CONTAINER=NAME, or exits 126
 # for a name in FAKE_NO_SHELL. FAKE_DOCKER=0 acts as a missing command (exit 127), because
 # the bootstrap appends the standard folders to PATH and must never reach a real docker.
@@ -10,6 +12,11 @@ fi
 case $1 in
     ps)
         if [ $# -eq 3 ] && [ "$2" = --format ] && [ "$3" = '{{.Names}}' ]; then
+            for name in $FAKE_CONTAINERS $FAKE_STOPPED; do echo "$name"; done
+            exit 0
+        fi
+        if [ $# -eq 5 ] && [ "$2" = --filter ] && [ "$3" = status=running ] \
+            && [ "$4" = --format ] && [ "$5" = '{{.Names}}' ]; then
             for name in $FAKE_CONTAINERS; do echo "$name"; done
             exit 0
         fi
@@ -19,6 +26,12 @@ case $1 in
             && [ "$7" = -s ]; then
             name=$5
             shift 7
+            for bad in $FAKE_STOPPED; do
+                if [ "$bad" = "$name" ]; then
+                    echo "Error response from daemon: container $name is restarting" >&2
+                    exit 1
+                fi
+            done
             for bad in $FAKE_NO_SHELL; do
                 if [ "$bad" = "$name" ]; then
                     echo 'OCI runtime exec failed: "sh": executable file not found' >&2

@@ -194,6 +194,16 @@ def test_container_without_shell(shell):
     assert cov['targets']['container:c1']['t.ok']['status'] == 'ok'
 
 
+@pytest.mark.parametrize('shell', SHELLS)
+def test_only_running_containers_are_probed(shell):
+    chosen = [p for p in QUICK if p.scope != 'host']
+    got, streams, _ = collect(chosen, shell=shell, containers=['c1'], stopped=['c2'])
+    targets = {lines[0] for lines in streams.values()}
+    assert marker('stream', 'S1', 'container:c1') in targets
+    assert not any(b'container:c2' in t for t in targets)  # restarting: never exec'd
+    assert got['container:c1', 't.container'].status == 'ok'
+
+
 def _marks(records):
     """(index, verb, tag, probe) for each begin and end record, in wire order."""
     out = []

@@ -286,7 +286,9 @@ im_all() {
 im_containers() {
     im_names=
     command -v docker >/dev/null 2>&1 || return 0
-    for im_c in $(im_docker ps --format '{{.Names}}' 2>/dev/null); do
+    # Running only: a restarting or paused container fails every exec. docker.containers
+    # still lists it with its state.
+    for im_c in $(im_docker ps --filter status=running --format '{{.Names}}' 2>/dev/null); do
         case $im_c in
             [A-Za-z0-9]*) ;;
             *) continue ;;
