@@ -213,6 +213,28 @@ def test_storage_docker_and_svc_packs_are_complete(shipped):
     assert next(p for p in shipped if p.id == 'docker.layers').timeout == 30
 
 
+def test_no_probe_runs_docker_info(shipped):
+    # docker info runs every CLI plugin binary to read its metadata: unreviewed code.
+    for item in shipped:
+        for line in item.body.replace('\\\n', ' ').splitlines():
+            for seg in re.split(r'\|\||&&|[|;]', line):
+                words = seg.split()
+                while words and words[0] in LEADING:
+                    words.pop(0)
+                if words[:1] == ['docker']:
+                    rest = [w for w in words[1:] if not w.startswith('-')]
+                    assert rest[:1] != ['info'] and rest[:2] != ['system', 'info'], item.id
+
+
+def test_docker_info_check_finds_a_call():
+    body = 'if true; then docker --debug system info 2>&1; fi\n'
+    probe = probes.Probe(id='t.x', about='x', scope='host', root='no', cost='light',
+                         timeout=10, mask='full', needs=(), limit=256, sidecar=None,
+                         body=body, path=HERE / 'x.sh')
+    with pytest.raises(AssertionError):
+        test_no_probe_runs_docker_info([probe])
+
+
 def fake_docker(tmp_path, inspect):
     """A `docker` that lists two containers and prints `inspect` for any inspect call."""
     fake = tmp_path / 'bin'

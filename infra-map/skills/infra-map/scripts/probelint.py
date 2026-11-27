@@ -676,7 +676,9 @@ class Parser:
             for name, value in cmd.assigns:
                 if not ((name == 'IFS' and first == 'read') or (name == 'LC_ALL' and value == 'C')
                         or (name == 'TZ' and value is not None)
-                        or (name == 'PYTHONDONTWRITEBYTECODE' and value == '1')):
+                        or (name == 'PYTHONDONTWRITEBYTECODE' and value == '1')
+                        or (name == 'ERL_CRASH_DUMP_SECONDS' and value == '0'
+                            and first == 'rabbitmqctl')):
                     self.bad(f'prefix assignment {name} is not allowed', cmd.line)
         elif cmd:
             for name, _ in cmd.assigns:

@@ -612,7 +612,11 @@ def test_guarded_disk_variables_pass(body):
     ('smartctl -n never -H /dev/sda', False), ('smartctl -n idle -H /dev/sda', False),
     ('PYTHONDONTWRITEBYTECODE=1 supervisorctl status', True),
     ('PYTHONDONTWRITEBYTECODE=0 supervisorctl status', False),
-    ('PYTHONPATH=/tmp supervisorctl status', False)])
+    ('PYTHONPATH=/tmp supervisorctl status', False),
+    ('ERL_CRASH_DUMP_SECONDS=0 rabbitmqctl -q list_vhosts', True),
+    ('ERL_CRASH_DUMP_SECONDS=1 rabbitmqctl -q list_vhosts', False),
+    ('ERL_CRASH_DUMP_SECONDS=0 supervisorctl status', False),
+    ('ERL_CRASH_DUMP=/tmp/x rabbitmqctl -q list_vhosts', False)])
 def test_storage_and_service_options(body, ok):
     assert (problems(body) == []) == ok, body
 

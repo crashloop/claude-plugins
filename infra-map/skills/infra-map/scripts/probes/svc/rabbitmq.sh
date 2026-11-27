@@ -26,11 +26,12 @@ if [ ! -f "$cookie" ]; then
     exit 0
 fi
 echo '## version'
-rabbitmqctl -q version 2>&1 || true
+# ERL_CRASH_DUMP_SECONDS=0: a crashing Erlang VM writes no erl_crash.dump.
+ERL_CRASH_DUMP_SECONDS=0 rabbitmqctl -q version 2>&1 || true
 echo '## virtual hosts'
-rabbitmqctl -q list_vhosts 2>&1 || true
+ERL_CRASH_DUMP_SECONDS=0 rabbitmqctl -q list_vhosts 2>&1 || true
 echo '## users'
-if users=$(rabbitmqctl -q list_users 2>&1); then
+if users=$(ERL_CRASH_DUMP_SECONDS=0 rabbitmqctl -q list_users 2>&1); then
     printf '%s\n' "$users" \
         | awk 'NR == 1 && $1 == "user" && $2 == "tags" {next} NF {n++} END {print "count", n + 0}'
 else
