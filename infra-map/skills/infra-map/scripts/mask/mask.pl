@@ -66,7 +66,7 @@ die "mask: no rules\n" unless $loaded;
 
 my $ID = '[a-z0-9_]+\.[a-z0-9_]+';
 my $MARKER = '\A\@\@IM1 ' . quotemeta($NONCE) . ' (?:stream S[0-9]+ (?:host|container:'
-    . '[A-Za-z0-9][\w.-]*)|begin ' . $ID . ' (full|named)|end ' . $ID
+    . '[A-Za-z0-9][\w.-]*)|begin (' . $ID . ') (full|named)|end ' . $ID
     . ' [a-z]+ [0-9]+ [0-9]+ [a-z-]+|done S[0-9]+)\z';
 $MARKER = qr/$MARKER/;
 # Bounded forms; the boundary checks follow the literals so Perl can search for them fast.
@@ -696,15 +696,22 @@ sub reset_state {
     ($pair, $armor) = (0, 0);
 }
 
+my $PROBE = '';  # the section's probe id, from its begin marker
+# Probes that print whole files, each after a `## file PATH` line of their own (no file
+# line can start with `#`): a here-document still being read ends with its own file.
+my %FILE_PARTS = ('base.histories' => 1);
+
 while (defined(my $line = <STDIN>)) {
     my $nl = $line =~ s/\n\z// ? 1 : 0;
     if ($NONCE ne '' && $line =~ $MARKER) {
-        my $mode = $1;
+        my ($probe, $mode) = ($1, $2);
         reset_state();
         out_line($line, $nl);
         $MODE = $mode if defined $mode;
+        $PROBE = defined $probe ? $probe : '';
         next;
     }
+    close_heredoc() if $heredoc && $FILE_PARTS{$PROBE} && $line =~ m{\A## file /};
     next if $heredoc && heredoc_line($line, $nl);
     next if $yaml && yaml_takes($line);
     if ($blk) {

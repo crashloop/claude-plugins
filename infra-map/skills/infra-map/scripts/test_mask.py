@@ -179,6 +179,28 @@ def test_awkward_forms_are_masked(line, secret, want):
     assert got == want.format(secret_fp(secret)) + '\n'
 
 
+def history_section(probe):
+    """Two history files in one section, the first ending inside an open here-document."""
+    return [f'@@IM1 {NONCE} begin {probe} full', '## file /root/.bash_history',
+            'mysql -uroot shop <<EOF', 'select PLANTED_n;', '## file /home/ann/.bash_history',
+            'ls /srv', f'@@IM1 {NONCE} end {probe} ok 0 5 -', 'after']
+
+
+def test_an_open_here_document_hides_at_most_the_rest_of_its_history_file():
+    got = run('\n'.join(history_section('base.histories')) + '\n').splitlines()
+    assert 'PLANTED' not in '\n'.join(got)
+    assert got[:3] == history_section('base.histories')[:3]
+    assert got[3].startswith('SECRET:')
+    assert got[4:] == history_section('base.histories')[4:]
+
+
+def test_a_file_header_in_another_probe_keeps_the_here_document_open():
+    lines = history_section('t.ok')
+    got = run('\n'.join(lines) + '\n').splitlines()
+    assert 'ls /srv' not in got and 'PLANTED' not in '\n'.join(got)
+    assert got[-2:] == lines[-2:]  # a marker still ends it
+
+
 @pytest.mark.parametrize('mode', ['full', 'named'])
 @pytest.mark.parametrize('line', [
     '{"Healthcheck":{"Test":["CMD","mysql","-p"]},"Cmd":["mysqld"]}',

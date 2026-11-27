@@ -83,6 +83,11 @@ Known gaps, left on purpose:
   `X` as the database, so `X` is not masked.
 - The `stdin-feed` check does not follow carriers (`ssh host passwd`), here-strings or
   here-documents; the mask does.
+- A here-document that never meets its terminator (one ended with Ctrl-D, say) hides the
+  rest of its section as `SECRET:` lines. It fails closed, and the probe still reads `ok`. In
+  `base.histories` the state ends at the next `## file PATH` line, so it hides at most the
+  rest of its own file; a reader should take a `SECRET:` line after a `<<` consumer as
+  "rest hidden".
 
 ## Write the row
 
