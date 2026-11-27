@@ -20,7 +20,7 @@ echo '## unowned'
 {
     cat /var/lib/dpkg/info/*.list 2>/dev/null
     echo ':files'
-    find "/lib/modules/$kver" $IM_PRUNE -xdev -type f -name '*.ko*' -printf '%p\n' 2>/dev/null
+    find "/lib/modules/$kver" $IM_PRUNE -xdev -type f -name '*.ko*' -print 2>/dev/null
     echo ':loaded'
     cat /proc/modules
 } | awk '

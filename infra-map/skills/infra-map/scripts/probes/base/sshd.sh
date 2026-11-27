@@ -10,5 +10,9 @@ else
     echo '## sshd -T'
     echo 'not installed'
 fi
-echo '## running'
-pgrep -l -x sshd || echo 'not running'
+if command -v pgrep >/dev/null 2>&1; then
+    echo '## running'
+    pgrep -l -x sshd || echo 'not running'
+else
+    echo '## running unsupported: no pgrep'
+fi

@@ -4,7 +4,7 @@
 
 echo '## ld.so.preload'
 if [ -e /etc/ld.so.preload ]; then
-    stat -c '%U %a %s %y %n' /etc/ld.so.preload
+    stat -c '%u %a %s %y %n' /etc/ld.so.preload
     cat /etc/ld.so.preload 2>&1 || true
 else
     echo 'none'

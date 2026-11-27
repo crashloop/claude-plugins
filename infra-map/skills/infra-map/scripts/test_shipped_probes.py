@@ -2,13 +2,15 @@
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
 import probelint
 import probes
+import stream
 
-HERE = probes.Path(__file__).parent
+HERE = Path(__file__).parent
 SHIPPED = HERE / 'probes'
 # The plan's grep; the names are split so this file passes the same grep.
 TARGET_TEXT = re.compile('hd' + 'ds|u' + r'p6|@[a-z0-9.-]+\.(it|com)', re.IGNORECASE)
@@ -63,6 +65,33 @@ AUTOLOAD = {
 }
 
 
+LEADING = {'then', 'do', 'else', '{', '(', '!', 'if', 'elif', 'while'}
+# Commands that may ask the name service, which can reach a directory over the network.
+LOOKUPS = ('getent', 'timedatectl')
+EXCLUDE = ['/home', '/root', '/mnt', '/media']
+BUSYBOX = shutil.which('busybox')
+# Probes whose parts use GNU find -printf or procps ps options.
+BUSYBOX_PROBES = ['base.cpu_mem', 'base.proc_census', 'base.tmp', 'base.local_bin',
+                  'base.logs', 'base.cron', 'base.unowned_units', 'base.mounts',
+                  'base.deleted_exe']
+
+
+def runs(line, tool):
+    """True when a shell line runs `tool` in any command position."""
+    for seg in re.split(r'\|\||&&|[|;]', line):
+        words = seg.split()
+        while words and words[0] in LEADING:
+            words.pop(0)
+        if words and words[0] == tool:
+            return True
+    return False
+
+
+def is_guard(line, guards):
+    """True when a test line names a guard and negates nothing."""
+    return '!' not in line and any(g in line for g in guards)
+
+
 def unguarded(body, tool, guards):
     """Lines that run `tool` outside an if or elif branch whose test names a guard."""
     found, stack = [], []
@@ -71,17 +100,38 @@ def unguarded(body, tool, guards):
         words = line.split()
         if not words:
             continue
+        outer = stack[:-1] if words[0] == 'elif' else stack
+        if runs(line, tool) and not any(outer):
+            found.append(num)
         if words[0] == 'if':
-            stack.append(any(g in line for g in guards))
+            stack.append(is_guard(line, guards))
         elif words[0] == 'elif' and stack:
-            stack[-1] = any(g in line for g in guards)
+            stack[-1] = is_guard(line, guards)
         elif words[0] == 'else' and stack:
             stack[-1] = False
         elif words[0] == 'fi' and stack:
             stack.pop()
-        elif words[0] == tool and not any(stack):
-            found.append(num)
     return found
+
+
+def parts(text):
+    """The non-blank lines of each `## <part>` of a probe's output."""
+    found, name = {}, None
+    for line in text.splitlines():
+        if line.startswith('## '):
+            name = line[3:]
+            found.setdefault(name, [])
+        elif name is not None and line.strip():
+            found[name].append(line)
+    return found
+
+
+def run_body(probe, path):
+    """Runs a probe as the bootstrap would, homes excluded; returns (rc, stdout text)."""
+    proc = subprocess.run(['dash', '-c', stream.probe_script(probe, EXCLUDE)],
+                          env={'PATH': path, 'LANG': 'C'}, cwd='/', capture_output=True,
+                          timeout=60, check=False)
+    return proc.returncode, proc.stdout.decode(errors='replace')
 
 
 @pytest.fixture(name='shipped', scope='module')
@@ -151,9 +201,59 @@ def test_no_kernel_module_autoload(shipped):
 
 
 def test_unguarded_finds_a_bare_call():
-    assert unguarded('iptables -S\n', 'iptables', ('/sys/module/nf_tables',)) == [1]
+    guard = ('/sys/module/nf_tables',)
+    assert unguarded('iptables -S\n', 'iptables', guard) == [1]
+    assert unguarded('true || iptables -S\n', 'iptables', guard) == [1]
     body = 'if [ -d /sys/module/nf_tables ]; then\n    nft list ruleset\nelse\n    nft x\nfi\n'
-    assert unguarded(body, 'nft', ('/sys/module/nf_tables',)) == [4]
+    assert unguarded(body, 'nft', guard) == [4]
+    body = 'if [ ! -d /sys/module/nf_tables ]; then\n    nft list ruleset\nfi\n'
+    assert unguarded(body, 'nft', guard) == [2]
+
+
+def test_no_directory_lookups(shipped):
+    for item in shipped:
+        lines = item.body.replace('\\\n', ' ').splitlines()
+        for tool in LOOKUPS:
+            assert not [n for n, line in enumerate(lines, 1) if runs(line, tool)], (item.id, tool)
+        assert not [line for line in lines if runs(line, 'hostname') and ' -f' in line]
+
+
+def test_feeding_finds_start_with_paths_then_prune_then_xdev(shipped):
+    for item in shipped:
+        for line in item.body.replace('\\\n', ' ').splitlines():
+            for seg in line.split('|'):
+                words = seg.split()
+                if 'find' not in words or '-print0' not in words:
+                    continue
+                words = words[words.index('find') + 1:]
+                at = words.index('$IM_PRUNE')
+                assert at and all(w.startswith(('/', '"/')) for w in words[:at]), (item.id, seg)
+                assert '-xdev' in words[at:], (item.id, seg)
+
+
+@pytest.mark.skipif(BUSYBOX is None, reason='needs busybox')
+@pytest.mark.parametrize('probe_id', BUSYBOX_PROBES)
+def test_busybox_tools_never_give_a_silent_empty_part(shipped, tmp_path, probe_id):
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    for tool in ('find', 'ps', 'stat', 'ls', 'xargs', 'df'):
+        (fake / tool).symlink_to(BUSYBOX)
+    probe = next(p for p in shipped if p.id == probe_id)
+    system = '/usr/sbin:/usr/bin:/sbin:/bin'
+    _, gnu = run_body(probe, system)
+    code, busy = run_body(probe, f'{fake}:{system}')
+    assert code == 0, probe_id
+    got, full = parts(busy), parts(gnu)
+    for name, lines in got.items():  # a part only the fallback prints must hold lines
+        if name not in full and ' unsupported: ' not in name:
+            assert lines, (probe_id, name)
+    for name, lines in full.items():
+        if not lines:
+            continue
+        if name in got:
+            assert got[name], (probe_id, name)
+        else:
+            assert any(k.startswith(name + ' unsupported: ') for k in got), (probe_id, name)
 
 
 def test_log_readers_are_bounded(shipped, allowed):

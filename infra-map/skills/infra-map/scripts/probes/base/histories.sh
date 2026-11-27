@@ -10,7 +10,7 @@ pat='-p[^ ]{3,}|pass|secret|token|apikey|api_key|key=|identified by|authorizatio
 pat="$pat|curl.* -u |://[^ /]*:[^ /]*@|akia|begin .*private|sshpass"
 echo '## files'
 find /root /home $IM_PRUNE -xdev -maxdepth 2 -type f -name '.*_history' \
-    -printf '%u %s %TY-%Tm-%Td %p\n' 2>/dev/null || true
+    -print0 2>/dev/null | xargs -0 -r stat -c '%u %s %y %n' --
 echo '## top commands'
 find /root /home $IM_PRUNE -xdev -maxdepth 2 -type f -name '.*_history' -print0 2>/dev/null \
     | xargs -0 -r cat -- | grep -v -i -E -e "$pat" | grep -v '^#' \

@@ -6,7 +6,7 @@
 # The exe links are listed first, then ps; the flagged pids are matched in memory.
 echo '## pid exe args'
 {
-    ls -l /proc/[0-9]*/exe 2>/dev/null
+    ls -ln /proc/[0-9]*/exe 2>/dev/null
     echo ':ps'
     ps -e -o pid=,args=
 } | awk '

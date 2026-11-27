@@ -9,12 +9,16 @@ grep -H -s -v -E '^[[:space:]]*(#|$)' /etc/logrotate.conf /etc/logrotate.d/* || 
 echo '## journald'
 grep -H -s -v -E '^[[:space:]]*(#|$)' /etc/systemd/journald.conf \
     /etc/systemd/journald.conf.d/* || true
-# Tab separated: folder, file count, bytes, oldest and newest modification date.
+# Tab separated: folder, file count, bytes, oldest and newest modification time (epoch
+# seconds). stat, not find -printf, so busybox gives the same lines.
 echo '## folders'
-find /var/log $IM_PRUNE -xdev -type f -printf '%h\t%s\t%TY-%Tm-%Td\n' 2>/dev/null | awk -F '\t' '
+find /var/log $IM_PRUNE -xdev -type f -print0 2>/dev/null \
+    | xargs -0 -r stat -c '%s %Y %n' -- | awk '
     {
-        n[$1]++; s[$1] += $2
-        if (!($1 in o) || $3 < o[$1]) o[$1] = $3
-        if (w[$1] < $3) w[$1] = $3
+        d = substr($0, index($0, " ") + 1); d = substr(d, index(d, " ") + 1)
+        sub(/\/[^\/]*$/, "", d)
+        n[d]++; s[d] += $1
+        if (!(d in o) || $2 + 0 < o[d]) o[d] = $2 + 0
+        if (w[d] < $2 + 0) w[d] = $2 + 0
     }
     END {for (d in n) print d "\t" n[d] "\t" s[d] "\t" o[d] "\t" w[d]}' | sort

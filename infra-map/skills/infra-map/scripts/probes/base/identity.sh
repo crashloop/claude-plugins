@@ -2,10 +2,11 @@
 # about: Host name, OS release, kernel, boot time, cores, clock and time zone.
 # scope: both
 
-echo '## hostname'
 # hostname -f is not used: it can ask DNS.
-hostname 2>/dev/null || cat /proc/sys/kernel/hostname
-cat /etc/hostname 2>/dev/null || true
+echo '## hostname kernel'
+cat /proc/sys/kernel/hostname
+echo '## hostname file'
+cat /etc/hostname 2>/dev/null || echo 'no /etc/hostname'
 echo '## os-release'
 cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null || true
 echo '## kernel'

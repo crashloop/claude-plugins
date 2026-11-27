@@ -7,7 +7,7 @@
 # Each key is named FILE#LINE. Key comments are never printed; ssh-keygen sees the name.
 echo '## files'
 find /root /home $IM_PRUNE -xdev -maxdepth 3 -type f -name 'authorized_keys*' \
-    -printf '%u %m %s %TY-%Tm-%Td %p\n' 2>/dev/null || true
+    -print0 2>/dev/null | xargs -0 -r stat -c '%u %a %s %y %n' --
 echo '## keys'
 find /root /home $IM_PRUNE -xdev -maxdepth 3 -type f -name 'authorized_keys*' \
     -print0 2>/dev/null \

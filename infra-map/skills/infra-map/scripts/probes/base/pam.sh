@@ -20,7 +20,7 @@ echo '## unowned'
     cat /var/lib/dpkg/info/*.list 2>/dev/null
     echo ':end'
     find /lib/security /lib64/security /lib/*/security /usr/lib/security /usr/lib64/security \
-        /usr/lib/*/security $IM_PRUNE -xdev -name '*.so' -printf '%p\n' 2>/dev/null
+        /usr/lib/*/security $IM_PRUNE -xdev -name '*.so' -print 2>/dev/null
 } | awk '
     $0 == ":end" {done = 1; next}
     done == 0 {if ($0 ~ /\/security\//) {p = $0; sub(/^\/usr\//, "/", p); own[p] = 1}; next}
