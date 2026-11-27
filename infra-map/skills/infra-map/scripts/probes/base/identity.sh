@@ -3,8 +3,9 @@
 # scope: both
 
 echo '## hostname'
+# hostname -f is not used: it can ask DNS.
 hostname 2>/dev/null || cat /proc/sys/kernel/hostname
-hostname -f 2>/dev/null || true
+cat /etc/hostname 2>/dev/null || true
 echo '## os-release'
 cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null || true
 echo '## kernel'

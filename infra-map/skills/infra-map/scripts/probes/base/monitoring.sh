@@ -3,9 +3,14 @@
 # scope: host
 # limit: 4096
 
+# timedatectl is not used: it starts systemd-timedated through D-Bus.
 echo '## time sync'
-if command -v timedatectl >/dev/null 2>&1; then
-    timedatectl show 2>/dev/null || timedatectl status 2>&1 || true
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl show --property=Id --property=ActiveState systemd-timesyncd.service \
+        chrony.service chronyd.service ntp.service ntpd.service ntpsec.service 2>&1 || true
+fi
+if [ -e /run/systemd/timesync/synchronized ]; then
+    echo 'timesyncd synchronized: yes'
 fi
 grep -H -s -E '^[[:space:]]*(server|pool|peer|NTP|FallbackNTP)[[:space:]=]' /etc/ntp.conf \
     /etc/ntpsec/ntp.conf /etc/chrony.conf /etc/chrony/chrony.conf /etc/chrony/sources.d/* \

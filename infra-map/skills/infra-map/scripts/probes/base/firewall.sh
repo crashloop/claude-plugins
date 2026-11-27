@@ -4,23 +4,65 @@
 # root: yes
 # limit: 1024
 
+# Listing a table that is not loaded makes the kernel load its modules. So each listing runs
+# only when its table is loaded: legacy tables are named in /proc/net, nft needs nf_tables.
+backend=legacy
+case $(readlink -f /usr/sbin/iptables /sbin/iptables 2>/dev/null) in
+    *nft*) backend=nft ;;
+esac
+echo "## backend $backend"
 if command -v iptables >/dev/null 2>&1; then
     echo '## iptables filter'
-    iptables -w -S 2>&1 || true
+    if [ "$backend" = nft ] && [ -d /sys/module/nf_tables ]; then
+        iptables -w -S 2>&1 || true
+    elif [ "$backend" = legacy ] && grep -q -x filter /proc/net/ip_tables_names 2>/dev/null; then
+        iptables -w -S 2>&1 || true
+    else
+        echo 'iptables filter table not loaded'
+    fi
     echo '## iptables nat'
-    iptables -w -t nat -S 2>&1 || true
+    if [ "$backend" = nft ] && [ -d /sys/module/nf_tables ]; then
+        iptables -w -t nat -S 2>&1 || true
+    elif [ "$backend" = legacy ] && grep -q -x nat /proc/net/ip_tables_names 2>/dev/null; then
+        iptables -w -t nat -S 2>&1 || true
+    else
+        echo 'iptables nat table not loaded'
+    fi
 fi
 if command -v ip6tables >/dev/null 2>&1; then
     echo '## ip6tables filter'
-    ip6tables -w -S 2>&1 || true
+    if [ "$backend" = nft ] && [ -d /sys/module/nf_tables ]; then
+        ip6tables -w -S 2>&1 || true
+    elif [ "$backend" = legacy ] && grep -q -x filter /proc/net/ip6_tables_names 2>/dev/null
+    then
+        ip6tables -w -S 2>&1 || true
+    else
+        echo 'ip6tables filter table not loaded'
+    fi
     echo '## ip6tables nat'
-    ip6tables -w -t nat -S 2>&1 || true
+    if [ "$backend" = nft ] && [ -d /sys/module/nf_tables ]; then
+        ip6tables -w -t nat -S 2>&1 || true
+    elif [ "$backend" = legacy ] && grep -q -x nat /proc/net/ip6_tables_names 2>/dev/null; then
+        ip6tables -w -t nat -S 2>&1 || true
+    else
+        echo 'ip6tables nat table not loaded'
+    fi
 fi
 if command -v ufw >/dev/null 2>&1; then
     echo '## ufw'
-    ufw status verbose 2>&1 || true
+    if [ "$backend" = nft ] && [ -d /sys/module/nf_tables ]; then
+        ufw status verbose 2>&1 || true
+    elif [ "$backend" = legacy ] && grep -q -x filter /proc/net/ip_tables_names 2>/dev/null; then
+        ufw status verbose 2>&1 || true
+    else
+        echo 'ufw: iptables filter table not loaded'
+    fi
 fi
 if command -v nft >/dev/null 2>&1; then
     echo '## nft'
-    nft list ruleset 2>&1 || true
+    if [ -d /sys/module/nf_tables ]; then
+        nft list ruleset 2>&1 || true
+    else
+        echo 'nft: nf_tables not loaded'
+    fi
 fi

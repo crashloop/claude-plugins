@@ -479,3 +479,11 @@ def test_a_line_between_sections_is_scanned(tmp_path):
     text = (run / 'QUARANTINED').read_text(encoding='utf-8')
     assert 'web: - host line ' in text and LEAK not in text
     assert _reason(run) == 'hits'
+
+
+@pytest.mark.parametrize('script', ['collect.py', 'target.py', 'build.py', 'probelint.py'])
+def test_entry_points_run_under_isolated_mode(tmp_path, script):
+    # python3 -I drops the script folder from sys.path; each entry point must add it back.
+    proc = subprocess.run(['python3', '-I', str(collect.HERE / script), '--help'],
+                          cwd=tmp_path, capture_output=True, timeout=30, check=False)
+    assert proc.returncode == 0, proc.stderr.decode(errors='replace')[-500:]

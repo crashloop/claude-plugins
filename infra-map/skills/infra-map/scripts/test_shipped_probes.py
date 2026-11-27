@@ -53,6 +53,35 @@ BASE = {
     'base.monitoring': ('host', 'no', 'full'),
 }
 LOG_PROBES = {'base.pkg_history', 'base.auth_log'}
+# Tools whose first run can load a kernel module, and the tests that show it is loaded.
+AUTOLOAD = {
+    'iptables': ('/proc/net/ip_tables_names', '/sys/module/nf_tables'),
+    'ip6tables': ('/proc/net/ip6_tables_names', '/sys/module/nf_tables'),
+    'ufw': ('/proc/net/ip_tables_names', '/sys/module/nf_tables'),
+    'nft': ('/sys/module/nf_tables',),
+    'ss': ('/sys/module/tcp_diag',),
+}
+
+
+def unguarded(body, tool, guards):
+    """Lines that run `tool` outside an if or elif branch whose test names a guard."""
+    found, stack = [], []
+    for num, raw in enumerate(body.replace('\\\n', ' ').splitlines(), 1):
+        line = raw.strip()
+        words = line.split()
+        if not words:
+            continue
+        if words[0] == 'if':
+            stack.append(any(g in line for g in guards))
+        elif words[0] == 'elif' and stack:
+            stack[-1] = any(g in line for g in guards)
+        elif words[0] == 'else' and stack:
+            stack[-1] = False
+        elif words[0] == 'fi' and stack:
+            stack.pop()
+        elif words[0] == tool and not any(stack):
+            found.append(num)
+    return found
 
 
 @pytest.fixture(name='shipped', scope='module')
@@ -108,6 +137,23 @@ def test_tree_walkers_honour_exclusions(shipped):
         for line in body.replace('\\\n', ' ').splitlines():
             if re.search(r'(^|[|;(]\s*|\s)find /', line):
                 assert '$IM_PRUNE' in line, (item.id, line)
+
+
+def test_no_kernel_module_autoload(shipped):
+    for item in shipped:
+        for tool, guards in AUTOLOAD.items():
+            assert unguarded(item.body, tool, guards) == [], (item.id, tool)
+    firewall = next(p for p in shipped if p.id == 'base.firewall').body
+    for guard in ('/proc/net/ip_tables_names', '/proc/net/ip6_tables_names',
+                  '/sys/module/nf_tables'):
+        assert guard in firewall
+    assert 'not loaded' in firewall
+
+
+def test_unguarded_finds_a_bare_call():
+    assert unguarded('iptables -S\n', 'iptables', ('/sys/module/nf_tables',)) == [1]
+    body = 'if [ -d /sys/module/nf_tables ]; then\n    nft list ruleset\nelse\n    nft x\nfi\n'
+    assert unguarded(body, 'nft', ('/sys/module/nf_tables',)) == [4]
 
 
 def test_log_readers_are_bounded(shipped, allowed):

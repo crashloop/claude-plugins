@@ -4,8 +4,9 @@
 # root: prefer
 
 # The listening ports come first: a connection to one is inbound (local:PORT), any other is
-# outbound (remote:PORT).
-if command -v ss >/dev/null 2>&1; then
+# outbound (remote:PORT). Without the tcp_diag module loaded, ss would load it: /proc/net
+# is read instead.
+if command -v ss >/dev/null 2>&1 && [ -d /sys/module/tcp_diag ]; then
     echo '## count process peer port'
     {
         ss -H -l -t -n 2>/dev/null

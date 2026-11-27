@@ -20,14 +20,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-import bundle
-import mask
-import probes
-import scan
-import stream
-import target
-
 HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
+
+import bundle  # noqa: E402
+import mask  # noqa: E402
+import probes  # noqa: E402
+import scan  # noqa: E402
+import stream  # noqa: E402
+import target  # noqa: E402
 SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
                '-o', 'ServerAliveInterval=15')
 MAX_HOSTS = 4

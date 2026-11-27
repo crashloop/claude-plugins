@@ -3,7 +3,10 @@
 # scope: both
 # root: prefer
 
-if command -v ss >/dev/null 2>&1; then
+# ss asks the kernel's socket diag modules; when they are not loaded, the first ss would load
+# them, so /proc/net is read instead.
+if command -v ss >/dev/null 2>&1 && [ -d /sys/module/tcp_diag ] && [ -d /sys/module/udp_diag ]
+then
     echo '## ss'
     ss -H -lntup 2>/dev/null || ss -lntup
 else
