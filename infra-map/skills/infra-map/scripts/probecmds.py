@@ -283,7 +283,10 @@ def scan(ctx, cmd, name, args, spec):
             else:
                 bad(f'{flag} needs a value')
                 break
-            if word is not None and val is None and (arity != QVAL or word.unq_exp):
+            # A file option may take find-fed xargs input; path_problem checks the feed.
+            fed = flag in spec.files and word is not None and word.fed is not None
+            if word is not None and val is None and not fed and (
+                    arity != QVAL or word.unq_exp):
                 bad(f'the value of {flag} must be literal')
             elif isinstance(arity, frozenset) and val not in arity:
                 bad(f'{flag} {val} is not allowed')

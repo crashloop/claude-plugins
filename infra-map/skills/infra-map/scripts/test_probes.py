@@ -71,7 +71,30 @@ BAD_HEADERS = [
     (['id: p.a', 'about: x', 'scope: host', 'needs: a;b'], 'needs: expected'),
     (['id: p.a', 'about: x', 'scope: host', 'sidecar: gone.txt'], 'sidecar: missing'),
     (['id: p.a', 'about: x', 'scope: host', 'sidecar: ../x'], 'sidecar: expected'),
+    (['id: p.a', 'about: x', 'scope: host', 'whole: maybe', 'limit: 64'], 'whole: expected'),
+    (['id: p.a', 'about: x', 'scope: host', 'whole: yes'], 'whole: needs a stated limit'),
+    (['id: p.a', 'about: x', 'scope: host', 'whole: yes', 'limit: 64', 'mask: named'],
+     'whole: needs mask full'),
 ]
+
+
+def test_whole_probe_reads_a_log_in_full_within_its_stated_limit(tmp_path, allowed):
+    write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host', 'whole: yes',
+                                     'limit: 16384'], 'cat /var/log/x.log\n')
+    write_probe(tmp_path, 'p/b.sh', ['id: p.b', 'about: x', 'scope: host'], 'true\n')
+    got = by_id(probes.load_probes([tmp_path], allowed))
+    assert (got['p.a'].whole, got['p.a'].limit) == (True, 16384)
+    assert got['p.b'].whole is False
+
+
+def test_a_log_read_in_full_needs_the_whole_header(tmp_path, allowed):
+    write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host', 'limit: 16384'],
+                'cat /var/log/x.log\n')
+    with pytest.raises(probes.ProbeError) as err:
+        probes.load_probes([tmp_path], allowed)
+    text = '\n'.join(err.value.errors)
+    assert 'a log read needs limit at most 256' in text
+    assert 'a log read needs an aggregator' in text
 
 
 @pytest.mark.parametrize('header,message', BAD_HEADERS)

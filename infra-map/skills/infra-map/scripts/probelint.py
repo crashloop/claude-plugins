@@ -112,11 +112,12 @@ class Cmd:
 class Context:
     """Shared state of one lint: allowed set, probe limits and the problems found."""
 
-    def __init__(self, allowed, cost, limit, sidecar=False):
+    def __init__(self, allowed, cost, limit, sidecar=False, whole=False):
         self.allowed = allowed
         self.cost = cost
         self.limit = limit
         self.sidecar = sidecar
+        self.whole = whole
         self._statements = None
         self.problems = []
         self.log_vars = set()
@@ -711,7 +712,7 @@ class Parser:
         pipe, self.pipe = self.pipe, []
         reads = [i for i, c in enumerate(pipe) if c.reads_log or (
             c.xargs_reader and any(p.mentions_log for p in pipe[:i]))]
-        if not reads:
+        if not reads or self.ctx.whole:  # whole: the header's stated limit bounds the read
             return
         first = reads[0]
         line = pipe[first].line
@@ -766,7 +767,7 @@ class Parser:
         probecmds.check(self.ctx, cmd, name, args)
 
 
-def check(body, allowed, *, cost='light', limit=LOG_LIMIT, sidecar=False):
+def check(body, allowed, *, cost='light', limit=LOG_LIMIT, sidecar=False, whole=False):
     """Lints a probe body.
 
     Args:
@@ -775,11 +776,13 @@ def check(body, allowed, *, cost='light', limit=LOG_LIMIT, sidecar=False):
         cost: The probe's cost; `heavy` probes may read logs with a larger limit.
         limit: The probe's output cap in KB.
         sidecar: True when the probe has a sidecar (the only program perl may run).
+        whole: True for a `whole: yes` probe, which may print logs in full: rule 5 then
+            leaves its reads to the stated limit. `probes.py` refuses it without one.
 
     Returns:
         (line, message) pairs, line counted from 1 at the body's first line.
     """
-    ctx = Context(allowed, cost, limit, sidecar)
+    ctx = Context(allowed, cost, limit, sidecar, whole)
     Parser(ctx, body).parse()
     return sorted(ctx.problems, key=lambda p: p[0])
 
@@ -799,7 +802,7 @@ def lint(probe, allowed, sidecars=None):
     import probes  # pylint: disable=import-outside-toplevel
     found = [f'line {line}: {msg}' for line, msg in
              check(probe.body, allowed, cost=probe.cost, limit=probe.limit,
-                   sidecar=probe.sidecar is not None)]
+                   sidecar=probe.sidecar is not None, whole=probe.whole)]
     if probe.sidecar is not None:
         if sidecars is None:
             sidecars = probes.read_sidecars(probes.DEFAULT_SIDECARS)

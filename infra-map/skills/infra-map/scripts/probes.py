@@ -22,9 +22,9 @@ COMMAND = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.+-]*\Z')
 ALLOWED_WORD = re.compile(r'^[A-Za-z0-9_.:\[+-]+\Z')
 SIDECAR = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.-]*\Z')
 CHOICES = {'scope': ('host', 'container', 'both'), 'root': ('yes', 'prefer', 'no'),
-           'cost': ('light', 'heavy'), 'mask': ('full', 'named')}
+           'cost': ('light', 'heavy'), 'mask': ('full', 'named'), 'whole': ('yes', 'no')}
 KEYS = ('id', 'about', 'scope', 'root', 'cost', 'timeout', 'mask', 'needs', 'limit',
-        'sidecar')
+        'sidecar', 'whole')
 MAX_TIMEOUT = {'light': 30, 'heavy': 900}
 DEFAULT_TIMEOUT = {'light': 10, 'heavy': 300}
 DEFAULT_LIMIT = {'light': 256, 'heavy': 65536}
@@ -45,7 +45,8 @@ class Probe:
 
     `limit` is the output cap in KB; `sidecar` is an absolute Path or None. `sidecar_data`
     holds the sidecar bytes exactly as `load_probes` hashed them, so the bootstrap embeds
-    what was checked.
+    what was checked. `whole` is true when the probe prints whole files, logs included,
+    bounded only by its stated `limit` and `timeout`.
     """
     id: str
     about: str
@@ -60,6 +61,7 @@ class Probe:
     body: str
     path: Path
     sidecar_data: bytes | None = None
+    whole: bool = False
 
 
 def read_allowed(path):
@@ -181,9 +183,15 @@ def _values(raw, path, errors):
             bad('sidecar', f'missing file "{name}"')
         else:
             sidecar = path.parent / name
+    whole = raw.get('whole') == 'yes'
+    if whole and 'limit' not in raw:
+        bad('whole', 'needs a stated limit')
+    elif whole and raw.get('mask', 'full') != 'full':
+        bad('whole', 'needs mask full')
     return dict(id=raw.get('id'), about=about, scope=raw.get('scope'),
                 root=raw.get('root', 'no'), cost=cost, timeout=timeout,
-                mask=raw.get('mask', 'full'), needs=needs, limit=limit, sidecar=sidecar)
+                mask=raw.get('mask', 'full'), needs=needs, limit=limit, sidecar=sidecar,
+                whole=whole)
 
 
 def parse_probe(path):
@@ -241,7 +249,7 @@ def _load(paths, allowed, sidecars):
             continue
         seen[item.id] = path
         lint = probelint.check(item.body, allowed, cost=item.cost, limit=item.limit,
-                               sidecar=item.sidecar is not None)
+                               sidecar=item.sidecar is not None, whole=item.whole)
         errors.extend(f'{path}: line {line + offset}: {msg}' for line, msg in lint)
         if item.sidecar is not None:
             # One read: these bytes are hashed here and embedded by the bootstrap.

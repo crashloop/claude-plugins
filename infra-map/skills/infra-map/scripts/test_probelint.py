@@ -22,10 +22,10 @@ def probe(body, cost='light', limit=None, sidecar=None):
                         body=body, path=HERE / 'x.sh')
 
 
-def problems(body, cost='light', limit=None, sidecar=None):
+def problems(body, cost='light', limit=None, sidecar=None, whole=False):
     """Lints a body alone; `sidecar` only says whether the probe has one."""
     found = probelint.check(body, SHIPPED, cost=cost, limit=limit or (
-        256 if cost == 'light' else 65536), sidecar=sidecar is not None)
+        256 if cost == 'light' else 65536), sidecar=sidecar is not None, whole=whole)
     return [f'line {line}: {msg}' for line, msg in found]
 
 
@@ -545,6 +545,32 @@ def test_log_reads_need_a_small_limit_and_an_aggregator():
     assert problems('ls /var/log | xargs cat')
     assert problems('while read l; do echo "$l"; done < /var/log/x')
     assert problems('ls -la /var/log; stat /var/log/x; du -s /var/log; find /var/log') == []
+
+
+WHOLE_READS = ['cat /var/log/apt/history.log', 'zcat -f /var/log/apt/history.log.2.gz',
+               'grep -v x /var/log/x | cut -c1-9',
+               'find /var/log $IM_PRUNE -xdev -type f -print0 | xargs -0 -r cat --']
+
+
+@pytest.mark.parametrize('body', WHOLE_READS)
+def test_a_whole_probe_may_read_a_log_in_full(body):
+    assert problems(body, limit=16384, whole=True) == []
+    assert problems(body, limit=16384)  # the same read without the header is refused
+
+
+def test_a_file_option_may_take_find_fed_xargs_input_only():
+    fed = "find /var/log $IM_PRUNE -xdev -maxdepth 1 -type f -name 'wtmp*' -print0 | "
+    assert problems(fed + 'xargs -0 -r -n 1 last -F -f') == []
+    for bad in ('ls /var/log | xargs -0 -r last -f', 'last -f "$f"', 'last -f $f',
+                "find /proc $IM_PRUNE -xdev -type f -print0 | xargs -0 -r last -f",
+                fed + 'xargs -0 -r last -f /dev/sda'):
+        assert problems(bad), bad
+
+
+@pytest.mark.parametrize('body', ['cat /proc/kmsg', 'rm -f /var/log/x', 'cat /var/log/x > /x',
+                                  'curl -s http://x/', 'zcat -f /dev/sda'])
+def test_whole_relaxes_no_other_rule(body):
+    assert problems(body, limit=16384, whole=True)
 
 
 def test_problems_name_the_line():

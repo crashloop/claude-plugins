@@ -109,6 +109,9 @@ FILELIST = SHIPPED / 'deep' / 'filelist.pl'
 ORIGINAL_FILELIST = os.environ.get('IM_ORIGINAL_FILELIST', '')
 ACCESS_LOG = HERE / 'fixtures' / 'logs' / 'access-combined.log'
 LOG_PROBES = {'base.pkg_history', 'base.auth_log', 'deep.web_traffic', 'deep.rsync_traffic'}
+# Probes that print whole files, as the user asked, bounded by this stated limit in KB.
+WHOLE = {'base.histories', 'base.pkg_history', 'base.sessions'}
+WHOLE_LIMIT = 16384
 # Tools whose first run can load a kernel module, and the tests that show it is loaded.
 AUTOLOAD = {
     'iptables': ('/proc/net/ip_tables_names', '/sys/module/nf_tables'),
@@ -180,9 +183,9 @@ def parts(text):
     return found
 
 
-def run_body(probe, path):
+def run_body(probe, path, exclude=None):
     """Runs a probe as the bootstrap would, homes excluded; returns (rc, stdout text)."""
-    proc = subprocess.run(['dash', '-c', stream.probe_script(probe, EXCLUDE)],
+    proc = subprocess.run(['dash', '-c', stream.probe_script(probe, exclude or EXCLUDE)],
                           env={'PATH': path, 'LANG': 'C'}, cwd='/', capture_output=True,
                           timeout=60, check=False)
     return proc.returncode, proc.stdout.decode(errors='replace')
@@ -543,7 +546,7 @@ def test_busybox_tools_never_give_a_silent_empty_part(shipped, tmp_path, probe_i
 def test_log_readers_are_bounded(shipped, allowed):
     for item in shipped:
         found = probelint.check(item.body, allowed, cost=item.cost, limit=item.limit,
-                                sidecar=item.sidecar is not None)
+                                sidecar=item.sidecar is not None, whole=item.whole)
         assert [m for _, m in found if 'log read' in m] == [], item.id
     # The rule must see the log probes as log reads: a larger limit is refused.
     flagged = {item.id for item in shipped
@@ -551,6 +554,85 @@ def test_log_readers_are_bounded(shipped, allowed):
                    item.body, allowed, cost='light', limit=4 * probelint.LOG_LIMIT,
                    sidecar=item.sidecar is not None))}
     assert LOG_PROBES <= flagged
+
+
+def test_only_the_history_probes_print_whole_files(shipped):
+    got = {p.id: (p.limit, p.mask) for p in shipped if p.whole}
+    assert got == {i: (WHOLE_LIMIT, 'full') for i in WHOLE}
+
+
+def test_histories_print_every_line_and_skip_excluded_homes(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'base.histories')
+    item = edited(probe, {'/root /home': f'{tmp_path}/root {tmp_path}/home'})
+    for user in ('ann', 'um9'):
+        (tmp_path / 'home' / user).mkdir(parents=True)
+    (tmp_path / 'root').mkdir()
+    lines = [f'ls /srv/{n}' for n in range(500)] + ['mysql -pHunter22', 'echo done']
+    (tmp_path / 'home' / 'ann' / '.bash_history').write_text('\n'.join(lines) + '\n')
+    (tmp_path / 'home' / 'um9' / '.bash_history').write_text('ls /excluded-marker\n')
+    code, out = run_body(item, '/usr/bin:/bin', [f'{tmp_path}/home/um9'])
+    assert code == 0
+    got = parts(out)['lines']
+    name = f'{tmp_path}/home/ann/.bash_history'
+    assert got == [f'{name}:{line}' for line in lines if 'Hunter' not in line]
+    assert 'excluded-marker' not in out and 'um9' not in out
+
+
+def apt_history(tmp_path):
+    """An apt log folder with 14 rotations, plain and compressed; returns (folder, files)."""
+    folder = tmp_path / 'apt'
+    folder.mkdir()
+    names = [f'history.log.{n}.gz' for n in range(13, 1, -1)] + ['history.log.1',
+                                                                  'history.log']
+    for num, name in enumerate(names):
+        text = ''.join(f'Start-Date: {num} {k}\nError: {num} {k}\n\n' for k in range(300))
+        data = text.encode()
+        (folder / name).write_bytes(gzip.compress(data) if name.endswith('.gz') else data)
+    return folder, names
+
+
+@pytest.mark.parametrize('busy', [False, True])
+def test_pkg_history_prints_every_rotation_in_full_oldest_first(shipped, tmp_path, busy):
+    if busy and BUSYBOX is None:
+        pytest.skip('needs busybox')
+    probe = next(p for p in shipped if p.id == 'base.pkg_history')
+    folder, names = apt_history(tmp_path)
+    item = edited(probe, {'/var/log/apt': str(folder)})
+    path = '/usr/bin:/bin'
+    if busy:
+        fake = tmp_path / 'busy'
+        fake.mkdir()
+        for tool in ('zcat', 'find', 'xargs'):
+            (fake / tool).symlink_to(BUSYBOX)
+        path = f'{fake}:{path}'
+    code, out = run_body(item, path)
+    assert code == 0
+    got = parts(out)
+    assert list(got) == [f'file {folder}/{name}' for name in names]
+    for num, name in enumerate(names):
+        want = [f'{kind}: {num} {k}' for k in range(300) for kind in ('Start-Date', 'Error')]
+        assert got[f'file {folder}/{name}'] == want, name
+
+
+def test_sessions_read_every_wtmp_file_in_full(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'base.sessions')
+    logs, fake = tmp_path / 'log', tmp_path / 'bin'
+    logs.mkdir()
+    fake.mkdir()
+    for name in ('wtmp', 'wtmp.1', 'wtmp.2.gz', 'btmp'):
+        (logs / name).write_bytes(b'')
+    for tool, text in (('last', 'echo "last $*"'), ('who', 'echo "who $*"')):
+        (fake / tool).write_text(f'#!/bin/sh\n{text}\n')
+        (fake / tool).chmod(0o755)
+    item = edited(probe, {'/var/log': str(logs)})
+    code, out = run_body(item, f'{fake}:/usr/bin:/bin')
+    assert code == 0
+    got = parts(out)
+    assert list(got) == ['files', 'last', 'who']
+    assert sorted(line.split()[-1] for line in got['files']) == [
+        f'{logs}/{name}' for name in ('wtmp', 'wtmp.1', 'wtmp.2.gz')]
+    assert got['last'] == [f'last -F -w -i -f {logs}/wtmp.1', f'last -F -w -i -f {logs}/wtmp']
+    assert got['who'] == ['who -u']
 
 
 def test_deep_pack_is_complete(shipped):
