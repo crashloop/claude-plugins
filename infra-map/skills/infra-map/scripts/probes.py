@@ -189,8 +189,12 @@ def _load(paths, allowed):
             errors.append(f'{path}: duplicate id "{item.id}"')
             continue
         seen[item.id] = path
-        lint = probelint.check(item.body, allowed, cost=item.cost, limit=item.limit)
+        lint = probelint.check(item.body, allowed, cost=item.cost, limit=item.limit,
+                               sidecar=item.sidecar is not None)
         errors.extend(f'{path}: line {line + offset}: {msg}' for line, msg in lint)
+        if item.sidecar is not None:
+            text = item.sidecar.read_text(encoding='utf-8', errors='replace')
+            errors.extend(f'{item.sidecar}: {msg}' for msg in probelint.sidecar_problems(text))
         found.append(item)
     if errors:
         raise ProbeError(errors)

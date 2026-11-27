@@ -1,9 +1,16 @@
-"""Per-command rules of the probe lint: options, subcommands and embedded program text.
+"""Per-command rules of the probe lint: option allow-lists, verbs and embedded program text.
 
-Each `Rules.c_<command>` check receives the command's argument words (`probelint.Word`) and
-reports through `ctx.bad(line, message)`. Option parsing follows GNU conventions.
+Every allowed command has an explicit list of the exact options it may use (`SPECS`) or a
+custom check (`CHECKS`). An option not on the list is refused, and so is any abbreviation of a
+long option. A long option whose value is optional takes it only as `--name=VALUE`. Checks get
+the command's argument words (`probelint.Word`) and report through `ctx.bad(line, message)`.
 """
 import re
+
+MISSING = object()
+VAL = 'val'    # a literal value
+QVAL = 'qval'  # a literal value or a quoted expansion
+OPT = 'opt'    # long only: `--name` or `--name=VALUE`
 
 
 def show(word):
@@ -20,87 +27,270 @@ def has_flag(args, short, long):
     return False
 
 
-class Scan:
-    """Options and operands of one command, parsed GNU style.
+def parse_flags(text):
+    """Reads a flag list such as `-n -k: -f:q -l:error|selftest --show?`.
 
-    `flags` holds (option, value) pairs; `pos` holds (word, free) pairs, where `free` means
-    the operand follows `--` and cannot be read as an option.
+    `:` marks a literal value, `:q` a value that may be a quoted expansion, `:a|b` a fixed set
+    of values and a trailing `?` a long option whose value is optional.
+    """
+    flags = {}
+    for item in text.split():
+        if item.endswith('?'):
+            flags[item[:-1]] = OPT
+            continue
+        name, colon, rule = item.partition(':')
+        if not colon:
+            flags[name] = None
+        elif rule == '':
+            flags[name] = VAL
+        elif rule == 'q':
+            flags[name] = QVAL
+        else:
+            flags[name] = frozenset(rule.split('|'))
+    return flags
+
+
+class Spec:
+    """The options and operands one command may take.
+
+    `operands` is `any` (an expansion must be quoted, start with a literal other than `-`, or
+    follow `--`), `literal`, `none` or `free`. `stop` ends option parsing at the first operand.
     """
 
-    def __init__(self, ctx, cmd, name, args, short='', short_arg='', long=(), long_arg=(),
-                 forbid=(), permute=True, any_long=False):
-        self.flags, self.pos = [], []
+    def __init__(self, flags='', operands='any', most=None, numeric=False, stop=False):
+        self.flags = parse_flags(flags)
+        self.operands = operands
+        self.most = most
+        self.numeric = numeric
+        self.stop = stop
 
-        def bad(msg):
-            ctx.bad(cmd.line, f'{name}: {msg}')
 
-        i, ended, stopped = 0, False, False
-        while i < len(args):
-            w = args[i]
-            t = w.lit
-            i += 1
-            if ended or stopped or t is None or t == '-' or not t.startswith('-'):
-                self.pos.append((w, ended))
-                stopped = stopped or not permute
+def dynamic(w):
+    """True when a word's value, or its first character, is only known at run time."""
+    return w.lit is None or (w.glob and w.first_dyn)
+
+
+def operand_ok(w, free):
+    """True when an operand cannot turn into an option or into several words."""
+    if not dynamic(w) or free:
+        return True
+    return not w.unq_exp and not w.first_dyn and not w.text.startswith('-')
+
+
+def scan(ctx, cmd, name, args, spec):
+    """Parses options against an allow-list; returns (flags, operands).
+
+    `flags` holds (option, value) pairs. `operands` holds (word, free) pairs, where `free`
+    means the operand follows `--`.
+    """
+    flags, ops = [], []
+
+    def bad(msg):
+        ctx.bad(cmd.line, f'{name}: {msg}')
+
+    i, ended, stopped = 0, False, False
+    while i < len(args):
+        w = args[i]
+        t = w.lit
+        i += 1
+        if ended or stopped or dynamic(w) or t == '-' or not t.startswith('-'):
+            ops.append((w, ended))
+            stopped = stopped or spec.stop
+            continue
+        if t == '--':
+            ended = True
+            continue
+        if spec.numeric and re.fullmatch(r'-[0-9]+', t):
+            flags.append(('-N', t[1:]))
+            continue
+        if t.startswith('--'):
+            key, eq, val = t.partition('=')
+            arity = spec.flags.get(key, MISSING)
+            if arity is MISSING:
+                bad(f'option {key} is not allowed')
+            elif arity is None and eq:
+                bad(f'{key} takes no value')
+            elif arity not in (None, OPT) and not eq:
+                if i >= len(args):  # every listed long option with a value requires one
+                    bad(f'{key} needs a value')
+                else:
+                    word, val = args[i], args[i].lit
+                    i += 1
+                    if val is None and (arity != QVAL or word.unq_exp):
+                        bad(f'the value of {key} must be literal')
+            if isinstance(arity, frozenset) and val not in arity:
+                bad(f'{key} {val} is not allowed')
+            flags.append((key, val if eq or arity not in (None, OPT) else None))
+            continue
+        for j, ch in enumerate(t[1:], 1):
+            flag = '-' + ch
+            arity = spec.flags.get(flag, MISSING)
+            if arity is MISSING or arity == OPT:
+                bad(f'option {flag} is not allowed')
+                break
+            if arity is None:
+                flags.append((flag, None))
                 continue
-            if t == '--':
-                ended = True
-                continue
-            if t.startswith('--'):
-                key, eq, val = t.partition('=')
-                if key in forbid:
-                    bad(f'{key} is not allowed')
-                elif key in long_arg and not eq:
-                    val, i = self.value(args, i, bad, key)
-                elif key not in long and key not in long_arg and not any_long:
-                    bad(f'unknown option {key}')
-                self.flags.append((key, val if eq or key in long_arg else None))
-                continue
-            for j, ch in enumerate(t[1:], 1):
-                flag = '-' + ch
-                if flag in forbid:
-                    bad(f'{flag} is not allowed')
-                if ch in short_arg:
-                    if j + 1 < len(t):
-                        val = t[j + 1:]
-                    else:
-                        val, i = self.value(args, i, bad, flag)
-                    self.flags.append((flag, val))
-                    break
-                if ch not in short and flag not in forbid:
-                    bad(f'unknown option {flag}')
-                self.flags.append((flag, None))
+            word = None
+            if j + 1 < len(t):
+                val = t[j + 1:]
+            elif i < len(args):
+                word, val = args[i], args[i].lit
+                i += 1
+            else:
+                bad(f'{flag} needs a value')
+                break
+            if word is not None and val is None and (arity != QVAL or word.unq_exp):
+                bad(f'the value of {flag} must be literal')
+            elif isinstance(arity, frozenset) and val not in arity:
+                bad(f'{flag} {val} is not allowed')
+            flags.append((flag, val))
+            break
+    if spec.operands == 'none' and ops:
+        bad('takes no operands')
+    elif spec.most is not None and len(ops) > spec.most:
+        bad(f'takes at most {spec.most} operand{"s" if spec.most > 1 else ""}')
+    elif spec.operands == 'literal' and any(dynamic(w) for w, _ in ops):
+        bad('operands must be literal')
+    elif spec.operands == 'any' and not all(operand_ok(w, f) for w, f in ops):
+        bad('an expanded operand could become an option; quote it after a literal or '
+            'put it after --')
+    return flags, ops
 
-    @staticmethod
-    def value(args, i, bad, flag):
-        """Takes the next word as the value of `flag`; returns (value, next index)."""
-        if i >= len(args):
-            bad(f'{flag} needs a value')
-            return None, i
-        if args[i].unq_exp:
-            bad(f'the value of {flag} is an unquoted expansion')
-        return args[i].lit, i + 1
 
-    def has(self, *names):
-        """True when any of the options was given."""
-        return any(f in names for f, _ in self.flags)
+def given(flags, *names):
+    """True when any of the options was given."""
+    return any(f in names for f, _ in flags)
 
-    def values(self, *names):
-        """The values given to the options, in order; None for a non-literal value."""
-        return [v for f, v in self.flags if f in names]
 
-    def fixed(self, ctx, cmd, name, start=0):
-        """Refuses operands that could turn into options at run time."""
-        for w, free in self.pos[start:]:
-            if w.dyn and not free:
-                ctx.bad(cmd.line, f'{name}: an argument from an expansion or xargs could '
-                        'become an option; put it after --')
-                return
+def literals(ops):
+    """The operands' literal values; None for an expanded one."""
+    return [None if dynamic(w) else w.lit for w, _ in ops]
 
-    def words(self):
-        """The operands' literal values; None for an expanded one."""
-        return [w.lit for w, _ in self.pos]
 
+SPECS = {
+    'atq': Spec(operands='none'),
+    'basename': Spec(most=2),
+    'cat': Spec(),
+    'column': Spec('-t -s:'),
+    'comm': Spec('-1 -2 -3', most=2),
+    'cut': Spec('-d: -f: -c:'),
+    'df': Spec('-h -T -P -i -k -l'),
+    'dirname': Spec(),
+    'dmesg': Spec('-T --time-format:iso -l: -x', operands='none'),
+    'dpkg-query': Spec('-W -l -s -S -L -f: --showformat:'),
+    'du': Spec('-s -h -x -k -m -c -d:'),
+    'findmnt': Spec('-n -l -r -J -o: -t:'),
+    'free': Spec('-m -h -b -k -w -t', operands='none'),
+    'getcap': Spec('-r -v'),
+    'getent': Spec(),
+    'grep': Spec('-c -i -v -E -F -h -H -l -n -o -q -r -s -w -x -e:q -m: -A: -B: -C:'),
+    'head': Spec('-n: -c:', numeric=True),
+    'hostname': Spec('-f -s -d -i -I -A -a', operands='none'),
+    'id': Spec('-u -g -G -n -r', most=1),
+    'iptables-save': Spec('-t:', operands='none'),
+    'last': Spec('-n: -F -w -x -i -f:q', numeric=True),
+    'lastlog': Spec('-b: -t: -u:', operands='none'),
+    'ls': Spec('-l -a -A -d -h -n -i -R -t -r -S -1 -L'),
+    'lsblk': Spec('-n -l -J -b -d -f -p -r -a -o:'),
+    'lsmod': Spec(operands='none'),
+    'lvs': Spec('-a -o: --noheadings --nosuffix --readonly --units: --separator:'),
+    'nproc': Spec('--all', operands='none'),
+    'pgrep': Spec('-a -l -f -x -c -u:'),
+    'pvs': Spec('-a -o: --noheadings --nosuffix --readonly --units: --separator:'),
+    'readlink': Spec('-f -e'),
+    'sha256sum': Spec(),
+    'smartctl': Spec('-a -x -H -i -A -j -l:error|selftest -d:', operands='literal'),
+    'sort': Spec('-n -r -u -h -s -k: -t: -S:'),
+    'ss': Spec('-H -l -n -t -u -p -a -e -i -o', operands='literal'),
+    'stat': Spec('-c: -L -f -t'),
+    'swapon': Spec('-s --summary --show? --noheadings --bytes --raw', operands='none'),
+    'sysctl': Spec('-a -n -N -e', operands='literal'),
+    'tail': Spec('-n: -c:', numeric=True),
+    'tr': Spec('-d -s -c', operands='literal'),
+    'uname': Spec('-a -s -r -m -n -v -o -p -i', operands='none'),
+    'uniq': Spec('-c -d -u', most=1),
+    'uptime': Spec('-p -s', operands='none'),
+    'vgs': Spec('-a -o: --noheadings --nosuffix --readonly --units: --separator:'),
+    'vmstat': Spec('-s -w -a -t -S:', operands='literal'),
+    'vnstat': Spec('--json --oneline -i: -h -d -m', operands='none'),
+    'wc': Spec('-l -c -w -m -L'),
+    'who': Spec('-a -b -u -H -q', operands='none'),
+    'zcat': Spec('-f'),
+    'sleep': Spec(operands='literal', most=1),  # test fixtures only
+    'yes': Spec(operands='literal', most=1),  # test fixtures only
+}
+FREE = {'echo', 'test', '[', ':', 'true', 'expr', 'exit', 'return', 'shift', 'im_skip'}
+REFUSED = {'eval', 'exec', 'source', 'export', 'readonly', 'local', 'declare', 'typeset',
+           'trap', 'alias', 'let'}
+SOURCEABLE = {'/etc/os-release', '/usr/lib/os-release', '/etc/lsb-release'}
+WRAPPERS = {'nice': Spec('-n:', stop=True), 'ionice': Spec('-c: -n: -t', stop=True),
+            'xargs': Spec('-0 -r -n: -P:', stop=True)}
+
+
+def unwrap(ctx, cmd, name, args):
+    """Checks a wrapper's own options; returns the wrapped command words, or None."""
+    if name == 'command':
+        if args and args[0].lit == '-v':
+            scan(ctx, cmd, name, args[1:], Spec(operands='literal'))
+            return None  # a lookup runs nothing
+        return list(args)
+    _, ops = scan(ctx, cmd, name, args, WRAPPERS[name])
+    return [w for w, _ in ops]
+
+
+def check(ctx, cmd, name, args):
+    """Applies the rules of one command (rules 3 and 4 and the option allow-lists)."""
+    if name in FREE:
+        return
+    if name in SPECS:
+        flags, ops = scan(ctx, cmd, name, args, SPECS[name])
+        extra = POST.get(name)
+        if extra:
+            extra(ctx, cmd, flags, ops)
+        return
+    custom = CHECKS.get(name)
+    if custom is None:
+        ctx.bad(cmd.line, f'{name}: no rule for this command')
+    else:
+        custom(ctx, cmd, name, args)
+
+
+def covered(name):
+    """True when a command has a rule (an allow-list, a custom check or no options)."""
+    return name in FREE or name in SPECS or name in CHECKS or name in WRAPPERS or (
+        name == 'command')
+
+
+# Post-scan checks for commands with an allow-list.
+
+def post_smartctl(ctx, cmd, flags, ops):
+    if not ops:
+        ctx.bad(cmd.line, 'smartctl: needs a device')
+
+
+def post_ss(ctx, cmd, flags, ops):
+    if any('/' in (w.lit or '') for w, _ in ops):
+        ctx.bad(cmd.line, 'ss: a filter must not hold a path')
+
+
+def post_sysctl(ctx, cmd, flags, ops):
+    if any('=' in (w.lit or '') or '/' in (w.lit or '') for w, _ in ops):
+        ctx.bad(cmd.line, 'sysctl: setting a value is not allowed')
+
+
+def post_swapon(ctx, cmd, flags, ops):
+    if not given(flags, '-s', '--summary', '--show'):
+        ctx.bad(cmd.line, 'swapon: only --show or --summary')
+
+
+def post_vmstat(ctx, cmd, flags, ops):
+    if any(not (w.lit or '').isdigit() for w, _ in ops):
+        ctx.bad(cmd.line, 'vmstat: operands are a delay and a count')
+
+
+POST = {'smartctl': post_smartctl, 'ss': post_ss, 'sysctl': post_sysctl,
+        'swapon': post_swapon, 'vmstat': post_vmstat}
 
 def sed_script(text):
     """Problems in a sed script: the w, W and e commands and the s flags w and e."""
@@ -188,497 +378,410 @@ def awk_strip(text):
     return ''.join(out)
 
 
-AWK_CALLS = re.compile(r'\b(system|exec|unlink|rename|mkdir|open)\s*\(|`|@load|@include')
-PERL_DENY = re.compile(
-    r'\b(system|exec|qx|readpipe|unlink|rename|mkdir|rmdir|chmod|chown|chroot|kill|'
-    r'truncate|symlink|link|utime|syscall|fork|eval|require|do|sysopen|pipe|socket|'
-    r'socketpair|connect|bind|dbmopen|dump|setpgrp|setpriority|umask|ioctl|fcntl|msgsnd|'
-    r'msgctl|shmwrite|shmctl|semop|semctl|CORE)\b'
-    r'|`|\$\^I|\buse\s+(?!strict\b|warnings\b)')
-PERL_SUBST_E = re.compile(r'(?<![\w$@%&])s\s*[^\w\s;]')
-PERL_FLAGS_E = re.compile(r'[^\w\s][msixpodualngcr]*e[msixpodualngcre]*\b')
+AWK_WORDS = re.compile(r'\b(system|close|fflush)\b|@|/inet|`')
+SQL_TABLES = re.compile(r'(?i)^(information_schema|performance_schema)\.\w+$|^mysql\.user$')
+SQL_FUNCS = {'COUNT', 'SUM', 'ROUND'}
+SQL_KEYWORDS = {'IN', 'AND', 'OR', 'NOT', 'WHERE', 'ON'}
+SQL_DENY = re.compile(r'(?i)\b(INTO|OUTFILE|DUMPFILE|LOAD|SLEEP|BENCHMARK|UNION)\b')
+SQL_TOKEN = re.compile(r"\s+|'[^'\\]*'|[A-Za-z_][\w$]*(\.[A-Za-z_*][\w$]*)?|\d+(\.\d+)?|"
+                       r"<=|>=|<>|!=|[=<>,()*./+%-]")
 
 
-def perl_text(text):
-    """Problems in perl program text: commands, file changes, eval and write opens."""
+def awk_program(text):
+    """Problems in an awk program: commands, pipes, extensions and print to a file."""
+    joined = text.replace('\\\n', ' ')
     found = []
-    match = PERL_DENY.search(text)
-    if match:
-        word = {'`': 'a backquote', '$^I': 'in-place editing'}.get(match[0], match[0].strip())
-        found.append(f'perl: {word} is not allowed')
-    if PERL_SUBST_E.search(text) and PERL_FLAGS_E.search(text):
-        found.append('perl: a substitution may carry the e flag')
-    for m in re.finditer(r'\bopen\b', text):
-        seg = text[m.end():].split(';', 1)[0]
-        if re.search(r'[>|+]', seg) or '<' not in seg:
-            found.append('perl: open must read with an explicit "<" mode')
+    if AWK_WORDS.search(joined):
+        found.append('awk: system, close, fflush, @, /inet and backquotes are not allowed')
+    stripped = awk_strip(joined)
+    if re.search(r'(?<!\|)\|(?!\|)', stripped):
+        found.append('awk: pipes to or from a command are not allowed')
+    for m in re.finditer(r'\bprintf?\b', stripped):
+        span = re.split(r'[;}]', stripped[m.end():], maxsplit=1)[0]
+        if '>' in span:
+            found.append('awk: print to a file is not allowed')
             break
     return found
 
 
 def sql_statement(stmt):
-    """Problems in a `mysql -e` statement: one literal SELECT or SHOW, not into a file."""
+    """Problems in a `mysql -e` statement, matched against an allow-list of shapes."""
     if stmt is None:
         return ['mysql: the statement must be literal']
     text = stmt.strip()
-    text = text[:-1] if text.endswith(';') else text
-    if ';' in text or '\\' in text or '\n' in text:
-        return ['mysql: one statement only, without client commands']
-    if not re.match(r'(?i)(SELECT|SHOW)\b', text):
-        return ['mysql: only SELECT and SHOW statements are allowed']
-    if re.search(r'(?i)\bINTO\s+(OUTFILE|DUMPFILE)\b', text):
-        return ['mysql: SELECT INTO a file is not allowed']
+    text = text[:-1].rstrip() if text.endswith(';') else text
+    if re.search(r"/\*|--|#|;|\\|\n|\"|`", text):
+        return ['mysql: comments, double quotes, backquotes, escapes and a second statement '
+                'are not allowed']
+    if SQL_DENY.search(re.sub(r"'[^']*'", "''", text)):
+        return ['mysql: INTO, OUTFILE, DUMPFILE, LOAD, SLEEP, BENCHMARK and UNION are not '
+                'allowed']
+    tokens, pos = [], 0
+    while pos < len(text):
+        m = SQL_TOKEN.match(text, pos)
+        if not m:
+            return [f'mysql: unexpected text at "{text[pos:pos + 10]}"']
+        if not m[0].isspace():
+            tokens.append(m[0])
+        pos = m.end()
+    upper = [t.upper() for t in tokens]
+    if not upper or upper[0] not in ('SHOW', 'SELECT'):
+        return ['mysql: only SHOW and SELECT statements are allowed']
+    for k, tok in enumerate(upper[:-1]):
+        if tokens[k + 1] == '(' and re.match(r'[A-Z_]', tok) and tok not in (
+                SQL_FUNCS | SQL_KEYWORDS):
+            return [f'mysql: function {tokens[k]} is not allowed']
+    if upper[0] == 'SELECT':
+        if upper.count('SELECT') > 1:
+            return ['mysql: subqueries are not allowed']
+        tables = [tokens[k + 1] for k, t in enumerate(upper[:-1]) if t in ('FROM', 'JOIN')]
+        if 'FROM' not in upper or any(not SQL_TABLES.match(t) for t in tables):
+            return ['mysql: SELECT only from information_schema, performance_schema or '
+                    'mysql.user']
     return []
 
 
-SYSTEMCTL_SUBS = {'list-units', 'list-unit-files', 'list-timers', 'show', 'status', 'cat'}
-DOCKER_SUBS = {'ps', 'inspect', 'version', 'info', 'images', 'port', 'top'}
-DOCKER_PAIRS = {'system': {'df'}, 'network': {'ls', 'inspect'}, 'volume': {'ls', 'inspect'}}
-LOCAL_HOSTS = {'localhost', '127.0.0.1', '::1'}
-IP_FLAGS = {'4', '6', '0', 's', 'stats', 'statistics', 'd', 'details', 'o', 'oneline', 'br',
-            'brief', 'j', 'json', 'p', 'pretty', 'c', 'color', 'h', 'human',
-            'human-readable', 'r', 'resolve', 'a', 'all', 't', 'timestamp', 'ts', 'N',
-            'numeric', 'iec'}
-VNSTAT_DENY = {'-u', '-r', '--update', '--reset', '--add', '--remove', '--rename',
-               '--setalias', '--force', '--create', '--delete', '--sync', '--enable',
-               '--disable', '--cleartop', '--rebuildtotal', '--savemerged', '--nick'}
+SIDECAR_DENY = re.compile(
+    r'\b(system|exec|unlink|rename|qx)\b|`|\$\{\^I\}|\$\^I|\bsyscall\b(?![^;\n]*statx)')
 
 
-class Rules:
-    """Per-command checks, named `c_<command>`; each reports through `ctx.bad`."""
+def sidecar_problems(text):
+    """Problems in a perl sidecar: commands, file changes and opens for writing."""
+    found = []
+    match = SIDECAR_DENY.search(text)
+    if match:
+        found.append(f'sidecar: {match[0]} is not allowed')
+    for m in re.finditer(r'\bopen\s*\(', text):
+        seg = text[m.end():].split(';', 1)[0]
+        if re.search(r'[>|+]', seg) or '<' not in seg:
+            found.append('sidecar: open must read with an explicit "<" mode')
+            break
+    return found
 
-    @staticmethod
-    def unwrap(ctx, cmd, name, args):
-        """Checks a wrapper's own options; returns the wrapped command words."""
-        if name == 'command':
-            scan = Scan(ctx, cmd, name, args, short='pvV', permute=False)
-            return None if scan.has('-v', '-V') else [w for w, _ in scan.pos]
-        if name == 'nice':
-            if args and re.fullmatch(r'-\d+', args[0].lit or ''):
-                args = args[1:]
-            scan = Scan(ctx, cmd, name, args, short_arg='n', long_arg=('--adjustment',),
-                        permute=False)
-        elif name == 'ionice':
-            scan = Scan(ctx, cmd, name, args, short='t', short_arg='cnpPu',
-                        long=('--ignore',), long_arg=('--class', '--classdata'),
-                        forbid=('-p', '-P', '-u', '--pid', '--pgid', '--uid'), permute=False)
+
+# Custom checks.
+
+def c_dot(ctx, cmd, name, args):
+    if len(args) != 1 or args[0].lit not in SOURCEABLE:
+        ctx.bad(cmd.line, '.: only ' + ', '.join(sorted(SOURCEABLE)))
+
+
+def c_set(ctx, cmd, name, args):
+    if not args or any(w.lit not in ('-e', '-u', '-f') for w in args):
+        ctx.bad(cmd.line, 'set: only -e, -u and -f')
+
+
+def c_read(ctx, cmd, name, args):
+    _, ops = scan(ctx, cmd, name, args, Spec('-r', operands='literal'))
+    for w, _ in ops:
+        if not ctx.var_ok(w.lit or ''):
+            ctx.bad(cmd.line, f'read: {show(w)} is not a lowercase variable name')
+
+
+def c_unset(ctx, cmd, name, args):
+    if not args or any(not ctx.var_ok(w.lit or '') for w in args):
+        ctx.bad(cmd.line, 'unset: only lowercase variable names')
+
+
+def c_printf(ctx, cmd, name, args):
+    if not args or args[0].lit is None or args[0].lit.startswith('-'):
+        ctx.bad(cmd.line, 'printf: the format must be a literal that does not start with -')
+
+
+def c_sed(ctx, cmd, name, args):
+    flags, ops = scan(ctx, cmd, name, args, Spec('-n -E -r -e:'))
+    scripts = [v for f, v in flags if f == '-e']
+    if not scripts:
+        if not ops:
+            ctx.bad(cmd.line, 'sed: needs a script')
+            return
+        word = ops.pop(0)[0]
+        scripts = [None if dynamic(word) else word.lit]
+    for script in scripts:
+        if script is None:
+            ctx.bad(cmd.line, 'sed: the script must be literal')
         else:
-            scan = Scan(ctx, cmd, name, args, short='0rtxp', short_arg='adEILnPs',
-                        long=('--null', '--no-run-if-empty', '--verbose', '--exit',
-                              '--interactive'),
-                        long_arg=('--arg-file', '--delimiter', '--max-lines', '--max-args',
-                                  '--max-procs', '--max-chars', '--replace', '--eof',
-                                  '--process-slot-var'), permute=False)
-        return [w for w, _ in scan.pos]
-
-    @staticmethod
-    def c_dot(ctx, cmd, name, args):
-        if not args or args[0].lit is None:
-            ctx.bad(cmd.line, '. needs a literal file')
-
-    @staticmethod
-    def c_sed(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='nrsuzE', short_arg='efil',
-                    long=('--quiet', '--silent', '--regexp-extended', '--null-data',
-                          '--zero-terminated', '--separate', '--unbuffered', '--posix',
-                          '--debug', '--sandbox', '--follow-symlinks'),
-                    long_arg=('--expression', '--file', '--line-length'),
-                    forbid=('-i', '--in-place', '-f', '--file'))
-        scripts = scan.values('-e', '--expression')
-        if not scripts and scan.pos:
-            scripts = [scan.pos.pop(0)[0].lit]
-        for script in scripts:
-            if script is None:
-                ctx.bad(cmd.line, 'sed: the script must be literal')
-            else:
-                for msg in sed_script(script):
-                    ctx.bad(cmd.line, msg)
-        scan.fixed(ctx, cmd, name)
-
-    @staticmethod
-    def c_find(ctx, cmd, name, args):
-        deny = {'-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0',
-                '-fprintf', '-fls'}
-        for w in args:
-            if w.lit in deny:
-                ctx.bad(cmd.line, f'find: {w.lit} is not allowed')
-            elif w.lit is None and w.dyn and not (w.text == '\0' and w.vars == ['IM_PRUNE']):
-                ctx.bad(cmd.line, 'find: an expanded argument could become an expression')
-
-    @staticmethod
-    def c_awk(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short_arg='Fv',
-                    long_arg=('--field-separator', '--assign'), permute=False)
-        if not scan.pos:
-            ctx.bad(cmd.line, 'awk: needs a program text')
-            return
-        word = scan.pos[0][0]
-        if word.lit is None:
-            ctx.bad(cmd.line, 'awk: the program text must be literal')
-            return
-        text = word.lit
-        stripped = awk_strip(text)
-        if AWK_CALLS.search(text) or AWK_CALLS.search(stripped):
-            ctx.bad(cmd.line, 'awk: commands, file changes and extensions are not allowed')
-        if re.search(r'(?<!\|)\|(?!\|)', stripped):
-            ctx.bad(cmd.line, 'awk: pipes to or from a command are not allowed')
-        if re.search(r'\bprintf?\b[^;}\n]*>', stripped):
-            ctx.bad(cmd.line, 'awk: print to a file is not allowed')
-
-    @staticmethod
-    def c_perl(ctx, cmd, name, args):
-        programs, i = [], 0
-        while i < len(args):
-            t = args[i].lit
-            if t is None:
-                ctx.bad(cmd.line, 'perl: an expanded argument could become a switch')
-                return
-            if t == '--' or not t.startswith('-') or t == '-':
-                i += t == '--'
-                break
-            i += 1
-            i = Rules.perl_switch(ctx, cmd, t, args, i, programs)
-        if not programs:
-            ctx.bad(cmd.line, 'perl: needs -e (a script file is not allowed)')
-        for text in programs:
-            if text is None:
-                ctx.bad(cmd.line, 'perl: the program text must be literal')
-                continue
-            for msg in perl_text(text):
+            for msg in sed_script(script):
                 ctx.bad(cmd.line, msg)
-        if any(w.lit is None or w.glob for w in args[i:]):
-            ctx.bad(cmd.line, 'perl: file arguments must be literal (perl opens them by name)')
 
-    @staticmethod
-    def perl_switch(ctx, cmd, t, args, i, programs):
-        """Reads one switch word; collects -e programs; returns the next index."""
-        j = 1
-        while j < len(t):
-            ch, rest = t[j], t[j + 1:]
-            if ch in 'eE':
-                if rest:
-                    programs.append(rest)
-                elif i < len(args):
-                    programs.append(args[i].lit)
-                    i += 1
-                break
-            if ch in 'l0':  # optional octal number, or 0x and hex digits
-                j += 1
-                if ch == '0' and t[j:j + 1] in ('x', 'X'):
-                    j += 1
-                    while j < len(t) and t[j] in '0123456789abcdefABCDEF':
-                        j += 1
-                while j < len(t) and t[j] in '01234567':
-                    j += 1
-                continue
-            if ch in 'FC' or (ch in 'Mm' and rest in ('strict', 'warnings')):
-                break  # the rest of the word is the switch's value
-            if ch not in 'anpswWXtT':
-                ctx.bad(cmd.line, f'perl: switch -{ch} is not allowed')
-                break
-            j += 1
-        return i
 
-    @staticmethod
-    def c_docker(ctx, cmd, name, args):
-        sub = args[0].lit if args else None
-        second = args[1].lit if len(args) > 1 else None
-        if sub in DOCKER_PAIRS:
-            ok = second in DOCKER_PAIRS[sub]
-        elif sub == 'stats':
-            ok = any(w.lit == '--no-stream' for w in args[1:])
-        else:
-            ok = sub in DOCKER_SUBS
-        if not ok:
-            ctx.bad(cmd.line, 'docker: only ' + ', '.join(sorted(DOCKER_SUBS)) +
-                    ', system df, stats --no-stream, network and volume ls or inspect')
+def c_awk(ctx, cmd, name, args):
+    _, ops = scan(ctx, cmd, name, args, Spec('-F: -v:q', operands='free', stop=True))
+    if not ops:
+        ctx.bad(cmd.line, 'awk: needs a program text')
+        return
+    word = ops[0][0]
+    if not word.sq_only:
+        ctx.bad(cmd.line, 'awk: the program must be one single-quoted word')
+    else:
+        for msg in awk_program(word.lit):
+            ctx.bad(cmd.line, msg)
+    for w, free in ops[1:]:
+        if '/inet' in w.text or not operand_ok(w, False) or (dynamic(w) and not
+                                                              w.text.startswith('/')):
+            ctx.bad(cmd.line, 'awk: a file operand must be literal or start with a literal /')
 
-    @staticmethod
-    def c_systemctl(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='alqr', short_arg='tpsonHM',
-                    long_arg=('--type', '--property', '--signal', '--output', '--lines',
-                              '--state', '--root', '--job-mode', '--what'),
-                    forbid=('-H', '--host', '-M', '--machine'), any_long=True)
-        sub = scan.pos[0][0].lit if scan.pos else None
-        if sub is None or not (sub in SYSTEMCTL_SUBS or sub.startswith('is-')):
-            ctx.bad(cmd.line, 'systemctl: only list-units, list-unit-files, list-timers, '
-                    'show, status, cat and is-*')
-        scan.fixed(ctx, cmd, name)
 
-    @staticmethod
-    def c_mysql(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='NBsrtEHX', short_arg='uhPSDep',
-                    long=('--batch', '--silent', '--skip-column-names', '--raw', '--table',
-                          '--vertical', '--xml', '--html', '--column-names',
-                          '--no-defaults'),
-                    long_arg=('--user', '--host', '--port', '--socket', '--database',
-                              '--execute', '--defaults-file', '--defaults-extra-file',
-                              '--protocol', '--connect-timeout', '--default-character-set'))
-        statements = scan.values('-e', '--execute')
-        if not statements:
-            ctx.bad(cmd.line, 'mysql: needs -e with a SELECT or SHOW statement')
-        for stmt in statements:
-            for msg in sql_statement(stmt):
-                ctx.bad(cmd.line, msg)
-        Rules.local_only(ctx, cmd, scan)
-        if len(scan.pos) > 1:
-            ctx.bad(cmd.line, 'mysql: at most one database name')
-        scan.fixed(ctx, cmd, name)
+FIND_TESTS = parse_flags(
+    '-name:q -iname:q -path:q -ipath:q -type: -mtime: -mmin: -ctime: -cmin: -atime: -amin: '
+    '-newer:q -size: -perm: -user: -group: -uid: -gid: -nouser -nogroup -maxdepth: '
+    '-mindepth: -xdev -mount -prune -o -or -a -and -not ! ( ) -print -print0 -printf: -ls '
+    '-regex:q -links: -empty -readable -writable -executable -samefile:q -inum: -lname:q')
 
-    @staticmethod
-    def local_only(ctx, cmd, scan):
-        if any(v not in LOCAL_HOSTS for v in scan.values('-h', '--host')):
-            ctx.bad(cmd.line, f'{cmd.name}: only a local host')
 
-    @staticmethod
-    def c_mysqladmin(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='sv', short_arg='uhPSp',
-                    long_arg=('--user', '--host', '--port', '--socket', '--defaults-file'))
-        Rules.local_only(ctx, cmd, scan)
-        Rules.subcommands(ctx, cmd, name, scan, {'status', 'variables', 'extended-status',
-                                                 'version'}, every=True)
-
-    @staticmethod
-    def subcommands(ctx, cmd, name, scan, allowed, every=False):
-        words = scan.words()
-        if not words or any(w not in allowed for w in (words if every else words[:1])):
-            ctx.bad(cmd.line, f'{name}: only ' + ', '.join(sorted(allowed)))
-        scan.fixed(ctx, cmd, name, 0 if every else 1)
-
-    @staticmethod
-    def c_rabbitmqctl(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='qsl', short_arg='ntp',
-                    long=('--quiet', '--silent', '--longnames'),
-                    long_arg=('--node', '--timeout', '--vhost', '--formatter'),
-                    forbid=('-n', '--node'))  # another node is a network peer
-        Rules.subcommands(ctx, cmd, name, scan, {'status', 'list_vhosts', 'list_users',
-                                                 'version'})
-
-    @staticmethod
-    def c_supervisorctl(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short_arg='cupsi',
-                    long_arg=('--configuration', '--username', '--password'),
-                    forbid=('-s', '--serverurl', '-c', '--configuration', '-i',
-                            '--interactive'), permute=False)  # a config can name a URL
-        Rules.subcommands(ctx, cmd, name, scan, {'status', 'avail', 'version', 'pid'})
-
-    @staticmethod
-    def c_smartctl(ctx, cmd, name, args):
-        deny = ('--test', '--smart', '--abort', '--offlineauto', '--saveauto', '--set')
-        for w in args:
-            t = w.lit or ''
-            if t.startswith('--') and t.split('=')[0] in deny:
-                ctx.bad(cmd.line, f'smartctl: {t.split("=")[0]} is not allowed')
-            elif t.startswith('-') and not t.startswith('--') and set(t[1:]) & set('tsXoS'):
-                ctx.bad(cmd.line, 'smartctl: -t, -s, -X, -o and -S are not allowed')
-            elif w.dyn:
-                ctx.bad(cmd.line, 'smartctl: an expanded argument could become an option')
-
-    @staticmethod
-    def c_mdadm(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='DEsbvYt',
-                    long=('--detail', '--examine', '--scan', '--brief', '--verbose',
-                          '--export', '--test'))
-        if not scan.has('-D', '-E', '--detail', '--examine'):
-            ctx.bad(cmd.line, 'mdadm: only --detail or --examine')
-        scan.fixed(ctx, cmd, name)
-
-    @staticmethod
-    def c_iptables(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='SLnvxw', short_arg='t',
-                    long=('--list', '--list-rules', '--numeric', '--verbose', '--exact',
-                          '--line-numbers', '--wait'), long_arg=('--table',))
-        if not scan.has('-S', '-L', '--list', '--list-rules'):
-            ctx.bad(cmd.line, f'{name}: only -S or -L')
-        scan.fixed(ctx, cmd, name)
-
-    c_ip6tables = c_iptables
-
-    @staticmethod
-    def c_nft(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='ansjtyNSuTp',
-                    long=('--handle', '--numeric', '--stateless', '--json', '--terse',
-                          '--numeric-priority', '--reversedns', '--service', '--guid',
-                          '--numeric-protocol', '--numeric-time'))
-        words = scan.words()
-        if (not words or None in words or (words[0].split() or [''])[0] != 'list'
-                or any(';' in w or '\n' in w for w in words)):
-            ctx.bad(cmd.line, 'nft: only list')
-
-    @staticmethod
-    def c_ufw(ctx, cmd, name, args):
-        words = [w.lit for w in args]
-        if not words or words[0] != 'status' or any(
-                w not in ('verbose', 'numbered') for w in words[1:]):
-            ctx.bad(cmd.line, 'ufw: only status')
-
-    @staticmethod
-    def c_sysctl(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='aAXnNebqhd', short_arg='r',
-                    long=('--all', '--values', '--names', '--ignore', '--binary', '--quiet'),
-                    long_arg=('--pattern',),
-                    forbid=('-w', '-p', '-f', '--write', '--load', '--system'))
-        if any('=' in (w.lit or '') for w, _ in scan.pos):
-            ctx.bad(cmd.line, 'sysctl: setting a value is not allowed')
-        scan.fixed(ctx, cmd, name)
-
-    @staticmethod
-    def c_ip(ctx, cmd, name, args):
-        i = 0
-        while i < len(args) and (args[i].lit or '').startswith('-'):
-            opt = args[i].lit.lstrip('-')
+def c_find(ctx, cmd, name, args):
+    i, paths = 0, True
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if w.text == '\0' and w.vars == ['IM_PRUNE'] and w.unq_exp:
+            paths = False
+            continue
+        t = None if dynamic(w) else w.lit
+        if paths and (t is None or not (t.startswith('-') or t in ('!', '(', ')'))):
+            if not operand_ok(w, False):
+                ctx.bad(cmd.line, 'find: an expanded path could become an expression')
+            continue
+        paths = False
+        arity = FIND_TESTS.get(t, MISSING) if t is not None else MISSING
+        if arity is MISSING:
+            ctx.bad(cmd.line, f'find: {show(w)} is not allowed')
+            continue
+        if arity is not None:
+            if i >= len(args) or (dynamic(args[i]) and (arity != QVAL or args[i].unq_exp)):
+                ctx.bad(cmd.line, f'find: {t} needs a literal value')
             i += 1
-            if opt in ('n', 'netns', 'f', 'family'):
-                i += 1
-            elif opt.split('=')[0] not in IP_FLAGS:
-                ctx.bad(cmd.line, f'ip: option -{opt} is not allowed')
-        words = args[i:]
-        if words and words[0].lit is None or len(words) > 1 and words[1].lit not in (
-                'show', 'list', 'lst', 'ls', 'get'):
-            ctx.bad(cmd.line, 'ip: only show, list or get')
 
-    @staticmethod
-    def c_dpkg(ctx, cmd, name, args):
-        ok = {'-S', '--search', '-l', '--list', '-L', '--listfiles', '--verify', '-V',
-              '--print-architecture'}
-        flags = [w.lit for w in args if (w.lit or '').startswith('-')]
-        if not flags or any(f not in ok for f in flags):
-            ctx.bad(cmd.line, 'dpkg: only -S, -l, -L, --verify, --print-architecture')
-        if any(w.dyn for w in args):
-            ctx.bad(cmd.line, 'dpkg: an expanded argument could become an option')
 
-    @staticmethod
-    def only_flags(ctx, cmd, name, args, ok):
-        if not args or any(w.lit not in ok for w in args):
-            ctx.bad(cmd.line, f'{name}: only ' + ', '.join(ok))
+def c_perl(ctx, cmd, name, args):
+    first = args[0] if args else None
+    if not (first and first.text == '\0' and first.vars == ['IM_SIDECAR']
+            and not first.unq_exp):
+        ctx.bad(cmd.line, 'perl: only perl "$IM_SIDECAR" (the probe\'s sidecar) is allowed')
+        return
+    if not ctx.sidecar:
+        ctx.bad(cmd.line, 'perl: the probe has no sidecar')
+    for w in args[1:]:
+        if dynamic(w) and not (w.text == '\0' and w.vars[0].startswith('IM_')
+                               and not w.unq_exp):
+            ctx.bad(cmd.line, 'perl: arguments must be literal or a quoted $IM_ variable')
 
-    @staticmethod
-    def c_nginx(ctx, cmd, name, args):
-        Rules.only_flags(ctx, cmd, name, args, ('-V', '-v'))
 
-    @staticmethod
-    def c_php(ctx, cmd, name, args):
-        Rules.only_flags(ctx, cmd, name, args, ('-v', '-i', '-m'))
+def verb(ctx, cmd, name, ops, verbs, required=True):
+    """Checks that the first operand is a literal verb from `verbs`."""
+    words = literals(ops)
+    if not words and not required:
+        return None
+    if not words or words[0] not in verbs:
+        ctx.bad(cmd.line, f'{name}: only ' + ', '.join(sorted(verbs)))
+        return None
+    return words[0]
 
-    @staticmethod
-    def c_openssl(ctx, cmd, name, args):
-        sub = args[0].lit if args else None
-        if sub == 'version':
-            if any(w.lit not in ('-a', '-v', '-b', '-o', '-f', '-p', '-d', '-e', '-c', '-r',
-                                 '-m') for w in args[1:]):
-                ctx.bad(cmd.line, 'openssl version: unknown option')
+
+SYSTEMCTL = Spec('--no-pager --plain --full --all --type: --state: --property:')
+SYSTEMCTL_VERBS = {'list-units', 'list-unit-files', 'list-timers', 'show', 'status', 'cat',
+                   'is-active', 'is-enabled', 'is-failed', 'is-system-running'}
+
+
+def c_systemctl(ctx, cmd, name, args):
+    _, ops = scan(ctx, cmd, name, args, SYSTEMCTL)
+    verb(ctx, cmd, name, ops, SYSTEMCTL_VERBS)
+
+
+DOCKER = {
+    'ps': Spec('-a -q --no-trunc --format:', operands='none'),
+    'inspect': Spec('-f: --format: -s --type:'),
+    'version': Spec('--format:', operands='none'),
+    'info': Spec('--format:', operands='none'),
+    'images': Spec('-a -q --no-trunc --digests --format:', operands='none'),
+    'port': Spec(),
+    'top': Spec(),
+    'system df': Spec('-v --format:', operands='none'),
+    'stats': Spec('-a --no-stream --no-trunc --format:'),
+    'network ls': Spec('-q --no-trunc --format:', operands='none'),
+    'network inspect': Spec('-f: --format:'),
+    'volume ls': Spec('-q --format:', operands='none'),
+    'volume inspect': Spec('-f: --format:'),
+}
+
+
+def c_docker(ctx, cmd, name, args):
+    words = [w.lit for w in args[:2]]
+    key = ' '.join(str(w) for w in words)
+    if key not in DOCKER:
+        key = str(words[0]) if words else ''
+    if key not in DOCKER:
+        ctx.bad(cmd.line, 'docker: only ' + ', '.join(sorted(DOCKER)))
+        return
+    flags, _ = scan(ctx, cmd, f'docker {key}', args[len(key.split()):], DOCKER[key])
+    if key == 'stats' and not given(flags, '--no-stream'):
+        ctx.bad(cmd.line, 'docker stats: needs --no-stream')
+
+
+def c_mysql(ctx, cmd, name, args):
+    if not args or args[0].lit != '--no-defaults':
+        ctx.bad(cmd.line, f'{name}: the first argument must be --no-defaults')
+        return
+    if name == 'mysqladmin':
+        _, ops = scan(ctx, cmd, name, args[1:], Spec('-u: -s', operands='literal'))
+        words = literals(ops)
+        allowed = {'status', 'variables', 'extended-status', 'version'}
+        if not words or any(w not in allowed for w in words):
+            ctx.bad(cmd.line, 'mysqladmin: only ' + ', '.join(sorted(allowed)))
+        return
+    flags, _ = scan(ctx, cmd, name, args[1:],
+                    Spec('-N -B -s -e: --batch --skip-column-names -u:', operands='none'))
+    statements = [v for f, v in flags if f == '-e']
+    if len(statements) != 1:
+        ctx.bad(cmd.line, 'mysql: needs one -e statement')
+    for stmt in statements:
+        for msg in sql_statement(stmt):
+            ctx.bad(cmd.line, msg)
+
+
+def c_verbs(spec, verbs, rest='literal', most=None):
+    """Builds a check for a command whose first operand is a verb."""
+    def run(ctx, cmd, name, args):
+        _, ops = scan(ctx, cmd, name, args, spec)
+        if verb(ctx, cmd, name, ops, verbs, required=most != 1) is None:
             return
-        if sub != 'x509':
-            ctx.bad(cmd.line, 'openssl: only x509 and version')
-            return
-        noarg = {'noout', 'text', 'subject', 'issuer', 'dates', 'enddate', 'startdate',
-                 'serial', 'fingerprint', 'sha1', 'sha256', 'sha512', 'md5', 'hash',
-                 'subject_hash', 'issuer_hash', 'email', 'purpose', 'pubkey', 'modulus',
-                 'ocsp_uri', 'ocspid', 'alias', 'nocert'}
-        witharg = {'in', 'inform', 'nameopt', 'certopt', 'ext', 'checkend'}
-        i = 1
-        while i < len(args):
-            t, i = args[i].lit or '', i + 1
-            if t[1:] in witharg and t.startswith('-'):
-                if i < len(args) and args[i].unq_exp:
-                    ctx.bad(cmd.line, f'openssl: the value of {t} is an unquoted expansion')
-                i += 1
-            elif not (t.startswith('-') and t[1:] in noarg):
-                ctx.bad(cmd.line, f'openssl x509: {show(args[i - 1])} is not allowed')
+        tail = ops[1:]
+        if most is not None and len(ops) > most:
+            ctx.bad(cmd.line, f'{name}: takes at most {most} operands')
+        if rest == 'literal' and any(dynamic(w) for w, _ in tail):
+            ctx.bad(cmd.line, f'{name}: operands after the verb must be literal')
+        if isinstance(rest, set) and any(w not in rest for w in literals(tail)):
+            ctx.bad(cmd.line, f'{name}: after the verb only ' + ', '.join(sorted(rest)))
+    return run
 
-    @staticmethod
-    def c_ssh_keygen(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='lvq', short_arg='fE')
-        if not scan.has('-l') or scan.pos:
-            ctx.bad(cmd.line, 'ssh-keygen: only -l')
 
-    @staticmethod
-    def c_sshd(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='T', short_arg='Cf')
-        if not scan.has('-T') or scan.pos:
-            ctx.bad(cmd.line, 'sshd: only -T')
+def c_nft(ctx, cmd, name, args):
+    _, ops = scan(ctx, cmd, name, args, Spec('-a -n -j -s -t', operands='literal'))
+    words = literals(ops)
+    if (not words or None in words or (words[0].split() or [''])[0] != 'list'
+            or any(';' in w or '\n' in w for w in words)):
+        ctx.bad(cmd.line, 'nft: only list')
 
-    @staticmethod
-    def c_dmesg(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='deHkLPrStTuwWxcCDE', short_arg='flsFn',
-                    forbid=('-c', '-C', '-n', '-D', '-E', '--clear', '--read-clear',
-                            '--console-level', '--console-off', '--console-on'),
-                    any_long=True)
-        if scan.pos:
-            ctx.bad(cmd.line, 'dmesg: takes no operand')
 
-    @staticmethod
-    def c_timedatectl(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='a', short_arg='pHM',
-                    long=('--no-pager', '--all', '--value', '--no-ask-password'),
-                    long_arg=('--property',), forbid=('-H', '--host', '-M', '--machine'))
-        words = scan.words()
-        if len(words) > 1 or words and words[0] not in ('status', 'show'):
-            ctx.bad(cmd.line, 'timedatectl: only status or show')
+def c_iptables(ctx, cmd, name, args):
+    flags, _ = scan(ctx, cmd, name, args,
+                    Spec('-S -L -n -v -x -w --line-numbers -t:', operands='literal', most=2))
+    if not given(flags, '-S', '-L'):
+        ctx.bad(cmd.line, f'{name}: only -S or -L')
 
-    @staticmethod
-    def c_date(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='uR', short_arg='dfrs',
-                    long=('--utc', '--universal', '--rfc-email', '--debug', '--iso-8601',
-                          '--rfc-3339'),
-                    long_arg=('--date', '--file', '--reference'),
-                    forbid=('-s', '--set'))
-        if any(not (w.lit or '').startswith('+') for w, _ in scan.pos):
-            ctx.bad(cmd.line, 'date: operands other than +FORMAT set the clock')
 
-    @staticmethod
-    def c_hostname(ctx, cmd, name, args):
-        ok = {'-f', '-s', '-d', '-i', '-I', '-A', '-a', '-y', '-n', '-V', '--fqdn', '--long',
-              '--short', '--domain', '--ip-address', '--all-ip-addresses', '--all-fqdns',
-              '--alias', '--nis', '--yp', '--version'}
-        if any(w.lit not in ok for w in args):
-            ctx.bad(cmd.line, 'hostname: flags only (an operand sets the name)')
+def c_mdadm(ctx, cmd, name, args):
+    flags, _ = scan(ctx, cmd, name, args,
+                    Spec('--detail -D --examine -E --scan -s --brief -b --verbose -v',
+                         operands='literal'))
+    if not given(flags, '-D', '-E', '--detail', '--examine'):
+        ctx.bad(cmd.line, 'mdadm: only --detail or --examine')
 
-    @staticmethod
-    def c_sort(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='bcCdfghiMnRrsuVzm', short_arg='ktSoT',
-                    forbid=('-o', '-T', '--output', '--temporary-directory',
-                            '--compress-program'), any_long=True)
-        scan.fixed(ctx, cmd, name)
 
-    @staticmethod
-    def c_uniq(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short='cdDiuz', short_arg='fsw', any_long=True)
-        if len(scan.pos) > 1:
-            ctx.bad(cmd.line, 'uniq: a second operand is an output file')
-        scan.fixed(ctx, cmd, name)
+def c_dpkg(ctx, cmd, name, args):
+    flags, _ = scan(ctx, cmd, name, args,
+                    Spec('-S -l -L --verify --print-architecture'))
+    if len(flags) != 1:
+        ctx.bad(cmd.line, 'dpkg: exactly one of -S, -l, -L, --verify, --print-architecture')
 
-    @staticmethod
-    def c_ss(ctx, cmd, name, args):
-        for w in args:
-            t = w.lit or ''
-            if t in ('--kill', '--diag') or t.startswith('--diag=') or (
-                    t[:1] == '-' and t[1:2] != '-' and set(t[1:]) & {'K', 'D'}):
-                ctx.bad(cmd.line, 'ss: -K and -D are not allowed')
-            elif w.dyn:
-                ctx.bad(cmd.line, 'ss: an expanded argument could become an option')
 
-    @staticmethod
-    def c_swapon(ctx, cmd, name, args):
-        ok = {'-s', '--summary', '--show', '--noheadings', '--bytes', '--raw', '-v',
-              '--verbose'}
-        words = [(w.lit or '').split('=')[0] for w in args]
-        if not words or any(w not in ok for w in words) or not set(words) & {
-                '-s', '--summary', '--show'}:
-            ctx.bad(cmd.line, 'swapon: only --show or --summary')
+def c_only(allowed):
+    """Builds a check for a command that takes exactly one word from `allowed`."""
+    def run(ctx, cmd, name, args):
+        if len(args) != 1 or args[0].lit not in allowed:
+            ctx.bad(cmd.line, f'{name}: only one of ' + ', '.join(allowed))
+    return run
 
-    @staticmethod
-    def c_lastlog(ctx, cmd, name, args):
-        scan = Scan(ctx, cmd, name, args, short_arg='btuR',
-                    long_arg=('--before', '--time', '--user', '--root'),
-                    forbid=('-C', '-S', '--clear', '--set'))
-        if scan.pos:
-            ctx.bad(cmd.line, 'lastlog: takes no operand')
 
-    @staticmethod
-    def c_vnstat(ctx, cmd, name, args):
-        for w in args:
-            if (w.lit or '').split('=')[0] in VNSTAT_DENY:
-                ctx.bad(cmd.line, f'vnstat: {w.lit} is not allowed')
-            elif w.dyn:
-                ctx.bad(cmd.line, 'vnstat: an expanded argument could become an option')
+IP_FLAGS = {'-4', '-6', '-s', '-d', '-o', '-br', '-j', '-p'}
+IP_OBJECTS = {'addr', 'address', 'a', 'link', 'l', 'route', 'r', 'rule', 'neigh', 'n',
+              'netns'}
+IP_VERBS = {'show', 'list', 'ls', 'lst', 'get'}
+
+
+def c_ip(ctx, cmd, name, args):
+    i = 0
+    while i < len(args) and (args[i].lit or '').startswith('-'):
+        if args[i].lit not in IP_FLAGS:
+            ctx.bad(cmd.line, f'ip: option {args[i].lit} is not allowed')
+        i += 1
+    words = args[i:]
+    if not words or words[0].lit not in IP_OBJECTS:
+        ctx.bad(cmd.line, 'ip: only the objects ' + ', '.join(sorted(IP_OBJECTS)))
+        return
+    if len(words) > 1 and words[1].lit not in IP_VERBS:
+        ctx.bad(cmd.line, 'ip: only show, list or get')
+    if any(w.unq_exp or (dynamic(w) and w.first_dyn) for w in words[2:]):
+        ctx.bad(cmd.line, 'ip: an expanded operand must be quoted after a literal')
+
+
+OPENSSL_X509 = {'-noout': None, '-text': None, '-subject': None, '-issuer': None,
+                '-dates': None, '-enddate': None, '-startdate': None, '-serial': None,
+                '-fingerprint': None, '-sha256': None, '-hash': None, '-email': None,
+                '-purpose': None, '-in': QVAL, '-inform': VAL, '-nameopt': VAL, '-ext': VAL,
+                '-checkend': VAL}
+
+
+def c_openssl(ctx, cmd, name, args):
+    sub = args[0].lit if args else None
+    if sub == 'version':
+        if any(w.lit not in ('-a', '-v', '-b', '-o', '-f', '-p', '-d') for w in args[1:]):
+            ctx.bad(cmd.line, 'openssl version: option not allowed')
+        return
+    if sub != 'x509':
+        ctx.bad(cmd.line, 'openssl: only x509 and version')
+        return
+    i = 1
+    while i < len(args):
+        t = args[i].lit
+        i += 1
+        arity = OPENSSL_X509.get(t, MISSING)
+        if arity is MISSING:
+            ctx.bad(cmd.line, f'openssl x509: {show(args[i - 1])} is not allowed')
+        elif arity is not None:
+            if i >= len(args) or (dynamic(args[i]) and (arity != QVAL or args[i].unq_exp)):
+                ctx.bad(cmd.line, f'openssl x509: {t} needs a literal value')
+            i += 1
+
+
+def c_ssh_keygen(ctx, cmd, name, args):
+    flags, _ = scan(ctx, cmd, name, args, Spec('-l -f:q -E:sha256|md5', operands='none'))
+    if not given(flags, '-l'):
+        ctx.bad(cmd.line, 'ssh-keygen: only -l')
+
+
+def c_sshd(ctx, cmd, name, args):
+    if [w.lit for w in args] != ['-T']:
+        ctx.bad(cmd.line, 'sshd: only -T')
+
+
+def c_date(ctx, cmd, name, args):
+    _, ops = scan(ctx, cmd, name, args, Spec('-u -R -d:q', operands='literal', most=1))
+    if any(not (w.lit or '').startswith('+') for w, _ in ops):
+        ctx.bad(cmd.line, 'date: an operand other than +FORMAT sets the clock')
+
+
+def c_ps(ctx, cmd, name, args):
+    bsd = {'aux', 'auxww', 'ax', 'axww'}
+    _, ops = scan(ctx, cmd, name, args,
+                  Spec('-e -f -w -H -A -o: -p: -u: --no-headers --sort:', operands='literal'))
+    if any(w not in bsd for w in literals(ops)):
+        ctx.bad(cmd.line, 'ps: only the BSD forms ' + ', '.join(sorted(bsd)))
+
+
+CHECKS = {
+    '.': c_dot, 'set': c_set, 'read': c_read, 'unset': c_unset, 'printf': c_printf,
+    'sed': c_sed, 'awk': c_awk, 'find': c_find, 'perl': c_perl, 'systemctl': c_systemctl,
+    'docker': c_docker, 'mysql': c_mysql, 'mysqladmin': c_mysql, 'nft': c_nft,
+    'iptables': c_iptables, 'ip6tables': c_iptables, 'mdadm': c_mdadm, 'dpkg': c_dpkg,
+    'nginx': c_only(('-V', '-v')), 'php': c_only(('-v', '-i', '-m')), 'ip': c_ip,
+    'openssl': c_openssl, 'ssh-keygen': c_ssh_keygen, 'sshd': c_sshd, 'date': c_date,
+    'ps': c_ps,
+    'rabbitmqctl': c_verbs(Spec('-q', operands='literal'),
+                           {'status', 'list_vhosts', 'list_users', 'version'}),
+    'supervisorctl': c_verbs(Spec(operands='literal'), {'status', 'avail', 'version', 'pid'}),
+    'timedatectl': c_verbs(Spec('--no-pager --all --value --property:', operands='literal'),
+                           {'status', 'show'}, most=1),
+    'ufw': c_verbs(Spec(operands='literal'), {'status'}, rest={'verbose', 'numbered'},
+                   most=2),
+}

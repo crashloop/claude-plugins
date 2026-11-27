@@ -11,7 +11,8 @@ FIXTURE_IDS = ['t.big', 't.container', 't.fail', 't.heavy', 't.needs', 't.ok', '
 
 @pytest.fixture(name='allowed')
 def fixture_allowed():
-    return probes.read_allowed(FIXTURES / 'allowed.txt')
+    return probes.read_allowed(probes.DEFAULT_ALLOWED) | probes.read_allowed(
+        FIXTURES / 'allowed.txt')
 
 
 def write_probe(root, rel, header, body='true\n'):
@@ -104,6 +105,29 @@ def test_sidecar_is_resolved(tmp_path, allowed):
     (tmp_path / 'p' / 'a.txt').write_text('data\n', encoding='utf-8')
     (probe,) = probes.load_probes([tmp_path], allowed)
     assert probe.sidecar == tmp_path / 'p' / 'a.txt'
+
+
+def test_sidecar_content_is_checked(tmp_path, allowed):
+    write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host', 'sidecar: a.pl'],
+                'perl "$IM_SIDECAR" /etc/passwd\n')
+    (tmp_path / 'p' / 'a.pl').write_text('print while <>;\n', encoding='utf-8')
+    assert [p.id for p in probes.load_probes([tmp_path], allowed)] == ['p.a']
+    for bad in ('system("id");', 'open(my $f, ">", "/tmp/x");', '${^I} = "";', 'qx(id);',
+                'unlink "/x";', 'syscall(1, 2);', '`id`;', 'open(F, "/x|");'):
+        (tmp_path / 'p' / 'a.pl').write_text(bad + '\n', encoding='utf-8')
+        with pytest.raises(probes.ProbeError) as err:
+            probes.load_probes([tmp_path], allowed)
+        assert err.value.errors[0].startswith(f'{tmp_path / "p" / "a.pl"}: sidecar:'), bad
+    (tmp_path / 'p' / 'a.pl').write_text('syscall(SYS_statx, 0);\n', encoding='utf-8')
+    assert probes.load_probes([tmp_path], allowed)
+
+
+def test_perl_needs_a_sidecar(tmp_path, allowed):
+    write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host'],
+                'perl "$IM_SIDECAR"\n')
+    with pytest.raises(probes.ProbeError) as err:
+        probes.load_probes([tmp_path], allowed)
+    assert 'perl: the probe has no sidecar' in err.value.errors[0]
 
 
 def test_duplicate_id_is_refused(tmp_path, allowed):

@@ -102,7 +102,6 @@ command       # shell syntax or builtin
 exit          # shell syntax or builtin
 return        # shell syntax or builtin
 shift         # shell syntax or builtin
-local         # shell syntax or builtin
 set           # shell syntax or builtin
 unset         # shell syntax or builtin
 read          # shell syntax or builtin

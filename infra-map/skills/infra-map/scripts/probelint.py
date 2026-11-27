@@ -14,7 +14,8 @@ from pathlib import Path
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 
-from probecmds import Rules, has_flag, show  # noqa: E402
+import probecmds  # noqa: E402
+from probecmds import has_flag, show, sidecar_problems  # noqa: E402,F401
 
 OPS = ('<<-', '&&', '||', ';;', '<<', '>>', '<&', '>&', '<>', '>|', '&', ';', '|', '(', ')',
        '<', '>')
@@ -28,10 +29,13 @@ CLOSERS = {'fi': 'if', 'done': 'loop', '}': 'brace', 'esac': 'case'}
 RESERVED = {'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'case', 'esac', 'while',
             'until', 'for', '{', '}', '!'}
 GRAMMAR = {'{', '}', '!'}  # always permitted: they run nothing
-PROTECTED = {'PATH', 'IFS', 'ENV', 'BASH_ENV', 'CDPATH', 'PS4', 'SHELLOPTS'}
 READERS = {'cat', 'zcat', 'grep', 'awk', 'sed', 'head', 'tail', 'perl', 'sort', 'wc'}
 LOG = re.compile(r'/var/log\b|(^|/)logs?/|\.log(\b|$)|\.log\.')
-WRAPPERS = {'nice', 'ionice', 'xargs', 'command'}
+WRAPPERS = set(probecmds.WRAPPERS) | {'command'}
+VAR = re.compile(r'[a-z_][a-z0-9_]*')
+ARITH = re.compile(r'[0-9\s+*/%()<>=!&|^~?:-]*')
+BRACED = re.compile(r'#?([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(}|:[-=?+]|[-=?+]|##?|%%?)')
+SOCKETS = ('/dev/tcp', '/dev/udp')
 LOG_LIMIT = 256
 
 
@@ -50,6 +54,7 @@ class Word:
         self.unq_exp = False
         self.glob = False
         self.first_dyn = False
+        self.sq_only = False
         self.vars = []
 
     @property
@@ -93,10 +98,11 @@ class Cmd:
 class Context:
     """Shared state of one lint: allowed set, probe limits and the problems found."""
 
-    def __init__(self, allowed, cost, limit):
+    def __init__(self, allowed, cost, limit, sidecar=False):
         self.allowed = allowed
         self.cost = cost
         self.limit = limit
+        self.sidecar = sidecar
         self.problems = []
         self.log_vars = set()
 
@@ -104,6 +110,11 @@ class Context:
         """Records one problem once."""
         if (line, msg) not in self.problems:
             self.problems.append((line, msg))
+
+    @staticmethod
+    def var_ok(name):
+        """True for a variable a probe may set: lowercase, and not a proxy setting."""
+        return bool(VAR.fullmatch(name)) and not name.endswith('_proxy')
 
     def is_log(self, word):
         """True when the word names a log path or a variable holding one."""
@@ -168,9 +179,11 @@ class Parser:
     def read_word(self, line):
         """Reads one word, linting each command substitution inside it."""
         s, n, w = self.s, len(self.s), Word(line)
-        buf, plain = [], True
+        buf, plain, quotes, other = [], True, 0, False
         while self.i < n and s[self.i] not in META:
             c = s[self.i]
+            quotes += c == "'"
+            other = other or c != "'"
             if c == '\\':
                 if s.startswith('\\\n', self.i):
                     self.i += 2
@@ -206,6 +219,9 @@ class Parser:
                 if plain:
                     w.plain += 1
         w.text = ''.join(buf)
+        w.sq_only = quotes == 1 and not other and not w.has_exp
+        if any(dev in w.text for dev in SOCKETS):
+            self.bad('/dev/tcp and /dev/udp open sockets')
         return w
 
     def expansion(self, w, buf, quoted, var=None):
@@ -249,8 +265,8 @@ class Parser:
                     break
                 k += 1
             inner = s[j + 2:k - 1]
-            if k >= n or s[k - 1] != ')' or '$(' in inner or '`' in inner:
-                self.bad('arithmetic expansion must not hold a command')
+            if k >= n or s[k - 1] != ')' or not ARITH.fullmatch(inner):
+                self.bad('arithmetic expansion may hold only numbers and operators')
             self.i = min(k + 1, n)
             self.expansion(w, buf, quoted)
         elif nxt == '(':
@@ -260,6 +276,8 @@ class Parser:
         elif nxt == '{':
             self.i = j + 1
             match = NAME.match(s, self.i)
+            if not BRACED.match(s, self.i):
+                self.bad('only POSIX parameter expansions are allowed')
             self.read_braced(quoted)
             self.expansion(w, buf, quoted, match[0] if match else None)
         elif nxt and (nxt.isalpha() or nxt == '_'):
@@ -352,6 +370,8 @@ class Parser:
             return
         if mode not in ('start', 'args', 'after'):
             self.bad(f'unexpected {value or "newline"}', line)
+        if value == '&':
+            self.bad('background jobs are not allowed', line)
         self.end_pipeline()
         self.mode = 'start'
 
@@ -471,7 +491,7 @@ class Parser:
         match = ASSIGN.match(text)
         if match and match.end() <= w.plain and not self.cmd.words:
             name = text[:match.end() - 1]
-            self.cmd.assigns.append(name)
+            self.cmd.assigns.append((name, text[match.end():] if w.lit is not None else None))
             if self.ctx.is_log(w):
                 self.ctx.log_vars.add(name)
             return
@@ -508,16 +528,21 @@ class Parser:
         self.mode = 'after'
 
     def check_name(self, name, line):
-        if name in PROTECTED or name.startswith(('LD_', 'IM_')):
-            self.bad(f'changing {name} is not allowed', line)
+        """Refuses a variable a probe may not set (see `Context.var_ok`)."""
+        if not self.ctx.var_ok(name):
+            self.bad(f'changing {name} is not allowed (only lowercase variables)', line)
 
     def end_command(self):
         cmd, self.cmd = self.cmd, None
-        if cmd:
-            before_read = bool(cmd.words) and cmd.words[0].lit == 'read'
-            for name in cmd.assigns:
-                if not (name == 'IFS' and before_read):
-                    self.check_name(name, cmd.line)
+        if cmd and cmd.words:
+            first = cmd.words[0].lit
+            for name, value in cmd.assigns:
+                if not ((name == 'IFS' and first == 'read') or (name == 'LC_ALL' and value == 'C')
+                        or (name == 'TZ' and value is not None)):
+                    self.bad(f'prefix assignment {name} is not allowed', cmd.line)
+        elif cmd:
+            for name, _ in cmd.assigns:
+                self.check_name(name, cmd.line)
         if cmd and (cmd.words or cmd.redirs):
             if cmd.words:
                 self.check_words(cmd, cmd.words, False)
@@ -551,7 +576,7 @@ class Parser:
         if name is None:
             self.ctx.bad(cmd.line, 'the command word must be a literal name, not an expansion')
             return
-        if name in ('eval', 'exec', 'source'):
+        if name in probecmds.REFUSED:
             self.ctx.bad(cmd.line, f'{name} is not allowed')
             return
         if name not in self.ctx.allowed:
@@ -560,7 +585,7 @@ class Parser:
         if any(self.ctx.is_log(w) for w in args):
             cmd.mentions_log = True
         if name in WRAPPERS:
-            rest = Rules.unwrap(self.ctx, cmd, name, args)
+            rest = probecmds.unwrap(self.ctx, cmd, name, args)
             if rest:
                 self.check_words(cmd, rest, dyn_tail or name == 'xargs')
             return
@@ -575,17 +600,10 @@ class Parser:
         cmd.uniq_c = name == 'uniq' and has_flag(args, 'c', '--count')
         if dyn_tail:
             args.append(dynamic_word(cmd.line))
-        key = 'dot' if name == '.' else name.replace('-', '_')
-        check = getattr(Rules, 'c_' + key, None) if re.fullmatch(r'\w+', key) else None
-        if check:
-            check(self.ctx, cmd, name, args)
-        elif name in ('read', 'local', 'unset'):
-            for w in args:
-                if w.lit and NAME.match(w.lit):
-                    self.check_name(NAME.match(w.lit)[0], cmd.line)
+        probecmds.check(self.ctx, cmd, name, args)
 
 
-def check(body, allowed, *, cost='light', limit=LOG_LIMIT):
+def check(body, allowed, *, cost='light', limit=LOG_LIMIT, sidecar=False):
     """Lints a probe body.
 
     Args:
@@ -593,11 +611,12 @@ def check(body, allowed, *, cost='light', limit=LOG_LIMIT):
         allowed: Allowed command words.
         cost: The probe's cost; `heavy` probes may read logs with a larger limit.
         limit: The probe's output cap in KB.
+        sidecar: True when the probe has a sidecar (the only program perl may run).
 
     Returns:
         (line, message) pairs, line counted from 1 at the body's first line.
     """
-    ctx = Context(allowed, cost, limit)
+    ctx = Context(allowed, cost, limit, sidecar)
     Parser(ctx, body).parse()
     return sorted(ctx.problems, key=lambda p: p[0])
 
@@ -613,7 +632,8 @@ def lint(probe, allowed):
         One `line N: message` per problem; empty when the body is read-only.
     """
     return [f'line {line}: {msg}' for line, msg in
-            check(probe.body, allowed, cost=probe.cost, limit=probe.limit)]
+            check(probe.body, allowed, cost=probe.cost, limit=probe.limit,
+                  sidecar=probe.sidecar is not None)]
 
 
 def main(argv=None):
@@ -633,7 +653,9 @@ def main(argv=None):
         return 2
     try:
         own = root / 'allowed.txt'
-        allowed = probes.read_allowed(own if own.is_file() else probes.DEFAULT_ALLOWED)
+        allowed = probes.read_allowed(probes.DEFAULT_ALLOWED)
+        if own.is_file():
+            allowed |= probes.read_allowed(own)  # a folder's list adds to the shipped one
         probes.load_files(files, allowed)
     except probes.ProbeError as exc:
         print('\n'.join(exc.errors))
