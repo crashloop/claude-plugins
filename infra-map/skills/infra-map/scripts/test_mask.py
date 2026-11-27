@@ -73,14 +73,14 @@ def pem(kind, body):
 def check_rows(rows, kind_of, params, tokens):
     failures = []
     for row in rows:
-        if kind_of(row) in mask.STATE_KINDS:
-            continue  # state rows alone mask nothing; their own tests cover them
+        if kind_of(row) in mask.STATE_KINDS + mask.STDIN_KINDS:
+            continue  # these rows alone mask nothing; their own tests cover them
         rules = mask.rules_text(params=params(row), tokens=tokens(row))
         got = run(row['sample'] + '\n', mode='named', rules=rules)
         if got != expected(row, kind_of(row)) + '\n':
             failures.append(row['id'])
     assert not failures, failures
-    rows = [row for row in rows if kind_of(row) not in mask.STATE_KINDS]
+    rows = [row for row in rows if kind_of(row) not in mask.STATE_KINDS + mask.STDIN_KINDS]
     joined = ''.join(row['sample'] + '\n' for row in rows)
     want = [expected(row, kind_of(row)) for row in rows]
     got = run(joined, mode='named').split('\n')[:-1]
@@ -507,7 +507,11 @@ def test_every_row_is_linear_on_a_1_mb_line():
     jobs = [(r['id'], line) for r in param_rows() + token_rows()
             for line in _budget_lines(r['sample'])]
     shapes = ['poll user ', 'poll pass ', 'echo a ', "more_set_headers -s 'X-Api-Key: ",
-              '$(', '- name: DB_PASSWORD value: x ', 'user ', '(echo a; ']
+              '$(', '- name: DB_PASSWORD value: x ', 'user ', '(echo a; ',
+              'echo a | ', 'echo a | passwd ', '| sudo ', 'sudo -S x <<a ', "'a | b' ", '"',
+              '$(a | b ', 'echo "$(a | b)" | ', 'ssh h ', '| ssh h x ', 'x | sudo -u ', '{ ',
+              "echo 'a | ", '`a | b` | passwd ', 'passwd <<< a | ', '<<a | passwd ', 'x <<a ',
+              "'a|b'", '<(a) | passwd ', 'if x | passwd; then ', 'echo a | ssh h "sudo -S x"; ']
     jobs += [('shape ' + unit, (unit * (1000000 // len(unit) + 1))[:1000000]) for unit in shapes]
 
     def timed(job):
@@ -548,13 +552,18 @@ def test_here_document_after_a_continuation():
         f'sudo -S apt \\\n  update <<EOF\n{secret_fp("PLANTED_t4")}\nEOF\n')
 
 
-def test_here_document_state_stops_after_200_lines():
-    body = [f'line {n}' for n in range(250)]
-    text = 'sudo -S ls <<EOF\n' + '\n'.join(body) + '\ndb_password = PLANTED_t5\n'
+def test_long_here_document_is_masked_to_its_terminator():
+    """Only the terminator or a marker ends a body; it leaves as one line per 200 lines."""
+    body = [f'line {n}' for n in range(250)] + ['PLANTED_t5 at line 251']
+    text = 'sudo -S ls <<EOF\n' + '\n'.join(body) + '\nEOF\nafter\n'
+    cut = 'sudo -S ls <<EOF\n' + '\n'.join(body) + f'\n@@IM1 {NONCE} done S0\nafter\n'
+    chunks = [secret_fp('\n'.join(body[:200])), secret_fp('\n'.join(body[200:]))]
     for mode in ('named', 'full'):
-        got = run(text, mode=mode).split('\n')
-        assert got[1] == secret_fp('\n'.join(body[:200]))
-        assert got[2:52] == body[200:] and 'PLANTED' not in got[52]
+        assert run(text, mode=mode).split('\n') == ['sudo -S ls <<EOF', *chunks, 'EOF', 'after', '']
+        assert run(cut, mode=mode).split('\n')[1:] == [*chunks, f'@@IM1 {NONCE} done S0',
+                                                       'after', '']
+        once = run(text, mode=mode)
+        assert run(once, mode=mode) == once
 
 
 @pytest.mark.parametrize('text', [
@@ -588,3 +597,99 @@ def test_stdin_consumer_at_the_end_of_a_pipeline():
 def test_pair_labels_use_whole_words(text, masked):
     want = text.replace('PLANTED_t8', secret_fp('PLANTED_t8')) if masked else text
     assert run(text, mode='named') == want
+
+
+# Fix round 4: one stdin rule for consumer pipelines.
+def test_every_stdin_row_masks_its_sample():
+    """Each row masks its sample with the other kinds loaded, and nothing masks without it."""
+    rows = [r for r in param_rows() if r['kind'] in mask.STDIN_KINDS]
+    assert {r['kind'] for r in rows} == set(mask.STDIN_KINDS)
+    for row in rows:
+        others = [r for r in rows if r['kind'] != row['kind']]
+        sample = row['sample'] + '\n'
+        with_row = mask.rules_text(params=others + [row], tokens=[])
+        assert run(sample, mode='named', rules=with_row) == expected(row, 'pos') + '\n', row['id']
+        without = mask.rules_text(params=others, tokens=[])
+        assert run(sample, mode='named', rules=without) == sample, row['id']
+
+
+@pytest.mark.parametrize('line,secrets', [
+    ("printf '%s\\n%s\\n' PLANTED_r1 PLANTED_r1 | passwd bob", ['%s\\n%s\\n', 'PLANTED_r1']),
+    ('printf "%s\\n" PLANTED_r2 PLANTED_r2 | passwd bob', ['%s\\n', 'PLANTED_r2']),
+    ("printf 'pw=%s\\n' PLANTED_r3 | passwd --stdin bob", ['pw=%s\\n', 'PLANTED_r3']),
+    ("printf 'PLANTED_r4\\n' | tr -d '\\r' | /usr/sbin/chpasswd", ['PLANTED_r4\\n']),
+    ('yes PLANTED_r5 | head -2 | passwd', ['PLANTED_r5']),
+    ('echo PLANTED_r6 | /usr/bin/sudo -S ls', ['PLANTED_r6']),
+    ('echo PLANTED_r7 | "sudo" -S ls', ['PLANTED_r7']),
+    ('echo PLANTED_r8 | env LC_ALL=C sudo -S ls', ['PLANTED_r8']),
+    ('echo PLANTED_r9 | command sudo -S ls', ['PLANTED_r9']),
+    ('echo PLANTED_s1 | nice -n 5 nohup passwd bob', ['PLANTED_s1']),
+    ('echo PLANTED_s2 | sudo -u root passwd bob', ['PLANTED_s2']),
+    ('echo PLANTED_s3 | ssh host sudo -S ls', ['PLANTED_s3']),
+    ("echo PLANTED_s4 | ssh host 'sudo -S ls'", ['PLANTED_s4']),
+    ("bash -c 'echo PLANTED_s5 | sudo -S ls'", ['PLANTED_s5']),
+    ('RUN echo PLANTED_s6 | chpasswd', ['PLANTED_s6']),
+    ('0 3 * * * root echo PLANTED_s7 | sudo -S ls', ['PLANTED_s7']),
+    ('{ echo PLANTED_s8; echo PLANTED_s8; } | passwd bob', ['PLANTED_s8']),
+    ('(sleep 1; echo PLANTED_s9) | smbpasswd -s -a bk', ['PLANTED_s9']),
+    ('echo PLANTED_u1 | vault login -', ['PLANTED_u1']),
+    ('echo PLANTED_u2 | gpg --batch --passphrase-fd 0 -c dump.sql', ['PLANTED_u2']),
+    ('cat <<< PLANTED_u3 | passwd --stdin bob', ['PLANTED_u3']),
+    ('/usr/bin/sudo -S ls <<< PLANTED_u4', ['PLANTED_u4']),
+    ('$ sudo -S ls <<< PLANTED_u5', ['PLANTED_u5']),
+    ('x=$(echo PLANTED_u6 | openssl passwd -6 -stdin)', ['PLANTED_u6']),
+    ('echo PLANTED_u7 | sshpass -v ssh -l root host uptime', ['PLANTED_u7']),
+    ('echo "deploy:PLANTED_u8" | chpasswd', ['deploy:PLANTED_u8']),
+    ("chpasswd <<< 'deploy:PLANTED_u9'", ['deploy:PLANTED_u9']),
+    ('echo PLANTED_w1 |& sudo -S ls', ['PLANTED_w1']),
+    ('if echo PLANTED_w2 | sudo -S true; then date; fi', ['PLANTED_w2']),
+    ('echo PLANTED_w3 | sudo sh -c "passwd --stdin bob"', ['PLANTED_w3']),
+    ('echo PLANTED_w4 | (cd /srv && sudo -S ls)', ['PLANTED_w4']),
+    ('sudo -S ls < <(echo PLANTED_w5)', ['PLANTED_w5']),
+    ('echo PLANTED_w6 | while read p; do sudo -S ls; done', ['PLANTED_w6']),
+    ('sudo -p "Password: " -S ls <<< PLANTED_w7', ['PLANTED_w7']),
+    ('echo PLANTED_w8 | tee >(sudo -S ls)', ['PLANTED_w8']),
+    ('ssh host "echo \\"PLANTED_w9\\" | sudo -S ls"', ['\\"PLANTED_w9\\"']),
+    ('[root@web01 ~]# echo PLANTED_y1 | \\sudo -S ls', ['PLANTED_y1']),
+])
+def test_stdin_rule_masks_feeders(line, secrets):
+    want = line
+    for secret in secrets:
+        want = want.replace(secret, secret_fp(secret))
+    for mode in ('named', 'full'):
+        assert run(line + '\n', mode=mode) == want + '\n'
+
+
+@pytest.mark.parametrize('head', [
+    '/usr/bin/sudo -S true <<EOF', '/usr/bin/passwd bob <<EOF', '/usr/bin/mysql -u root <<EOF',
+    "cat <<'EOF' | tee /dev/null | 'passwd' --stdin bob", '"sudo" -S ls <<EOF',
+    'cat <<EOF | tee /dev/null | sudo -S ls', 'sudo -S ls < /dev/null <<EOF',
+    'cat <<EOF | ssh host sudo -S ls', '<<EOF sudo -S ls', 'x=$(sudo -S cat <<EOF',
+    'RUN passwd bob <<EOF', 'cat <<EOF > /tmp/x; passwd --stdin bob < /tmp/x',
+])
+def test_here_documents_open_for_any_consumer(head):
+    text = f'{head}\nPLANTED_v1\nEOF\nafter\n'
+    for mode in ('named', 'full'):
+        assert run(text, mode=mode) == f'{head}\n{secret_fp("PLANTED_v1")}\nEOF\nafter\n'
+
+
+@pytest.mark.parametrize('text', [
+    'echo hello | grep h\n',
+    "printf '%s\\n' a b | sort\n",
+    'cat <<EOF | grep x\nplain body\nEOF\n',
+    'echo passwd | grep sudo\n',
+    "echo \"$PATH\" | tr ':' '\\n' | grep 'mysql'\n",
+    'echo web01 | sudo tee /etc/hostname\n',
+    'ps aux | grep mysql | wc -l\n',
+    'grep -c passwd /etc/group | cat\n',
+    'echo done; passwd bob\n',
+    'echo 3 > /proc/sys/vm/drop_caches && sudo -S true\n',
+])
+def test_stdin_rule_leaves_other_pipelines(text):
+    assert run(text, mode='named') == text
+
+
+def test_stdin_rule_is_idempotent_and_keeps_masks():
+    line = "printf '%s\\n' PLANTED_x1 | ssh host 'sudo -S ls <<< PLANTED_x2'\n"
+    once = run(line, mode='named')
+    assert 'PLANTED' not in once and run(once, mode='named') == once

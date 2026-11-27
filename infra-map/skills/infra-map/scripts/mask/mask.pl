@@ -10,9 +10,17 @@
 #   IM_NO_DIGEST  1: hash with a sha256sum child instead of Digest::SHA
 #
 # Per line, in order: marker lines; key blocks (also base64 runs and an END with no BEGIN);
-# rules in table order; in full mode the random-token rule. A value already of the form
-# SECRET:<12 hex> or REDACTED stays as it is. State across lines: key blocks, continuation
-# lines, YAML block scalars and name/value pairs; marker lines reset it.
+# the stdin rule; rules in table order; in full mode the random-token rule. A value already
+# of the form SECRET:<12 hex> or REDACTED stays as it is. State across lines: key blocks,
+# continuation lines, YAML block scalars, name/value pairs and here-documents; marker lines
+# reset it.
+#
+# The stdin rule reads a logical line as shell: pipelines of commands, groups, and the
+# command lines inside quotes and substitutions. Where a pipeline holds a command that reads
+# a password on stdin (rows of kind consumer), the arguments of the feeders before it (kind
+# feeder) and the here-strings up to it are masked, and the line's here-documents are read as
+# secret bodies. Kind wrapper rows are skipped to reach the command word; after a kind
+# carrier command, such as ssh, a consumer may sit at any word.
 use strict;
 
 binmode STDIN;
@@ -29,21 +37,23 @@ die "mask: bad IM_NONCE\n" unless $NONCE eq '' || $NONCE =~ /\A[0-9a-f]{16}\z/;
 my $PIECE = 3900;
 my $JOIN_MAX = 64;
 
-# Masking rules, plus the state kinds: block (YAML block scalar), pair, value and heredoc
-# (its capture s is the terminator of a here-document whose body is masked).
+# Masking rules, plus the state kinds (block: YAML block scalar; pair and value) and the
+# stdin rule's data (consumer, feeder, wrapper, carrier), matched on a command, not a line.
 # (?m) lets ^ and $ anchor each physical line of a joined continuation.
-my (@RULES, @BLOCK, @PAIR, @VALUE, @HEREDOC);
+my (@RULES, @BLOCK, @PAIR, @VALUE, @CONSUMER, @FEEDER, @WRAPPER, @CARRIER);
+my %LIST = (block => \@BLOCK, pair => \@PAIR, value => \@VALUE, consumer => \@CONSUMER,
+    feeder => \@FEEDER, wrapper => \@WRAPPER, carrier => \@CARRIER);
+my $loaded = 0;
 for my $rule (split /\n/, defined $ENV{IM_RULES} ? $ENV{IM_RULES} : '') {
     next if $rule eq '';
     my ($kind, $id, $re) = split /\t/, $rule, 3;
     die "mask: malformed rule\n" unless defined $re && length $re;
     my $qr = eval { qr/(?am)$re/ };
     die "mask: rule $id does not compile\n" unless $qr;
-    my $list = $kind eq 'block' ? \@BLOCK : $kind eq 'pair' ? \@PAIR
-        : $kind eq 'value' ? \@VALUE : $kind eq 'heredoc' ? \@HEREDOC : \@RULES;
-    push @$list, [$kind eq 'blank', $qr];
+    push @{$LIST{$kind} || \@RULES}, [$kind eq 'blank', $qr];
+    $loaded++;
 }
-die "mask: no rules\n" unless @RULES;
+die "mask: no rules\n" unless $loaded;
 
 my $ID = '[a-z0-9_]+\.[a-z0-9_]+';
 my $MARKER = '\A\@\@IM1 ' . quotemeta($NONCE) . ' (?:stream S[0-9]+ (?:host|container:'
@@ -95,17 +105,18 @@ sub keep_or_fp {
 # A capture that overlaps a SECRET or REDACTED form is left alone: the first mask wins.
 sub apply_rule {
     my ($text, $blank, $re) = @_;
-    my @prot;
-    if (index($text, 'SECRET:') >= 0 || index($text, 'REDACTED') >= 0) {
-        while ($text =~ /$PROT/g) { push @prot, $-[0], $+[0] }
-    }
-    my ($out, $pos, $k) = ('', 0, 0);
+    my ($out, $pos, $k, @prot, $listed) = ('', 0, 0);
     while ($text =~ /$re/g) {
         my $i = 1;
         $i++ while $i < @- && !defined $-[$i];
         next if $i >= @-;
         my ($from, $to) = ($-[$i], $+[$i]);
         next if $from == $to || $from < $pos;
+        # Listed at the rule's first match, on a copy: most rules never match a line.
+        if (!$listed++ && (index($text, 'SECRET:') >= 0 || index($text, 'REDACTED') >= 0)) {
+            my $scan = $text;
+            while ($scan =~ /$PROT/g) { push @prot, $-[0], $+[0] }
+        }
         # Captures move left to right, so one pointer walks the protected spans.
         $k += 2 while $k < @prot && $prot[$k + 1] <= $from;
         next if $k < @prot && $prot[$k] < $to;
@@ -156,6 +167,290 @@ sub randomize {
     });
 }
 
+# The stdin rule. One shell word: bare text, quotes, substitutions; unclosed, it runs on.
+my $WORD = qr/(?:[^\s;&|<>()'"\\`\$]++|\\(?:[\s\S]|\z)|'[^']*+(?:'|\z)
+    |"(?:[^"\\]++|\\(?:[\s\S]|\z))*+(?:"|\z)
+    |\$\((?:[^()]++|\((?:[^()]++|\([^()]*+\))*+\))*+(?:\)|\z)|`[^`]*+(?:`|\z)|\$)++/x;
+# The parts of a word that hold a command line, each with its closing mark.
+my $PART = qr/\G(?:'([^']*+)('?)|"((?:[^"\\]++|\\(?:[\s\S]|\z))*+)("?)
+    |\$\(((?:[^()]++|\((?:[^()]++|\([^()]*+\))*+\))*+)(\)?)|`([^`]*+)(`?)
+    |\\(?:[\s\S]|\z)|[^'"\\`\$]++|\$)/x;
+my $HWORD = qr/(?:[^\s;&|<>()'"\\]++|\\.|'[^']*+'|"(?:[^"\\]++|\\.)*+")++/;
+my $NEST_MAX = 3;      # levels of quoting read as command lines
+my $GROUP_MAX = 40;    # levels of ( ) and { } kept as groups
+my $TRY_MAX = 24;      # words tried as a command after a carrier or a line prefix
+our ($T, $OFF, $DEPTH, $OPEN);    # the text being read, its offset, depth, and see scan_text
+my (@SPANS, @HQ);      # spans to mask; here-documents to read as [offset, terminator, tabs]
+
+# The shell's terminator: the word with its quotes and backslashes removed.
+sub unquote {
+    my ($w) = @_;
+    my $out = '';
+    while ($w =~ /\G(?:'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)|([^'"\\]))/gs) {
+        if (defined $1) { $out .= $1 }
+        elsif (defined $2) { (my $d = $2) =~ s/\\(.)/$1/gs; $out .= $d }
+        else { $out .= defined $3 ? $3 : $4 }
+    }
+    return $out;
+}
+
+# Tokens [type, from, to, ..]: W word (then: holds | or <<), P pipe, S separator, O and C
+# group, R redirect, HS here-string, H here-document (then its terminator and tab flag).
+sub lex {
+    my (@k, $redir);
+    my $len = length $T;
+    pos($T) = 0;
+    while (1) {
+        $T =~ /\G(?:[ \t\r]++|\\\r?\n)++/gc;
+        my $from = pos($T) || 0;
+        last if $from >= $len;
+        if ($T =~ /\G$WORD/gc) {
+            my $to = pos($T);
+            my $w = substr($T, $from, $to - $from);
+            # Digits before a redirection are its descriptor, not a word.
+            if ($w =~ /[^0-9]/ || substr($T, $to, 1) !~ /[<>]/) {
+                my $type = $w eq '{' ? 'O' : $w eq '}' ? 'C' : 'W';
+                push @k, [$type, $from, $to, index($w, '|') >= 0 || index($w, '<<') >= 0];
+                next;
+            }
+        }
+        # Operators are read from a 3 character window: a regex with a literal after \G[0-9]*
+        # on the line itself would search the whole line at every token.
+        my $at = pos($T);
+        my $op = substr($T, $at, 3);
+        my ($type, $to) = ('', $at + 1);
+        if ($op eq '<<<') {
+            ($type, $to, $redir) = ('HS', $at + 3, 1);
+        } elsif ($op =~ /\A<</ && $T =~ /\G<<-?[ \t]*+$HWORD/gc) {
+            $to = pos($T);
+            substr($T, $at, $to - $at) =~ /\A<<(-?)[ \t]*(.*)/s;
+            push @k, ['H', $from, $to, unquote($2), $1 eq '-' ? 1 : 0];
+            $redir = 1;
+            next;
+        } elsif ($op =~ /\A(?:>>|>&|<&|<>|>\||[<>]|&>>?)/) {
+            ($type, $to) = ('R', $at + $+[0]);
+        } elsif ($op =~ /\A(?:\|\||&&|;;|[;&\n])/) {
+            ($type, $to) = ('S', $at + $+[0]);
+        } elsif ($op =~ /\A\|&?/) {
+            ($type, $to) = ('P', $at + $+[0]);
+        } elsif ($op =~ /\A[()]/) {
+            $type = $op =~ /\A\(/ ? 'O' : 'C';
+        }
+        push @k, [$type, $from, $to] if $type;
+        pos($T) = $to;
+    }
+    return (\@k, $redir);
+}
+
+# A list of pipelines of commands {w: words, hs: here-string words, sub: groups, psub:
+# process substitutions, end}.
+sub parse {
+    my ($k, $i, $depth, $inside) = @_;
+    my (@list, @pipe);
+    my ($cmd, $want) = ({w => [], hs => []}, '');
+    while ($$i < @$k) {
+        my $t = $k->[$$i++];
+        my $type = $t->[0];
+        last if $type eq 'C';
+        # A compound command (if, while, for, case) is a group up to its closing word.
+        if ($type eq 'W' && !$want && !@{$cmd->{w}} && $t->[2] - $t->[1] < 7) {
+            my $word = word_text($t);
+            last if $word =~ /\A(?:fi|done|esac)\z/;
+            my $opens = $word =~ /\A(?:if|while|until|for|case|select)\z/;
+            if ($opens && !$inside && $depth < $GROUP_MAX) {
+                $$i--;
+                push @{$cmd->{sub}}, parse($k, $i, $depth + 1, 1);
+                $cmd->{end} = $k->[$$i - 1][2];
+                next;
+            }
+        }
+        $inside = 0;
+        if ($type eq 'P' || $type eq 'S') {
+            push @pipe, $cmd;
+            ($cmd, $want) = ({w => [], hs => []}, '');
+            if ($type eq 'S') { push @list, [@pipe]; @pipe = () }
+            next;
+        }
+        if ($type eq 'W') {
+            push @{$cmd->{$want ? 'hs' : 'w'}}, $t if $want ne 'R';
+            $want = '';
+        } elsif ($type eq 'O') {
+            # After a redirect operator the group is a process substitution.
+            my $slot = $want eq 'R' ? 'psub' : 'sub';
+            push @{$cmd->{$slot}}, parse($k, $i, $depth + 1) if $depth < $GROUP_MAX;
+            $want = '';
+        } elsif ($type ne 'H') {
+            $want = $type;
+        }
+        $cmd->{end} = $k->[$$i - 1][2];
+    }
+    push @pipe, $cmd;
+    push @list, [@pipe];
+    return \@list;
+}
+
+sub word_text {
+    my ($k) = @_;
+    return substr($T, $k->[1], $k->[2] - $k->[1]);
+}
+
+# The command as the rows see it: the word without quotes (and without its folders when it
+# is the command word or sits in a bin folder), then the rest of the command.
+sub norm {
+    my ($c, $k, $strict) = @_;
+    my $base = word_text($k);
+    $base =~ tr/'"\\//d;
+    $base =~ s{\A.*/}{}s if $strict || $base =~ m{bin/[^/]*\z};
+    my $rest = substr($T, $k->[2], $c->{end} - $k->[2]);
+    $rest =~ s/\\\r?\n/ /g;
+    return ($base . $rest, length $base);
+}
+
+# The end of the first match of a list of rows, else 0.
+sub hit {
+    my ($rows, $text) = @_;
+    for my $r (@$rows) { return $+[0] || 1 if $text =~ $r->[1] }
+    return 0;
+}
+
+# The quoted and substituted parts of a word, read as command lines: true if one holds a
+# consumer. Here-document bodies follow a substitution or a quote left open.
+sub nested {
+    my ($k) = @_;
+    return $k->[4] if defined $k->[4];
+    $k->[4] = 0;
+    return 0 if $DEPTH >= $NEST_MAX;
+    my $w = word_text($k);
+    my @in;
+    while ($w =~ /$PART/g) {
+        for my $g (1, 3, 5, 7) {
+            next unless defined $-[$g] && $+[$g] > $-[$g];
+            push @in, [$-[$g], $+[$g], $OPEN && ($g >= 5 || $+[$g + 1] == $-[$g + 1])];
+        }
+    }
+    for my $p (@in) {
+        my ($from, $to, $open) = @$p;
+        my $at = $OFF + $k->[1] + $from;
+        $k->[4] = 1 if scan_text(substr($w, $from, $to - $from), $at, $DEPTH + 1, $open);
+    }
+    return $k->[4];
+}
+
+# True when the command reads a password on stdin. Leading assignments and wrappers are
+# skipped; after a carrier, or when $loose (a line prefix may hide the command), later
+# words are tried too.
+sub consumer {
+    my ($c, $loose) = @_;
+    my $w = $c->{w};
+    my ($i, $carrier) = (0, 0);
+    $i++ while $i < @$w && substr($T, $w->[$i][1], 80) =~ /\A\w+\+?=/;
+    for (1 .. 8) {
+        last if $i >= @$w;
+        my ($n, $base) = norm($c, $w->[$i], 1);
+        return 1 if hit(\@CONSUMER, $n);
+        $carrier = hit(\@CARRIER, $n) and last;
+        my $len = hit(\@WRAPPER, $n) or last;
+        my $at = $w->[$i][2] + $len - $base;
+        $i++;
+        $i++ while $i < @$w && $w->[$i][1] < $at;
+    }
+    return 0 unless $carrier || $loose;
+    my $j = $loose ? 1 : $i + 1;
+    my $stop = $j + $TRY_MAX;
+    for (; $j < @$w && $j < $stop; $j++) {
+        my $k = $w->[$j];
+        return 1 if hit(\@CONSUMER, (norm($c, $k, 0))[0]);
+        return 1 if $carrier && word_text($k) =~ /['"`]|\$\(/ && nested($k);
+    }
+    return 0;
+}
+
+# The span of a word to mask: inside the quotes when the whole word is one quoted string.
+sub span {
+    my ($k) = @_;
+    my ($from, $to) = ($OFF + $k->[1], $OFF + $k->[2]);
+    my $w = word_text($k);
+    ($from, $to) = ($from + 1, $to - 1)
+        if $w =~ /\A'[^']*+'\z/ || $w =~ /\A"(?:[^"\\]++|\\[\s\S])*+"\z/;
+    return [$from, $to];
+}
+
+# Mask what a command sends to a consumer: its here-strings, its process substitutions
+# and, when $args (it stands before the consumer), every word after a feeder word.
+sub feed {
+    my ($c, $args) = @_;
+    push @SPANS, map { span($_) } @{$c->{hs}};
+    my $w = $c->{w};
+    for my $i ($args ? 0 .. $#$w : ()) {
+        my $base = word_text($w->[$i]);
+        $base =~ tr/'"\\//d;
+        $base =~ s{\A.*/}{}s;
+        next unless hit(\@FEEDER, $base);
+        push @SPANS, map { span($_) } @$w[$i + 1 .. $#$w];
+        last;
+    }
+    for my $list (@{$c->{psub} || []}, $args ? @{$c->{sub} || []} : ()) {
+        for my $pipe (@$list) { feed($_, 1) for @$pipe }
+    }
+}
+
+# Find the consumers of each pipeline and mask what feeds the last one; true if any.
+sub scan_list {
+    my ($list, $first) = @_;
+    my $found = 0;
+    for my $pipe (@$list) {
+        my $last = -1;
+        for my $n (0 .. $#$pipe) {
+            my $c = $pipe->[$n];
+            my $is = 0;
+            for my $k (@{$c->{w}}) { nested($k) if $k->[3] }
+            for my $sub (@{$c->{sub} || []}, @{$c->{psub} || []}) {
+                $is = 1 if scan_list($sub, $first);
+            }
+            next unless @{$c->{w}} || $is;
+            $is ||= consumer($c, $$first);
+            $$first = 0;
+            $last = $n if $is;
+        }
+        next if $last < 0;
+        $found = 1;
+        feed($pipe->[$_], $_ < $last) for 0 .. $last;
+    }
+    return $found;
+}
+
+# Read a text as a command line. $open: its here-documents have bodies on the next lines.
+sub scan_text {
+    my ($text, $off, $depth, $open) = @_;
+    local ($T, $OFF, $DEPTH, $OPEN) = ($text, $off, $depth, $open);
+    my ($k, $redir) = lex();
+    # A line prefix (a prompt, cron fields) may hide a command that takes a redirection.
+    my ($i, $found, $first) = (0, 0, $redir ? 1 : 0);
+    while ($i < @$k) { $found = 1 if scan_list(parse($k, \$i, 0), \$first) }
+    if ($found && $open && $redir) {
+        push @HQ, map { [$off + $_->[1], $_->[3], $_->[4]] } grep { $_->[0] eq 'H' } @$k;
+    }
+    return $found;
+}
+
+sub stdin_rule {
+    my ($text) = @_;
+    @SPANS = ();
+    @HQ = ();
+    return $text unless @CONSUMER;
+    return $text if index($text, '|') < 0 && index($text, '<<') < 0 && index($text, '<(') < 0;
+    scan_text($text, 0, 0, 1);
+    my ($out, $pos) = ('', 0);
+    # A span inside another, from a nested command line, is dropped: the outer one wins.
+    for my $s (sort { $a->[0] <=> $b->[0] || $b->[1] <=> $a->[1] } @SPANS) {
+        my ($from, $to) = @$s;
+        next if $from < $pos || $from == $to;
+        $out .= substr($text, $pos, $from - $pos) . keep_or_fp(substr($text, $from, $to - $from));
+        $pos = $to;
+    }
+    return $out . substr($text, $pos);
+}
+
 sub mask_text {
     my ($text) = @_;
     $text =~ s/$BEGIN([\s\S]*?)$END/keep_or_fp($1)/ge;
@@ -164,6 +459,7 @@ sub mask_text {
         my ($t, $b) = ($1, $2);
         "<$t>" . keep_or_fp($b) . "</$t>"
     }ge;
+    $text = stdin_rule($text);
     $text = apply_rule($text, @$_) for @RULES;
     $text = randomize($text) if $MODE eq 'full';
     return $text;
@@ -190,8 +486,7 @@ my $armor = 0;   # inside a public PEM block such as a certificate
 my $yaml;        # a YAML block scalar being read, after a credential key
 my $pair = 0;    # lines left in which value rows apply, after a credential name line
 my $heredoc;     # here-document bodies being read: {queue => [[term, tabs]], body}
-my $HDOC_MAX = 200;    # lines; a false start, such as a << shift, cannot hide a probe
-my $HDOC = qr/(?<!<)<<(?!<)(-?)[ \t]*((?:[^\s;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)/;
+my $HDOC_MAX = 200;    # body lines masked as one SECRET line; bounds the memory held
 
 # Key body lines: 64 to 76 base64 characters, not all hex; a short line may end the body.
 my $LONG = qr{\A(?=[^\r]*[g-zG-Z+/])[A-Za-z0-9+/]{64,76}={0,2}\r?\z};
@@ -218,37 +513,21 @@ sub flush_pend {
         $raw =~ /\A([ \t]*)/;
         $yaml = {indent => length $1, body => []};
     }
-    for my $r (@HEREDOC) {
-        next unless $raw =~ $r->[1];
-        my $i = 1;
-        $i++ while $i < @- && !defined $-[$i];
-        # Every here-document from the matched one on: bodies follow in that order.
-        my $rest = substr($raw, rindex($raw, '<<', $-[$i]));
-        my @queue;
-        while ($rest =~ /$HDOC/g) { push @queue, [unquote($2), $1 eq '-' ? 1 : 0] }
-        $heredoc = {queue => \@queue, body => []} if @queue;
-        last;
-    }
+    # The stdin rule found a consumer: the line's here-document bodies follow, in order.
+    my @queue = map { [@$_[1, 2]] } sort { $a->[0] <=> $b->[0] } @HQ;
+    $heredoc = {queue => \@queue, body => []} if @queue;
 }
 
-# The shell's terminator: the word with its quotes and backslashes removed.
-sub unquote {
-    my ($w) = @_;
-    my $out = '';
-    while ($w =~ /\G(?:'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)|([^'"\\]))/gs) {
-        if (defined $1) { $out .= $1 }
-        elsif (defined $2) { (my $d = $2) =~ s/\\(.)/$1/gs; $out .= $d }
-        else { $out .= defined $3 ? $3 : $4 }
-    }
-    return $out;
-}
-
-# A here-document body becomes one SECRET line; the terminator line passes.
+# The held body lines become one SECRET line; lines that are all masked already pass.
 sub flush_heredoc_body {
     my @b = @{$heredoc->{body}};
     $heredoc->{body} = [];
     return unless @b;
-    out_line(@b == 1 && $b[0] =~ /\A(?:$PROT)\z/ ? $b[0] : fp(join "\n", @b), 1);
+    if (grep { $_ !~ /\A(?:$PROT)\z/ } @b) {
+        out_line(fp(join "\n", @b), 1);
+    } else {
+        out_line($_, 1) for @b;
+    }
 }
 
 sub close_heredoc {
@@ -257,7 +536,8 @@ sub close_heredoc {
     $heredoc = undef;
 }
 
-# Body lines up to each terminator in turn; after HDOC_MAX lines the state ends.
+# Body lines up to each terminator in turn. Only a terminator or a marker ends the state:
+# a stop after N lines would let the rest of a long body, such as an SQL script, leave.
 sub heredoc_line {
     my ($line, $nl) = @_;
     my ($term, $tabs) = @{$heredoc->{queue}[0]};
@@ -270,11 +550,8 @@ sub heredoc_line {
         $heredoc = undef unless @{$heredoc->{queue}};
         return 1;
     }
-    if (@{$heredoc->{body}} >= $HDOC_MAX) {
-        close_heredoc();
-        return 0;
-    }
     push @{$heredoc->{body}}, no_cr($line);
+    flush_heredoc_body() if @{$heredoc->{body}} >= $HDOC_MAX;
     return 1;
 }
 

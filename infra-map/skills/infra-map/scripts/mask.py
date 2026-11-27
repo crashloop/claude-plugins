@@ -18,9 +18,10 @@ FILTER = MASK_DIR / 'mask.pl'
 PARAM_COLUMNS = ('id', 'kind', 'regex', 'sample', 'expect')
 TOKEN_COLUMNS = ('id', 'regex', 'sample', 'expect')
 PARAM_KINDS = ('flag', 'pos', 'env', 'header', 'url', 'config', 'blank')
-# State kinds: `block` opens a YAML block scalar, `pair` arms `value` rows for 3 lines,
-# `heredoc` captures the terminator of a here-document whose body is masked.
-STATE_KINDS = ('block', 'pair', 'value', 'heredoc')
+# State kinds: `block` opens a YAML block scalar, `pair` arms `value` rows for 3 lines.
+STATE_KINDS = ('block', 'pair', 'value')
+# The stdin rule's data: commands that read a password on stdin, and what surrounds them.
+STDIN_KINDS = ('consumer', 'feeder', 'wrapper', 'carrier')
 MODES = ('full', 'named')
 MAX_BYTES = 100000
 ID = re.compile(r'^[a-z0-9][a-z0-9-]*\Z')
@@ -136,7 +137,7 @@ def capture_groups(regex):
 def _check(rid, kind, regex):
     if not ID.match(rid):
         raise ValueError(f'bad rule id {rid!r}')
-    if kind not in PARAM_KINDS + STATE_KINDS + ('token',):
+    if kind not in PARAM_KINDS + STATE_KINDS + STDIN_KINDS + ('token',):
         raise ValueError(f'{rid}: unknown kind {kind!r}')
     if '\t' in regex or '\n' in regex:
         raise ValueError(f'{rid}: tab or newline in regex')

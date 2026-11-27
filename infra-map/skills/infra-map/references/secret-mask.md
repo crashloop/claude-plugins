@@ -7,7 +7,9 @@ filter holds only these rules of its own:
 - key material without its `BEGIN` line: two or more base64 lines of 64 to 76 characters,
   and everything held before an `-----END ... PRIVATE KEY-----` with no `BEGIN`;
 - in `full` mode, the random-token rule: 32 or more hex digits, or 24 or more base64-like
-  characters with a digit, a letter and entropy of at least 4.0 bits.
+  characters with a digit, a letter and entropy of at least 4.0 bits;
+- the stdin rule's reader: it splits a logical line into pipelines, commands and groups, as
+  a shell does. Which commands matter is table data (see "The stdin rule").
 
 Everything else comes from two tables in `scripts/mask/`:
 
@@ -26,11 +28,47 @@ Three kinds hold state across lines, and a marker line resets them:
 | `block` | A YAML block scalar opens: the following lines that are blank or more indented than this line become one `SECRET:` line. |
 | `pair` | A name line holding a credential word: for the next 3 lines, `value` rows mask. |
 | `value` | Masks only inside a `pair` window. |
-| `heredoc` | Its match opens the here-documents of the line, from the one at capture `s` on, when a password reader (`sudo -S`, `passwd`, `mysql` and others) is the command. Every POSIX terminator form works (`<<W`, `<<-W`, `<<'W'`, `<<"W"`, `<<\W`, `<<W"X"`); bodies follow in order, each becomes one `SECRET:` line, and the state stops after 200 lines. |
 
 Their `sample` is a line the row leaves unchanged and `expect` repeats it; their tests are
-`test_yaml_block_scalars` and `test_name_value_pairs_across_lines`. Put them last in the
-table.
+`test_yaml_block_scalars` and `test_name_value_pairs_across_lines`. Put them after the
+masking rows.
+
+## The stdin rule
+
+A password fed to a command on stdin has no flag to anchor a regex on, so one rule covers
+every shape. It reads each logical line as shell: pipelines split at `|`, commands at `;`,
+`&&`, `||` and `&`, groups in `( )`, `{ }` and `if`/`while`/`for` up to their closing word,
+and the command lines inside quotes, `$( )` and backquotes, three levels deep. Four kinds
+of rows, last in `params.tsv`, tell it what the commands are:
+
+| Kind | Its regex matches, from `\A` | Effect |
+|---|---|---|
+| `consumer` | a command that reads a password on stdin: the command word without quotes and folders, then the rest of the command | see below |
+| `feeder` | a command word alone (`echo`, `printf`, `print`, `yes`) | its arguments reach stdin |
+| `wrapper` | a command prefix with its options (`sudo -u root`, `env A=b`, `nice -n 5`, `then`) | the whole match is skipped to reach the command word |
+| `carrier` | a command that runs another elsewhere (`ssh`, `sh -c`, `docker exec`) | a consumer may sit at any of its next 24 words, or inside a quoted one |
+
+In a pipeline that holds a consumer:
+
+- every argument word after a feeder word is masked, in each command before the consumer
+  (the `printf` format too). The feeder word may follow a prefix, such as cron fields or
+  `RUN`. Commands that are not feeders (`head`, `tr`, `tee`, `cat`) pass stdin on;
+- every here-string (`<<< word`) up to the consumer is masked, and the feeders inside a
+  process substitution `<( )` of those commands;
+- the line's here-documents are read as secret: each body becomes one `SECRET:` line, in
+  order, for every terminator form (`<<W`, `<<-W`, `<<'W'`, `<<"W"`, `<<\W`, `<<W"X"`). A
+  body ends only at its terminator or at a marker line; a long one leaves as one `SECRET:`
+  line per 200 lines. So a `<<` that is not a here-document, on a line that holds a
+  consumer, hides the rest of that probe's output: it never leaks, but it costs detail.
+
+A fully quoted word is masked inside its quotes. When the line holds a here-string or a
+here-document, the first command's next 24 words are also tried as the command word, so a
+prompt or cron fields before `sudo -S` do not hide it.
+
+A row's `sample` is one line the row is needed for, and `expect` marks the masked word with
+`§`: `test_every_stdin_row_masks_its_sample` checks that the sample is masked with the row
+and untouched without it. To cover a new password reader, add a `consumer` row; to see
+through a new prefix command, add a `wrapper` row (name its options that take an argument).
 
 ## Write the row
 

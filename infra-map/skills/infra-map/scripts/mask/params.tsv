@@ -2,8 +2,16 @@
 # Columns, tab-separated: id kind regex sample expect. Rows run in order; a value that an
 # earlier row masked is never masked again. Regex cells may pass 100 characters.
 # kind: flag pos env header url config, or blank (the capture becomes REDACTED).
-# State kinds, last in the table: block (YAML block scalar), pair and value (name/value
-# pairs across lines), heredoc (the capture is the terminator; the body is masked).
+# State kinds, after the masking rows: block (YAML block scalar), pair and value (name/value
+# pairs across lines).
+# The stdin rule's data, last in the table. Each regex is matched with \A on one command:
+# its command word without quotes and folders, then the rest of the command. The capture s
+# is the command name.
+#   consumer: the command reads a password on stdin. In its pipeline the arguments of the
+#     feeders before it and the here-strings are masked, and here-document bodies are secret.
+#   feeder: a command word whose arguments reach stdin (matched on the word alone).
+#   wrapper: the whole match is skipped to reach the command word (sudo -u root, env A=b).
+#   carrier: runs a command elsewhere (ssh, sh -c): a consumer may sit at any later word.
 # regex: Perl, the secret inside the named capture s, no other capturing group.
 # Macros: {V} one shell word, s inside the quotes; {A} the rest of the logical line, up
 # to the next occurrence of the command (the text from the first \b to {A}); {P} before a
@@ -91,13 +99,7 @@ flag-word-password	flag	(?<=[\s'"])-(?:password|passwd|pass|pw|pwd|secret|token|
 flag-long-password	flag	(?<=[\s'"])--(?!no-)(?=[\w-]*(?:pass|secret|token|api-?key|private-key|credential))(?![\w-]*(?:file|stdin|fd|env|path|dir|cmd|command|helper|prompt|length|policy|auth-user-pass))[\w-]+(?:=|\s+(?!-)){V}	restic-wrapper --repo-password PLANTED_48 --verbose	restic-wrapper --repo-password § --verbose
 pos-htpasswd-b	pos	\bhtpasswd\s+(?:-[A-Za-z]+\s+)*-(?![A-Za-z]*n)(?=[A-Za-z]*b)[A-Za-z]+\s+(?:-[A-Za-z]+\s+)*(?:'[^']*'|"[^"]*"|\S+)\s+(?:'[^']*'|"[^"]*"|\S+)\s+{V}	htpasswd -b /etc/nginx/.htpasswd admin PLANTED_49	htpasswd -b /etc/nginx/.htpasswd admin §
 pos-rabbitmqctl	pos	\brabbitmqctl\b{A}\s(?:add_user|change_password)\s+(?:'[^']*'|"[^"]*"|\S+)\s+{V}	rabbitmqctl add_user monitor PLANTED_50	rabbitmqctl add_user monitor §
-pos-chpasswd-echo	pos	\b(?:echo|printf)\s+(?:-[neE]+\s+)?['"]?[\w.-]+:(?<s>[^\s:'"]+)['"]?\s*\|\s*(?:sudo\s+)?chpasswd\b	echo "deploy:PLANTED_51" | chpasswd	echo "deploy:§" | chpasswd
-pos-chpasswd-here	pos	\bchpasswd\b{A}<<<\s*['"]?[\w.-]+:(?<s>[^\s'"]+)	chpasswd <<< 'deploy:PLANTED_52'	chpasswd <<< 'deploy:§'
-pos-passwd-stdin	pos	\b(?:echo|printf|yes)\s+(?:-[neE]+\s+)?(?:(?:'%s\\n'|"%s\\n"|'%s'|"%s")\s+)?{V}\s*\|(?:[^|;&\n]*+\|){0,4}?\s*(?:sudo\s+(?=\S*passwd))?(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sshpass\b(?![^|;&]*\s-[pfde])|htpasswd\b[^|;&]*?\s-\w*i\b|mkpasswd\b[^|;&]*?\s(?:-\w*s\b|--stdin\b)|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--?(?:password-stdin|passphrase-fd|stdin)\b)	echo PLANTED_53 | sudo -S apt-get update	echo § | sudo -S apt-get update
-pos-stdin-subshell	pos	\(\s*(?:echo|printf|yes)\s+(?:-[neE]+\s+)?{V}(?=(?>[^()|]*)\)\s*\|\s*(?:sudo\s+)?(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sshpass\b(?![^|;&]*\s-[pfde])|htpasswd\b[^|;&]*?\s-\w*i\b|mkpasswd\b[^|;&]*?\s(?:-\w*s\b|--stdin\b)|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--?(?:password-stdin|passphrase-fd|stdin)\b))	(echo PLANTED_86; sleep 1) | smbpasswd -s -a bk	(echo §; sleep 1) | smbpasswd -s -a bk
-pos-stdin-subshell-last	pos	;\s*(?:echo|printf)\s+(?:-[neE]+\s+)?{V}(?=\s*\)\s*\|\s*(?:sudo\s+)?(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sshpass\b(?![^|;&]*\s-[pfde])|htpasswd\b[^|;&]*?\s-\w*i\b|mkpasswd\b[^|;&]*?\s(?:-\w*s\b|--stdin\b)|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--?(?:password-stdin|passphrase-fd|stdin)\b))	(sleep 1; echo PLANTED_92) | smbpasswd -s -a bk	(sleep 1; echo §) | smbpasswd -s -a bk
 pos-echo-to-secret-file	pos	\b(?:echo|printf)\s+(?:-[neE]+\s+)?{V}\s*>>?\s*\S*(?i:auth|pass|secret|cred|token|key)	printf "vpnuser\nPLANTED_87\n" > /etc/openvpn/auth.txt	printf "§" > /etc/openvpn/auth.txt
-pos-passwd-here	pos	^(?>[^<\n]*?(?:\b(?:passwd|chpasswd|smbpasswd|cryptsetup|kinit|vncpasswd|sshpass|mkpasswd)\b|\bhtpasswd\b[^<\n]*?\s-\w*i\b|\bsudo\b[^<\n]*?\s-\w*S\b|\s--?(?:password-stdin|passphrase-fd|stdin)\b))[^<\n]*+<<<\s*{V}	sudo -S systemctl restart nginx <<< PLANTED_54	sudo -S systemctl restart nginx <<< §
 pos-useradd-p	pos	\buser(?:add|mod)\b{A}\s(?:-p|--password)(?:=|\s+){V}	useradd -m -p '$6$PLANTED_55$hash' deploy	useradd -m -p '§' deploy
 pos-cli-set	pos	\b(?:aws\s+configure\s+set|rclone\s+config\s+(?:create|update)|git\s+config|(?:npm|yarn|pnpm|pip)\s+config\s+set)\b{A}\s[\w.:-]*{K}[\w.:-]*(?:\s+|=)(?!-){V}	aws configure set aws_secret_access_key PLANTED_65	aws configure set aws_secret_access_key §
 pos-sql-identified	pos	(?i)(?<![A-Za-z_])IDENTIFIED(?:\s|\\040)+(?:WITH(?:\s|\\040)+[\w\'"]+(?:\s|\\040)+)?(?:BY|AS)(?:\s|\\040)+(?:PASSWORD(?:\s|\\040)+)?(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")	CREATE USER 'app'@'%' IDENTIFIED BY 'PLANTED_56';	CREATE USER 'app'@'%' IDENTIFIED BY '§';
@@ -116,7 +118,25 @@ pair-json-name	pair	"(?i:name|key)"\s*:\s*"(?<s>{N})"\s*,?\s*$	      "name": "DB
 pair-yaml-name	pair	^\s*(?:-\s+)?(?i:name|key)\s*:\s*["']?(?<s>{N})["']?\s*$	  - name: DB_PASSWORD	  - name: DB_PASSWORD
 pair-xml-name	pair	<name>\s*(?<s>{N})\s*</name>\s*$	  <name>fs.s3a.secret.key</name>	  <name>fs.s3a.secret.key</name>
 pair-plist-key	pair	<key>\s*(?<s>{N})\s*</key>\s*$	  <key>SMTPPassword</key>	  <key>SMTPPassword</key>
-heredoc-command	heredoc	^(?>(?:[^<'"\n]|'[^'\n]*'|"[^"\n]*"|(?<=\\)\n)*?(?:(?<![\w./-])sudo\b(?:[^<'"\n]|'[^'\n]*'|"[^"\n]*"|(?<=\\)\n)*?\s-\w*S\b|(?<![\w./-])(?:passwd|chpasswd|htpasswd|mkpasswd|smbpasswd|sshpass|mysql\w*|mariadb\w*|openssl\s+passwd)(?![\w./>-])))(?:[^<'"\n]|'[^'\n]*'|"[^"\n]*"|(?<=\\)\n)*+(?:(?<=\s)\d)?(?<!<)<<(?!<)-?[ \t]*(?<s>(?:[^\s;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)	sudo -S apt-get update <<EOF	sudo -S apt-get update <<EOF
-heredoc-piped	heredoc	^(?:[^<'"\n]|<(?!<)|'[^'\n]*'|"[^"\n]*"|(?<=\\)\n)*?(?:(?<=\s)\d)?(?<!<)<<(?!<)-?[ \t]*(?<s>(?:[^\s;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)(?=[^|\n]*+\|\s*(?:sudo\s+)?(?:(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sshpass\b(?![^|;&]*\s-[pfde])|htpasswd\b[^|;&]*?\s-\w*i\b|mkpasswd\b[^|;&]*?\s(?:-\w*s\b|--stdin\b)|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--?(?:password-stdin|passphrase-fd|stdin)\b)|(?:sudo\b[^<\n|]*?\s-\w*S\b|passwd\b|chpasswd\b|htpasswd\b|mkpasswd\b|openssl\s+passwd\b|smbpasswd\b|sshpass\b|mysql\w*\b|mariadb\w*\b)))	cat <<'EOF' | passwd --stdin bob	cat <<'EOF' | passwd --stdin bob
 block-yaml	block	^[ \t]*(?:-[ \t]+)?["']?[\w.-]*{K}[\w.-]*["']?[ \t]*:[ \t]*(?:!vault[ \t]*)?(?<s>[|>][0-9+-]*)[ \t]*(?:#.*)?$	ssl_key: |	ssl_key: |
 block-vault	block	^[ \t]*(?:-[ \t]+)?[\w."'-]+[ \t]*:[ \t]*(?<s>!vault[ \t]*\|[0-9+-]*)[ \t]*$	db_host: !vault |	db_host: !vault |
+consumer-passwd	consumer	\A(?<s>passwd|chpasswd|smbpasswd|ldappasswd|kpasswd|vncpasswd|mkpasswd|cryptsetup|kinit|su)(?=[\s<>]|\z)	echo PLANTED_701 | passwd bob	echo § | passwd bob
+consumer-sudo	consumer	\A(?<s>sudo)(?:\s++(?!-(?=[A-Za-z]++(?:[\s<>]|\z))[A-RT-Za-z]*+S|--stdin(?:[\s<>]|\z))(?:-[A-Za-z]*[ugUhpCDRTr]\s++(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|--(?:user|group|host|prompt|chdir|role|type|close-from|other-user)(?:=|\s++)(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|-\S++|\w+=(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++))*+\s++(?:-(?=[A-Za-z]++(?:[\s<>]|\z))[A-RT-Za-z]*+S|--stdin(?=[\s<>]|\z))	echo PLANTED_702 | sudo -u root -S true	echo § | sudo -u root -S true
+consumer-htpasswd	consumer	\A(?<s>htpasswd)(?:\s++(?!-[A-Za-hj-z]*+i)-\S++)*+\s++-[A-Za-hj-z]*+i	echo PLANTED_703 | htpasswd -i /etc/nginx/.htpasswd admin	echo § | htpasswd -i /etc/nginx/.htpasswd admin
+consumer-sshpass	consumer	\A(?<s>sshpass)(?:\s++-(?:[dP]\s*+(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|[ehvV]++(?=\s)))*+(?!\s++-[pf])(?=[\s<>]|\z)	echo PLANTED_704 | sshpass ssh -p 2222 host uptime	echo § | sshpass ssh -p 2222 host uptime
+consumer-db	consumer	\A(?<s>mysql|mariadb|psql)(?=[\s<]|\z)	echo PLANTED_705 | mysql -u root -p	echo § | mysql -u root -p
+consumer-vault	consumer	\A(?<s>vault)\s++login\s[\s\S]*?(?<=\s)(?:\w++=)?-(?=[\s<>]|\z)	echo PLANTED_706 | vault login -	echo § | vault login -
+consumer-openssl-pass	consumer	\A(?<s>openssl)\s[\s\S]*?(?<=\s)-(?:pass|passin|passout|kpass)\s++stdin(?=[\s<>]|\z)	echo PLANTED_707 | openssl enc -aes-256-cbc -pass stdin -in a -out b	echo § | openssl enc -aes-256-cbc -pass stdin -in a -out b
+consumer-flag-stdin	consumer	\A(?<s>[^\s<>]++)\s[\s\S]*?(?<=\s)--?(?:pass(?:word|phrase)?-)?stdin(?![\w-])	echo PLANTED_708 | docker login -u ci --password-stdin r.example	echo § | docker login -u ci --password-stdin r.example
+consumer-flag-fd	consumer	\A(?<s>[^\s<>]++)\s[\s\S]*?(?<=\s)--pass(?:word|phrase)?-fd(?![\w-])	echo PLANTED_719 | gpg --batch --passphrase-fd 0 -c dump.sql	echo § | gpg --batch --passphrase-fd 0 -c dump.sql
+consumer-flag-token	consumer	\A(?<s>[^\s<>]++)\s[\s\S]*?(?<=\s)--with-token(?![\w-])	echo PLANTED_720 | gh auth login --with-token	echo § | gh auth login --with-token
+feeder-words	feeder	\A(?<s>echo|printf|print|yes)\z	yes PLANTED_709 | passwd bob	yes § | passwd bob
+wrapper-sudo	wrapper	\A(?<s>sudo|doas)(?:\s++(?:-[A-Za-z]*[ugUhpCDRTr]\s++(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|--(?:user|group|host|prompt|chdir|role|type|close-from|other-user)(?:=|\s++)(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|-\S++|\w+=(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++))*+\s+	echo PLANTED_710 | sudo -u root passwd bob	echo § | sudo -u root passwd bob
+wrapper-env	wrapper	\A(?<s>env)(?:\s++(?:-[uCS]\s++(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|--(?:unset|chdir|split-string)(?:=|\s++)(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|-\S++|\w+=(?:(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++)?+))*+\s+	echo PLANTED_711 | env LC_ALL=C passwd bob	echo § | env LC_ALL=C passwd bob
+wrapper-plain	wrapper	\A(?<s>nohup|command|builtin|setsid|stdbuf)(?:\s++-\S++)*+\s+	echo PLANTED_712 | nohup passwd bob	echo § | nohup passwd bob
+wrapper-nice	wrapper	\A(?<s>nice)(?:\s++(?:-n\s++\S++|-\S++))*+\s+	echo PLANTED_713 | nice -n 5 passwd bob	echo § | nice -n 5 passwd bob
+wrapper-exec	wrapper	\A(?<s>exec)(?:\s++(?:-a\s++(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|-\S++))*+\s+	echo PLANTED_714 | exec -a pw passwd bob	echo § | exec -a pw passwd bob
+wrapper-time	wrapper	\A(?<s>time)(?:\s++(?:-[fo]\s++(?:'[^']*+'|"[^"]*+"|[^\s'"]++)++|-\S++))*+\s+	echo PLANTED_715 | time -p passwd bob	echo § | time -p passwd bob
+wrapper-timeout	wrapper	\A(?<s>timeout)(?:\s++(?:-[sk]\s++\S++|-\S++))*+\s++\S++\s+	echo PLANTED_716 | timeout 30 passwd bob	echo § | timeout 30 passwd bob
+wrapper-keyword	wrapper	\A(?<s>if|then|elif|else|do|while|until|!)\s+	echo PLANTED_717 | ! passwd bob	echo § | ! passwd bob
+carrier-shell	carrier	\A(?<s>ssh|sh|bash|dash|zsh|ksh|su|runuser|docker|podman|nerdctl|kubectl|oc|chroot|nsenter|lxc-attach|xargs|eval|watch|flock|script|parallel)(?=[\s<>]|\z)	echo PLANTED_718 | ssh host sudo -S true	echo § | ssh host sudo -S true
