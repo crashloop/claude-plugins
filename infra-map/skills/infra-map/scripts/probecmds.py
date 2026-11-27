@@ -86,51 +86,64 @@ def im_ref(w, name=None, quoted=True):
 
 LINKS = ('root', 'cwd', 'fd')  # /proc links that lead out of /proc
 SPECIAL = ('dev', 'proc', 'sys')
+CONSUMED = ('kmsg', 'kcore', 'sysrq-trigger')  # /proc files a read consumes or floods
+DISK = re.compile(
+    r'/dev/((sd[a-z]+|hd[a-z]+|vd[a-z]+|xvd[a-z]+|md[0-9]+)(p?[0-9]+)?'
+    r'|nvme[0-9]+(n[0-9]+(p[0-9]+)?)?'
+    r'|(md|mapper|disk/by-(id|uuid|path))/(?!\.\.?$)[A-Za-z0-9._:-]+)')
 
 
-def path_rule(text, glob=False, has_exp=False, unquoted=False):
+def segments(text):
+    """A path's segments with repeated slashes and `.` dropped."""
+    return [p for p in text.split('/') if p not in ('', '.')]
+
+
+def may(part, names, glob):
+    """True when a path segment, read as a glob if `glob`, could be one of the names."""
+    if not glob:
+        return part in names
+    return any(fnmatch.fnmatchcase(n, part.replace('[^', '[!')) for n in names)
+
+
+def path_rule(text, glob=False, has_exp=False):
     """The one path rule: why a command may not open this path for reading, or None.
 
-    A literal or glob path must not resolve under /dev (except /dev/null) nor pass through
-    a /proc root, cwd or fd link. A path with an expansion (NUL in `text`) must be quoted
-    and start with a literal folder outside /dev, /proc and /sys. Relative paths are read
-    as if the working folder were /.
+    The path must hold no expansion, resolve outside /dev (except /dev/null), pass through
+    no /proc root, cwd or fd link, and name no consuming kernel file. Relative paths are
+    read as if the working folder were /.
     """
+    if has_exp:
+        return 'a path must not hold an expansion (use find -print0 | xargs -0)'
     if text.startswith('~') or '{' in text:
         return 'a path must not start with ~ or hold { (the shell could expand it)'
-    parts = [p for p in text.split('/') if p not in ('', '.')]
+    parts = segments(text)
     if '..' in parts:
         return 'a path must not hold a .. segment'
-    if has_exp:
-        cut = re.search(r'[\0*?[]' if glob else r'\0', text).start()
-        head = text[:text.rfind('/', 0, cut) + 1]
-        first = [p for p in head.split('/') if p not in ('', '.')][:1]
-        if unquoted or not head.startswith('/') or not first or first[0] in SPECIAL:
-            return ('an expansion in a path must be quoted and follow a literal folder '
-                    'outside /dev, /proc and /sys')
+    if not parts:
         return None
-
-    def may(part, *names):
-        if not glob:
-            return part in names
-        return any(fnmatch.fnmatchcase(n, part.replace('[^', '[!')) for n in names)
-
-    if parts and may(parts[0], 'dev') and (glob or parts != ['dev', 'null']):
+    if may(parts[0], ('dev',), glob) and (glob or parts != ['dev', 'null']):
         return 'a path under /dev opens a device (only /dev/null is allowed)'
-    if parts and may(parts[0], 'proc') and any(may(p, *LINKS) for p in parts[2:-1]):
-        return 'a path through a /proc root, cwd or fd link leaves /proc'
+    if may(parts[0], ('proc',), glob):
+        if any(may(p, LINKS, glob) for p in parts[2:-1]):
+            return 'a path through a /proc root, cwd or fd link leaves /proc'
+        if (len(parts) == 2 and may(parts[1], CONSUMED, glob)) or (
+                len(parts) > 2 and may(parts[-1], ('mem',), glob)):
+            return 'this kernel file must not be read'
+    if (len(parts) > 2 and may(parts[0], ('sys',), glob) and may(parts[1], ('kernel',), glob)
+            and may(parts[2], ('debug', 'tracing'), glob)):
+        return 'this kernel file must not be read'
     return None
 
 
 def path_problem(w):
     """Applies `path_rule` to a word; `"$IM_SIDECAR"` and find-fed xargs input pass."""
     if w.fed is not None:
-        return None if w.fed else ('xargs input must come straight from a find with a '
-                                   'literal start path that ends in -type f -print0, read '
-                                   'with xargs -0')
+        return None if w.fed else ('xargs input must come straight from a find that has '
+                                   'a literal start outside /dev, /proc and /sys (-xdev '
+                                   'for /) and ends in -type f -print0, read with xargs -0')
     if im_ref(w, 'IM_SIDECAR'):
         return None
-    return path_rule(w.text, w.glob, w.has_exp, w.unq_exp)
+    return path_rule(w.text, w.glob, w.has_exp)
 
 
 def dynamic(w):
@@ -256,7 +269,7 @@ SPECS = {
     'free': Spec('-m -h -b -k -w -t', operands='none'),
     'getcap': Spec('-r -v'),
     'getent': Spec(),
-    'grep': Spec('-c -i -v -E -F -h -H -l -n -o -q -r -s -w -x -e:q -m: -A: -B: -C:'),
+    'grep': Spec('-c -i -v -E -F -h -H -l -n -o -q -s -w -x -e:q -m: -A: -B: -C:'),
     'head': Spec('-n: -c:', numeric=True),
     'hostname': Spec('-f -s -d -i -I -A -a', operands='none'),
     'id': Spec('-u -g -G -n -r', most=1),
@@ -272,7 +285,7 @@ SPECS = {
     'pvs': Spec('-a -o: --noheadings --nosuffix --readonly --units: --separator:'),
     'readlink': Spec('-f -e'),
     'sha256sum': Spec(),
-    'smartctl': Spec('-a -x -H -i -A -j -l:error|selftest -d:', operands='literal'),
+    'smartctl': Spec('-a -x -H -i -A -j -l:error|selftest -d: --scan', operands='literal'),
     'sort': Spec('-n -r -u -h -s -k: -t: -S:'),
     'ss': Spec('-H -l -n -t -u -p -a -e -i -o', operands='literal'),
     'stat': Spec('-c: -L -f -t'),
@@ -350,9 +363,18 @@ def covered(name):
 
 # Post-scan checks for commands with an allow-list.
 
+def disks(ctx, cmd, name, ops):
+    """Refuses a device operand that is not a disk name: opening other devices can act."""
+    for w, _ in ops:
+        if not DISK.fullmatch(w.lit or ''):
+            ctx.bad(cmd.line, f'{name}: {show(w)} is not a disk name such as /dev/sda, '
+                    '/dev/nvme0n1, /dev/md0 or /dev/mapper/NAME')
+
+
 def post_smartctl(ctx, cmd, flags, ops):
-    if not ops:
-        ctx.bad(cmd.line, 'smartctl: needs a device')
+    if given(flags, '--scan') == bool(ops):
+        ctx.bad(cmd.line, 'smartctl: needs one of a device or --scan')
+    disks(ctx, cmd, 'smartctl', ops)
 
 
 def post_ss(ctx, cmd, flags, ops):
@@ -379,7 +401,7 @@ POST = {'smartctl': post_smartctl, 'ss': post_ss, 'sysctl': post_sysctl,
         'swapon': post_swapon, 'vmstat': post_vmstat}
 
 def sed_script(text):
-    """Problems in a sed script: the w, W and e commands and the s flags w and e."""
+    """Problems in a sed script: the w, W, e, r and R commands and the s flags w and e."""
     found, i, n = [], 0, len(text)
 
     def regex_end(i, delim):
@@ -415,7 +437,7 @@ def sed_script(text):
         i += 1
         if c in '{}!IM':
             continue
-        if c in 'wWe':
+        if c in 'wWerR':
             found.append(f'sed: command {c} is not allowed')
             i = to_separator(i)
         elif c in 'sy':
@@ -430,7 +452,7 @@ def sed_script(text):
                 if text[i] in 'ew':
                     found.append(f'sed: flag {text[i]} is not allowed')
                 i += 1
-        elif c in 'aicrRbtTv:#dDgGhHlnNpPqQxz=FL':
+        elif c in 'aicbtTv:#dDgGhHlnNpPqQxz=FL':
             i = to_separator(i)
         else:
             return found + [f'sed: unknown command {c}']
@@ -553,12 +575,18 @@ def find_feeds(starts, expr):
     """True when a find prints only regular files under safe start paths, NUL-ended.
 
     `-type f` must sit in the last branch (after any `-o`), with one final `-print0`.
+    `-L` and `-follow` are refused for every find.
     Option values in `expr` are 1-tuples, so a value never reads as a test or an action.
     """
     last = max((i for i, t in enumerate(expr) if t in ('-o', '-or')), default=-1)
     tail = expr[last + 1:]
     actions = [t for t in expr if t in ('-print', '-print0', '-printf', '-ls')]
-    return bool(starts and all(not w.has_exp and path_problem(w) is None for w in starts)
+    for w in starts:  # no walk of /dev, /proc or /sys; / only on one filesystem
+        parts = segments(w.text)
+        if w.has_exp or path_problem(w) or (parts and may(parts[0], SPECIAL, w.glob)) or (
+                not parts and not {'-xdev', '-mount'} & set(expr)):
+            return False
+    return bool(starts
                 and not {'(', ')', '!', '-not'} & set(expr)
                 and actions == ['-print0'] and expr[-1] == '-print0'
                 and ('-type', ('f',)) in zip(tail, tail[1:]))
@@ -714,11 +742,12 @@ def c_iptables(ctx, cmd, name, args):
 
 
 def c_mdadm(ctx, cmd, name, args):
-    flags, _ = scan(ctx, cmd, name, args,
-                    Spec('--detail -D --examine -E --scan -s --brief -b --verbose -v',
-                         operands='literal'))
+    flags, ops = scan(ctx, cmd, name, args,
+                      Spec('--detail -D --examine -E --scan -s --brief -b --verbose -v',
+                           operands='literal'))
     if not given(flags, '-D', '-E', '--detail', '--examine'):
         ctx.bad(cmd.line, 'mdadm: only --detail or --examine')
+    disks(ctx, cmd, name, ops)
 
 
 def c_dpkg(ctx, cmd, name, args):

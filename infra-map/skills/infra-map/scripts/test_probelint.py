@@ -159,7 +159,7 @@ def test_command_rules_are_enforced(body):
     'lastlog -b 90', 'ionice -c3 nice -n 19 du -sh /srv',
     'find /srv -type f -print0 | xargs -0 -r stat -c %s --',
     'command -v docker >/dev/null', 'LC_ALL=C sort /etc/group', 'x=$(hostname -f); echo "$x"',
-    'for f in a b; do stat -c %n -- "/etc/$f.conf"; done', 'if [ -r /etc/x ]; then cat /etc/x; fi',
+    'for f in a b; do echo "/etc/$f.conf"; done', 'if [ -r /etc/x ]; then cat /etc/x; fi',
     'case "$a" in x|y) echo x;; (z) echo z;; *) :;; esac', '. /etc/os-release',
     'while read -r l; do echo "$l"; done < /etc/hosts', "echo '$(rm -f /x)'",
     'echo "a\\$(rm)"', "grep -c x /var/log/syslog", 'tail -n 20 /var/log/syslog',
@@ -176,7 +176,7 @@ def test_command_rules_are_enforced(body):
     'ls >/dev/null 2>&1', 'ls 1>&-', "printf '%s\\n' \"$x\"", 'echo $((1 + 2 * 3))',
     'echo "${x:-none}" "${#x}" "${x%.conf}"', 'LC_ALL=C TZ=UTC date -u +%s',
     "awk -v n=x 'BEGIN{print n}'", 'find /etc -name "*.conf" -type f -print',
-    "openssl x509 -in \"/etc/ssl/$f\" -noout -subject",
+    "openssl x509 -in /etc/ssl/a.pem -noout -subject",
 ])
 def test_read_only_forms_pass(body):
     assert problems(body) == [], body
@@ -317,9 +317,72 @@ XARGS_INPUTS = [
     'find /etc -type f -print0 | (xargs -0 cat --) < /etc/list',
     'find /etc -type f -name -print0 | xargs -0 cat --',
 ]
+EXPANSIONS = [
+    'grep -c x "/var/log/$f"', 'f=../dev/watchdog; cat "/etc/$f"',
+    'for f in ../dev/watchdog; do cat "/etc/$f"; done', 'cat "/etc/${f:-../dev/watchdog}"',
+    'cat "/etc/${f-../dev/watchdog}"', 'cat "/etc/${f:+../dev/watchdog}"',
+    'f=..; cat "/etc/${f}/dev/watchdog"', 'ls /etc | while read f; do cat "/etc/$f"; done',
+    'cat "/etc/$f"x', 'cat -- "/etc/$f"', 'cat "/etc/$f"', 'sed -n p "/etc/$d/x.conf"',
+    "awk '{print}' \"/etc/$f\"", 'stat -c %n -- "/etc/$f"', 'head -n 1 "/etc/$(hostname)"',
+    'last -n 5 -f "/var/log/$f" | head', 'ssh-keygen -l -f "/etc/ssh/$k"',
+    'openssl x509 -in "/etc/ssl/$f" -noout', 'for f in a b; do stat -c %n -- "/etc/$f.conf"; done',
+    'cat -- "$IM_EXCLUDE"', 'cat "${IM_SIDECAR}x"', 'wc -l "/etc/$((1))"',
+]
+SED_READS = [
+    "sed -n 'r /dev/watchdog' /etc/x", "sed -n '1R /dev/watchdog' /etc/x",
+    "sed -n -e 'r /dev/watchdog' /etc/x", "sed -n '$r/dev/watchdog' /etc/x",
+    "sed '/^#/r /etc/motd' /etc/issue",
+]
+DISKS = [
+    'smartctl -a /dev/watchdog', 'smartctl -a /dev/watchdog0', 'mdadm --examine /dev/watchdog',
+    'smartctl -a -d sat /dev/sg0', 'smartctl -a -d 3ware,0 /dev/twa0', 'mdadm --detail /dev/sg0',
+    'mdadm --examine /dev/twa0', 'smartctl -a /dev/sd?', 'smartctl -a /dev/sd[a]',
+    'smartctl -a "/dev/$d"', 'smartctl -a /dev/mapper/..', 'smartctl -a /dev/md/.',
+    'smartctl -a /dev/mapper/a/b', 'smartctl -a /dev/disk/by-label/x', 'smartctl -a //dev/sda',
+    'smartctl -a /dev/sda/../watchdog', 'smartctl -a sda', 'smartctl -a /dev/sd', 'smartctl -a',
+    'mdadm --examine /dev/sda /dev/watchdog', 'smartctl --scan-open', 'smartctl -a /dev/nvme',
+    'smartctl -a /dev/sdA', 'mdadm --detail /dev/md', 'smartctl --scan /dev/watchdog',
+]
+KERNEL_FILES = [
+    'cat /proc/kmsg', 'cat < /proc/kmsg', 'zcat -f /proc/kmsg', 'cat //proc/./kmsg',
+    'cat /proc/k*', 'cat /proc/*', 'cat proc/kmsg', 'cat /sys/kernel/tracing/trace_pipe',
+    'cat /sys/kernel/debug/x', 'cat /sys/kernel/*/x', 'cat /sys/kernel/tracing',
+    'cat /proc/kcore', 'head -c1 /proc/1/mem', 'cat /proc/self/mem', 'cat /proc/*/mem',
+    'cat /proc/self/task/1/mem', 'cat /proc/sysrq-trigger', 'cat /proc/sysrq-*',
+    'grep -r x /sys/kernel/tracing', 'grep -r x /proc', 'grep -r x /', 'grep -r x /etc',
+    'grep -e x -r /proc/1/root', 'grep -R x /etc', 'grep -cr x /etc',
+    'find / $IM_PRUNE -type f -print0 | xargs -0 -r cat --',
+    'find /proc $IM_PRUNE -type f -print0 | xargs -0 -r cat --',
+    'find /sys $IM_PRUNE -type f -print0 | xargs -0 -r cat --',
+    'find /proc/1/root $IM_PRUNE -type f -print0 | xargs -0 -r cat --',
+    'find /proc/1/root/ $IM_PRUNE -type f -print0 | xargs -0 -r cat --',
+    'find /proc -xdev -type f -print0 | xargs -0 -r cat --',
+    'find /sys/kernel -xdev -type f -print0 | xargs -0 -r cat --',
+    'find //proc/./1 -xdev -type f -print0 | xargs -0 -r cat --',
+    'find /p* -xdev -type f -print0 | xargs -0 -r cat --',
+    'find /* -xdev -type f -print0 | xargs -0 -r cat --',
+    'find . -type f -print0 | xargs -0 -r cat --', 'find proc -type f -print0 | xargs -0 cat --',
+    'find /etc / -type f -print0 | xargs -0 -r cat --',
+    'find -L /etc -type f -print0 | xargs -0 -r cat --',
+    'find /etc -follow -type f -print0 | xargs -0 -r cat --',
+    "find / -name -xdev -type f -print0 | xargs -0 -r cat --",
+]
 
 
-@pytest.mark.parametrize('body', SOCKET_SPLITS + DEVICE_PATHS + XARGS_INPUTS)
+@pytest.mark.parametrize('body,reason', [
+    ('cat "/etc/$f"', 'expansion'), ("sed -n '1R /dev/watchdog' /etc/x", 'command R'),
+    ('smartctl -a /dev/watchdog', 'disk'), ('mdadm --examine /dev/sg0', 'disk'),
+    ('cat /proc/kmsg', 'kernel'), ('cat /sys/kernel/debug/x', 'kernel'),
+    ('grep -r x /etc', 'option -r'),
+    ('find / $IM_PRUNE -type f -print0 | xargs -0 -r cat --', 'xargs')])
+def test_round_5_rules_name_the_reason(body, reason):
+    found = problems(body)
+    assert len(found) == 1 and reason in found[0], found
+
+
+@pytest.mark.parametrize(
+    'body', SOCKET_SPLITS + DEVICE_PATHS + XARGS_INPUTS + EXPANSIONS + SED_READS + DISKS
+    + KERNEL_FILES)
 def test_path_rule_refuses(body):
     assert problems(body, sidecar=HERE / 'x.pl'), body
 
@@ -338,7 +401,17 @@ def test_path_rule_names_the_reason(body, reason):
 
 
 @pytest.mark.parametrize('body', [
-    'cat /etc/os-release', 'grep -c x "/var/log/$f"', 'ls 2>/dev/null', 'cat /etc/x 2>/dev/null',
+    'cat /etc/os-release', 'ls 2>/dev/null',
+    "find /var/log $IM_PRUNE -type f -name 'x*' -print0 | xargs -0 -r grep -c x --",
+    'find / -xdev $IM_PRUNE -type f -print0 | xargs -0 -r head -c 64 --',
+    'find /etc/alternatives/ -xdev $IM_PRUNE -type f -print0 | xargs -0 -r cat --',
+    'smartctl --scan', 'mdadm --detail --scan', 'smartctl -a /dev/nvme0',
+    'smartctl -a /dev/nvme0n1',
+    'smartctl -a /dev/sdaa', 'smartctl -i /dev/disk/by-id/ata-X_1.2:3', 'mdadm -E /dev/nvme0n1p2',
+    'mdadm --detail /dev/md/root', 'mdadm --detail /dev/mapper/vg-lv', 'mdadm -D /dev/md127',
+    'mdadm --examine /dev/xvdb1 /dev/vda /dev/hda2', 'cat "/var/lib/lxc/c1/rootfs/dev/watchdog"',
+    'cat /run/x.fifo', 'cat /proc/meminfo', 'cat /proc/1/status', 'cat /sys/kernel/mm/x',
+    'grep -c mem /proc/1/status', "sed -n '/r/p; s/R/r/' /etc/x", 'cat /etc/x 2>/dev/null',
     "find /etc $IM_PRUNE -type f -name '*.conf' -print0 | xargs -0 -r cat --",
     'find /etc /srv -xdev -type f -print0 2>/dev/null | xargs -0 -r sha256sum --',
     'find /etc -type f -print0 | nice xargs -0 -n 50 wc -c --',
@@ -347,12 +420,12 @@ def test_path_rule_names_the_reason(body, reason):
     'find /etc -type f -print0 | xargs -0 sed -n p --',
     'find /etc -type f -print0 | xargs -0 grep -c --',
     "find /etc -type f $IM_PRUNE -print", 'find / -type c -print',
-    'cat /dev/null', 'cat < /dev/null', "awk '{print}' //dev/null", 'cat "/etc/$f"',
+    'cat /dev/null', 'cat < /dev/null', "awk '{print}' //dev/null",
     'grep /dev/sda /proc/mounts', 'grep -e "$p" /etc/fstab', 'cat /proc/net/tcp',
     'cat /proc/1/status', 'readlink /proc/1/exe', 'readlink /proc/1/root', 'cat /etc/*.conf',
-    'sed -n p "/etc/$d/x.conf"', "awk '{print}' \"/etc/$f\"", 'echo x | tr -d /dev/',
-    'stat -c %n -- "/etc/$f"', 'cat -- "$IM_SIDECAR"', 'last -n 5 -f "/var/log/$f" | head',
+    'echo x | tr -d /dev/', 'cat -- "$IM_SIDECAR"', 'last -n 5 -f /var/log/wtmp.1 | head',
     'ssh-keygen -l -f /etc/ssh/x.pub', 'wc -l < /etc/passwd', 'ls -l /dev/disk/by-id',
+    'cat /proc/1/root',
     'smartctl -a /dev/sda', 'echo /dev/tcp/x', '[ -c /dev/watchdog ]'])
 def test_path_rule_passes(body):
     assert problems(body, sidecar=HERE / 'x.pl') == [], body
