@@ -25,6 +25,9 @@ def unmark(text):
 def expected(row, kind):
     """The sample as the mask must leave it: `expect` with its `§` filled."""
     sample = row['sample']
+    if kind in mask.STATE_KINDS:
+        assert row['expect'] == sample, row['id']
+        return sample
     pre, post = row['expect'].split(MARK)
     assert len(pre) + len(post) < len(sample), row['id']
     assert sample.startswith(pre) and sample.endswith(post), row['id']
@@ -68,6 +71,8 @@ def pem(kind, body):
 def check_rows(rows, kind_of, params, tokens):
     failures = []
     for row in rows:
+        if kind_of(row) in mask.STATE_KINDS:
+            continue  # state rows alone mask nothing; their own tests cover them
         rules = mask.rules_text(params=params(row), tokens=tokens(row))
         got = run(row['sample'] + '\n', mode='named', rules=rules)
         if got != expected(row, kind_of(row)) + '\n':
@@ -310,3 +315,116 @@ def test_filter_touches_no_file():
 def test_row_ids_are_unique():
     ids = [r['id'] for r in param_rows()] + [r['id'] for r in token_rows()]
     assert len(ids) == len(set(ids))
+
+
+# Fix round 1: the forms the review found leaking, each with its exact output.
+@pytest.mark.parametrize('line,secret', [
+    ('echo PLANTED_a1 | sudo -S apt-get update', 'PLANTED_a1'),
+    ("printf 'PLANTED_a2\\n' | sudo -S systemctl restart nginx", 'PLANTED_a2\\n'),
+    ('sudo -S ls /root <<< PLANTED_a3', 'PLANTED_a3'),
+    ('echo PLANTED_a4 | docker login -u ci --password-stdin r.example', 'PLANTED_a4'),
+    ("mysqladmin -uroot password 'PLANTED_a5'", 'PLANTED_a5'),
+    ("ssh-keygen -N 'PLANTED_a6' -f k", 'PLANTED_a6'),
+    ('redis-cli -h h AUTH PLANTED_a7', 'PLANTED_a7'),
+    ('mkpasswd -m sha-512 PLANTED_a8', 'PLANTED_a8'),
+    ('openssl passwd -6 PLANTED_a9', 'PLANTED_a9'),
+    ('proxy_set_header Authorization "Basic PLANTED_b1";', 'Basic PLANTED_b1'),
+    ('    proxy_set_header X-Api-Key PLANTED_b2;', 'PLANTED_b2'),
+    ('add_header Set-Cookie "sid=PLANTED_b3";', 'sid=PLANTED_b3'),
+    ('RequestHeader set Authorization "Basic PLANTED_b4"', 'Basic PLANTED_b4'),
+    (': PSK "PLANTED_b5"', 'PLANTED_b5'),
+    ('[smtp.example]:587 relay:PLANTED_b6', 'PLANTED_b6'),
+    ('*.mail.example:relay:PLANTED_b7', 'PLANTED_b7'),
+    ('vpnuser * PLANTED_b8 *', 'PLANTED_b8'),
+    ('user default on >PLANTED_b9 ~* +@all', 'PLANTED_b9'),
+    ('"app" "PLANTED_c1"', 'PLANTED_c1'),
+    ('poll mx.example user "bob" password "PLANTED_c2"', 'PLANTED_c2'),
+    ("CREATE\\040USER\\040'a'@'%'\\040IDENTIFIED\\040BY\\040'PLANTED_c3';", 'PLANTED_c3'),
+    ('{"name": "DB_PASSWORD", "value": "PLANTED_c4"}', 'PLANTED_c4'),
+    ('<name>fs.s3a.secret.key</name><value>PLANTED_c5</value>', 'PLANTED_c5'),
+    ('svc:!$6$PLANTED_c6$abc:19700:0:99999:7:::', '!$6$PLANTED_c6$abc'),
+    ('bob@mail.example:$apr1$PLANTED_c7$abc', '$apr1$PLANTED_c7$abc'),
+    ('DB_KEY=PLANTED_c8', 'PLANTED_c8'),
+    ('cd /x && ACCESS_KEY=PLANTED_c9 ./run', 'PLANTED_c9'),
+    ('db_pw: PLANTED_d1', 'PLANTED_d1'),
+    ('DB_PASSWORD=xREDACTEDy', 'xREDACTEDy'),
+])
+def test_review_forms_are_masked(line, secret):
+    want = line.replace(secret, secret_fp(secret), 1) + '\n'
+    for mode in ('named', 'full'):
+        assert run(line + '\n', mode=mode) == want
+
+
+def test_command_substitution_is_one_value():
+    got = run('useradd -p $(openssl passwd -6 PLANTED_d2) bob\n', mode='named')
+    assert 'PLANTED' not in got and got.endswith(' bob\n')
+
+
+def test_repeated_flags_of_one_command():
+    got = run('ssh-keygen -p -P PLANTED_d3 -N PLANTED_d4 -f k\n', mode='named')
+    assert got == f"ssh-keygen -p -P {secret_fp('PLANTED_d3')} -N {secret_fp('PLANTED_d4')} -f k\n"
+    assert run('sshpass -p PLANTED_d5 ssh -p 23 h\n').endswith(' ssh -p 23 h\n')
+
+
+def test_yaml_block_scalars():
+    text = 'db:\n  password: |\n    PLANTED_y1 one\n\n    PLANTED_y1 two\n  user: app\n'
+    fp = mask.fingerprint(SALT, '    PLANTED_y1 one\n\n    PLANTED_y1 two')
+    assert run(text, mode='named') == f'db:\n  password: |\n    SECRET:{fp}\n  user: app\n'
+    vault = 'pw_x: !vault |\n  $ANSIBLE_VAULT;1.1;AES256\n  3331\nnext: 1\n'
+    got = run(vault, mode='named')
+    assert '3331' not in got and got.endswith('\nnext: 1\n')
+    cut = f'secret_key: >-\n  PLANTED_y2\n@@IM1 {NONCE} done S0\n  indented after\n'
+    assert run(cut, mode='named') == (
+        f'secret_key: >-\n  {secret_fp("  PLANTED_y2")}\n@@IM1 {NONCE} done S0\n'
+        '  indented after\n')
+
+
+@pytest.mark.parametrize('text', [
+    '{\n  "name": "DB_PASSWORD",\n  "value": "PLANTED_p1"\n}\n',
+    '- name: API_TOKEN\n  value: PLANTED_p1\n',
+    '<property>\n  <name>x.secret.key</name>\n  <description>d</description>\n'
+    '  <value>PLANTED_p1</value>\n</property>\n',
+])
+def test_name_value_pairs_across_lines(text):
+    got = run(text, mode='named')
+    assert got == text.replace('PLANTED_p1', secret_fp('PLANTED_p1'))
+
+
+def test_value_rows_need_a_credential_name():
+    text = '- name: LOG_LEVEL\n  value: debug\n- name: DB_PASSWORD\n  a: 1\n  b: 2\n  c: 3\n'
+    text += '  value: late\n'
+    assert run(text, mode='named') == text
+
+
+def test_orphan_key_material():
+    body = ['PLANTEDb64line' + 'A' * 50, 'PLANTEDb64line' + 'B' * 50, 'PLANTEDend==']
+    end = pem('RSA', ['x']).split('\n')[-1]
+    split = (f'@@IM1 {NONCE} end t.a ok 0 1 cut\n@@IM1 {NONCE} begin t.b named\n'
+             + '\n'.join(body) + '\n' + end + '\nafter\n')
+    got = run(split, mode='named')
+    fp = mask.fingerprint(SALT, '\n'.join(body))
+    assert got.endswith(f'begin t.b named\nSECRET:{fp}\nafter\n')
+    tail = 'PLANTEDtail==\n' + end + '\n'
+    assert run(tail, mode='named') == secret_fp('PLANTEDtail==') + '\n'
+    run2 = '\n'.join(body[:2]) + '\nnext\n'
+    assert run(run2, mode='named') == secret_fp('\n'.join(body[:2])) + '\nnext\n'
+
+
+def test_public_armor_and_digests_stay():
+    line = 'MIIB' + 'Q' * 60
+    cert = ('-----BEGIN CERTIFICATE-----\n' + line + '\n' + line + '\nMIIB==\n'
+            '-----END CERTIFICATE-----\n')
+    ids = ''.join(('%064x' % (n * 7919)) + '\n' for n in range(1, 4))
+    assert run(cert + ids, mode='named') == cert + ids
+
+
+def test_anchored_rules_after_a_continuation():
+    got = run('x = C:\\\ndb:5432:*:app:PLANTED_m1\n', mode='named')
+    assert got == f'x = C:\\\ndb:5432:*:app:{secret_fp("PLANTED_m1")}\n'
+
+
+@pytest.mark.parametrize('line', ['mysql:8.0.40', 'nginx:1.25-alpine', 'nginx:latest',
+                                  'sha256:' + 'ab' * 32, '127.0.0.1:3306', 'root:root',
+                                  'SSH_KEY_PATH=/root/.ssh/id_ed25519', 'tls_key: ./certs/a.pem'])
+def test_named_mode_keeps_image_refs_and_paths(line):
+    assert run(line + '\n', mode='named') == line + '\n'

@@ -1,9 +1,14 @@
 # Secret mask: adding a rule
 
 Every byte of probe output passes `scripts/mask/mask.pl` on the target before it leaves. The
-filter holds only two rules of its own: key blocks (PEM private keys, OpenVPN inline keys,
-PuTTY `Private-Lines`) and, in `full` mode, the random-token rule (32 or more hex digits; 24
-or more base64-like characters with a digit, a letter and entropy of at least 4.0 bits).
+filter holds only these rules of its own:
+
+- key blocks: PEM private keys, OpenVPN inline keys, PuTTY `Private-Lines`;
+- key material without its `BEGIN` line: two or more base64 lines of 64 to 76 characters,
+  and everything held before an `-----END ... PRIVATE KEY-----` with no `BEGIN`;
+- in `full` mode, the random-token rule: 32 or more hex digits, or 24 or more base64-like
+  characters with a digit, a letter and entropy of at least 4.0 bits.
+
 Everything else comes from two tables in `scripts/mask/`:
 
 | Table | Columns (tab-separated) | Holds |
@@ -14,6 +19,18 @@ Everything else comes from two tables in `scripts/mask/`:
 `kind` is `flag`, `pos`, `env`, `header`, `url`, `config` or `blank`. A `blank` capture becomes
 `REDACTED`; every other capture becomes `SECRET:` plus 12 hex digits of `sha256(salt + secret)`.
 
+Three kinds hold state across lines, and a marker line resets them:
+
+| Kind | Effect when its regex matches a line |
+|---|---|
+| `block` | A YAML block scalar opens: the following lines that are blank or more indented than this line become one `SECRET:` line. |
+| `pair` | A name line holding a credential word: for the next 3 lines, `value` rows mask. |
+| `value` | Masks only inside a `pair` window. |
+
+Their `sample` is a line the row leaves unchanged and `expect` repeats it; their tests are
+`test_yaml_block_scalars` and `test_name_value_pairs_across_lines`. Put them last in the
+table.
+
 ## Write the row
 
 1. `regex` is Perl. Put the secret inside the named capture `s`. Use `(?:` for every other
@@ -21,7 +38,11 @@ Everything else comes from two tables in `scripts/mask/`:
    alternatives are fine; the filter masks the first that matched.
 2. Macros: `{V}` is one shell word (bare, `'single'` or `"double"`, `s` inside the quotes);
    `{A}` is the rest of the logical line, continuation lines included; `{K}` is a word that
-   makes a name a secret holder (`pass`, `pwd`, `secret`, `token`, `auth`, API key and more).
+   makes a name a secret holder (`pass`, `pwd`, `pw`, `secret`, `token`, `key`, `credential`,
+   `auth`, `salt`, `psk`); `{P}`, placed before a value, exempts a path-like value (starts
+   with `/`, `./` or `~/`, or ends in `.pem`, `.key`, `.crt` or `.pub`) and a public key
+   line. Rules compile with `(?am)`: `^` and `$` anchor each physical line, also inside a
+   joined continuation, and `\w` and `\s` are ASCII.
 3. `sample` is one line the row must mask. `expect` is the same line with `§` where the mask
    stands, exactly once. Secrets are fake: `PLANTED_<n>`. In `tokens.tsv`, put one `~` inside
    a real token shape; the tests remove it, and no scanner reads the file as holding a token.

@@ -41,8 +41,10 @@ KEEP = {
     'postman-api-token': None, 'pulumi-api-token': None,
     '1password-service-account-token': None, 'generic-api-key': None,
 }
-# Rule allowlists kept as a lookahead before the secret: gitleaks skips letters-only values.
-ALLOW = {'generic-api-key': r'''(?![a-zA-Z_.-]+(?:[\x60'"\s;]|\\[nr]|$))'''}
+# Rule allowlists kept as a lookahead before the secret: gitleaks skips letters-only values;
+# public key lines are not secrets either.
+ALLOW = {'generic-api-key': r'''(?![a-zA-Z_.-]+(?:[\x60'"\s;]|\\[nr]|$))'''
+                           r'''(?!(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-\S+)\s+(?:AAAA|SECRET:))'''}
 # A lazy name prefix that only widens the match; in Perl it costs seconds per long line.
 NAME_PREFIX = r'(?i)[\w.-]{0,50}?'
 

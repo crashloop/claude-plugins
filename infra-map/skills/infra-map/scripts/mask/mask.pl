@@ -9,8 +9,10 @@
 #   IM_MODE       start mode, full or named; begin markers switch it
 #   IM_NO_DIGEST  1: hash with a sha256sum child instead of Digest::SHA
 #
-# Per line, in order: marker lines; key blocks; rules in table order; in full mode the
-# random-token rule. A value already of the form SECRET:<12 hex> or REDACTED stays as it is.
+# Per line, in order: marker lines; key blocks (also base64 runs and an END with no BEGIN);
+# rules in table order; in full mode the random-token rule. A value already of the form
+# SECRET:<12 hex> or REDACTED stays as it is. State across lines: key blocks, continuation
+# lines, YAML block scalars and name/value pairs; marker lines reset it.
 use strict;
 
 binmode STDIN;
@@ -27,14 +29,18 @@ die "mask: bad IM_NONCE\n" unless $NONCE eq '' || $NONCE =~ /\A[0-9a-f]{16}\z/;
 my $PIECE = 3900;
 my $JOIN_MAX = 64;
 
-my @RULES;
+# Masking rules, plus the state kinds: block (YAML block scalar), pair and value.
+# (?m) lets ^ and $ anchor each physical line of a joined continuation.
+my (@RULES, @BLOCK, @PAIR, @VALUE);
 for my $rule (split /\n/, defined $ENV{IM_RULES} ? $ENV{IM_RULES} : '') {
     next if $rule eq '';
     my ($kind, $id, $re) = split /\t/, $rule, 3;
     die "mask: malformed rule\n" unless defined $re && length $re;
-    my $qr = eval { qr/(?a)$re/ };
+    my $qr = eval { qr/(?am)$re/ };
     die "mask: rule $id does not compile\n" unless $qr;
-    push @RULES, [$kind eq 'blank', $qr];
+    my $list = $kind eq 'block' ? \@BLOCK : $kind eq 'pair' ? \@PAIR
+        : $kind eq 'value' ? \@VALUE : \@RULES;
+    push @$list, [$kind eq 'blank', $qr];
 }
 die "mask: no rules\n" unless @RULES;
 
@@ -43,7 +49,9 @@ my $MARKER = '\A\@\@IM1 ' . quotemeta($NONCE) . ' (?:stream S[0-9]+ (?:host|cont
     . '[A-Za-z0-9][\w.-]*)|begin ' . $ID . ' (full|named)|end ' . $ID
     . ' [a-z]+ [0-9]+ [0-9]+ [a-z-]+|done S[0-9]+)\z';
 $MARKER = qr/$MARKER/;
-my $PROT = qr/SECRET:[0-9a-f]{12}(?![0-9a-f])|REDACTED/;
+# Bounded forms; the boundary checks follow the literals so Perl can search for them fast.
+my $W = '[0-9A-Za-z_]';
+my $PROT = qr/SECRET:[0-9a-f]{12}(?!$W)|REDACTED(?<!${W}REDACTED)(?!$W)/;
 my $BEGIN = qr/-----BEGIN[ A-Z0-9_-]*PRIVATE KEY(?: BLOCK)?-----/;
 my $END = qr/-----END[ A-Z0-9_-]*PRIVATE KEY(?: BLOCK)?-----/;
 my $VPN = 'key|tls-auth|tls-crypt|tls-crypt-v2|secret|auth-user-pass|pkcs12';
@@ -175,23 +183,100 @@ sub out_line {
     print $TAG, ".\t", substr($text, $at), "\n";
 }
 
-my @pend;    # physical lines [text, newline] of one logical line
-my $blk;     # the key block being read
+my @pend;        # physical lines [text, newline] of one logical line
+my $blk;         # the key block being read
+my @run;         # held base64-like lines [text, newline, short]: maybe a key without BEGIN
+my $armor = 0;   # inside a public PEM block such as a certificate
+my $yaml;        # a YAML block scalar being read, after a credential key
+my $pair = 0;    # lines left in which value rows apply, after a credential name line
+
+# Key body lines: 64 to 76 base64 characters, not all hex; a short line may end the body.
+my $LONG = qr{\A(?=[^\r]*[g-zG-Z+/])[A-Za-z0-9+/]{64,76}={0,2}\r?\z};
+my $SHORT = qr{\A[A-Za-z0-9+/]{1,75}={0,2}\r?\z};
 
 sub flush_pend {
     return unless @pend;
     my $nl = $pend[-1][1];
-    my $text = mask_text(join "\n", map { $_->[0] } @pend);
+    my $raw = join "\n", map { $_->[0] } @pend;
     @pend = ();
+    my $text = mask_text($raw);
+    if ($pair > 0) {
+        $pair--;
+        for my $r (@VALUE) {
+            my $new = apply_rule($text, @$r);
+            if ($new ne $text) { $text = $new; $pair = 0; last }
+        }
+    }
+    $pair = 3 if grep { $raw =~ $_->[1] } @PAIR;
     my @lines = split /\n/, $text, -1;
     out_line($_, 1) for @lines[0 .. $#lines - 1];
     out_line($lines[-1], $nl);
+    if (grep { $raw =~ $_->[1] } @BLOCK) {
+        $raw =~ /\A([ \t]*)/;
+        $yaml = {indent => length $1, body => []};
+    }
+}
+
+sub emit_raw {
+    my ($line, $nl) = @_;
+    @pend = ([$line, $nl]);
+    flush_pend();
 }
 
 sub no_cr {
     my ($s) = @_;
     $s =~ s/\r\z//;
     return $s;
+}
+
+# Held base64-like lines: two or more long lines are one key body, else plain lines.
+# A short last line joins the body only before an END line (see orphan_end).
+sub resolve_run {
+    return unless @run;
+    my @r = @run;
+    @run = ();
+    my $tail = $r[-1][2] ? pop @r : undef;
+    if (@r >= 2) {
+        emit_raw(fp(join "\n", map { no_cr($_->[0]) } @r), $r[-1][1]);
+    } else {
+        emit_raw($_->[0], $_->[1]) for @r;
+    }
+    emit_raw($tail->[0], $tail->[1]) if $tail;
+}
+
+# An END line with no BEGIN: the held lines and the text before END are key material.
+sub orphan_end {
+    my ($line, $nl) = @_;
+    $line =~ $END;
+    my ($before, $after) = (no_cr(substr($line, 0, $-[0])), substr($line, $+[0]));
+    my @body = map { no_cr($_->[0]) } @run;
+    @run = ();
+    push @body, $before if $before ne '';
+    emit_raw(fp(join "\n", @body) . $after, $nl);
+}
+
+sub close_yaml {
+    my $y = $yaml;
+    $yaml = undef;
+    return unless $y && @{$y->{body}};
+    my @b = @{$y->{body}};
+    if (@b == 1 && $b[0] =~ /\A[ \t]*(?:$PROT)\z/) {    # masked already
+        out_line($b[0], 1);
+        return;
+    }
+    out_line((' ' x ($y->{indent} + 2)) . fp(join "\n", @b), 1);
+}
+
+# True when the line belongs to the YAML block scalar being read: blank or more indented.
+sub yaml_takes {
+    my ($line) = @_;
+    $line =~ /\A([ \t]*)/;
+    if ($line =~ /\A[ \t]*\r?\z/ || length($1) > $yaml->{indent}) {
+        push @{$yaml->{body}}, no_cr($line);
+        return 1;
+    }
+    close_yaml();
+    return 0;
 }
 
 sub block_start {
@@ -214,8 +299,7 @@ sub close_block {
     my ($after, $nl) = @_;
     my $b = $blk;
     $blk = undef;
-    @pend = ([$b->{pre} . fp(join "\n", @{$b->{body}}) . $b->{post} . $after, $nl]);
-    flush_pend();
+    emit_raw($b->{pre} . fp(join "\n", @{$b->{body}}) . $b->{post} . $after, $nl);
 }
 
 sub block_line {
@@ -234,28 +318,56 @@ sub block_line {
     push @{$blk->{body}}, no_cr($line);
 }
 
+sub reset_state {
+    close_block('', 1) if $blk;
+    resolve_run();
+    flush_pend();
+    close_yaml();
+    ($pair, $armor) = (0, 0);
+}
+
 while (defined(my $line = <STDIN>)) {
     my $nl = $line =~ s/\n\z// ? 1 : 0;
     if ($NONCE ne '' && $line =~ $MARKER) {
         my $mode = $1;
-        close_block('', 1) if $blk;
-        flush_pend();
+        reset_state();
         out_line($line, $nl);
         $MODE = $mode if defined $mode;
         next;
     }
+    next if $yaml && yaml_takes($line);
     if ($blk) {
         block_line($line, $nl);
         next;
     }
     if (my $b = block_start($line)) {
+        resolve_run();
         flush_pend();
         $blk = $b;
         next;
     }
+    if (!@pend && !$armor) {
+        if ($line =~ $LONG) {
+            resolve_run() if @run && $run[-1][2];
+            push @run, [$line, $nl, 0];
+            next;
+        }
+        if ($line =~ $SHORT) {
+            resolve_run() if @run && $run[-1][2];
+            push @run, [$line, $nl, 1];
+            next;
+        }
+    }
+    if (!$armor && $line =~ $END && $line !~ $BEGIN) {
+        flush_pend();
+        orphan_end($line, $nl);
+        next;
+    }
+    resolve_run();
+    $armor = 1 if $line =~ /-----BEGIN (?![^-]*PRIVATE)[A-Z0-9 ]+-----/;
+    $armor = 0 if $line =~ /-----END [A-Z0-9 ]+-----/;
     push @pend, [$line, $nl];
     next if $nl && @pend < $JOIN_MAX && $line =~ /(?<!\\)(?:\\\\)*\\\r?\z/;
     flush_pend();
 }
-close_block('', 1) if $blk;
-flush_pend();
+reset_state();

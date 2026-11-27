@@ -18,6 +18,8 @@ FILTER = MASK_DIR / 'mask.pl'
 PARAM_COLUMNS = ('id', 'kind', 'regex', 'sample', 'expect')
 TOKEN_COLUMNS = ('id', 'regex', 'sample', 'expect')
 PARAM_KINDS = ('flag', 'pos', 'env', 'header', 'url', 'config', 'blank')
+# State kinds: `block` opens a YAML block scalar, `pair` arms `value` rows for 3 lines.
+STATE_KINDS = ('block', 'pair', 'value')
 MODES = ('full', 'named')
 MAX_BYTES = 100000
 ID = re.compile(r'^[a-z0-9][a-z0-9-]*\Z')
@@ -25,16 +27,23 @@ TAG = re.compile(r'^S[0-9]+\Z')
 NONCE = re.compile(r'^[0-9a-f]{16}\Z')
 # One shell word: quoted with `s` inside the quotes, else bare (mixed quoting kept whole).
 _QUOTE_END = r'''(?=[\s;&|<>()'"`]|$)'''
+# Command substitution, balanced to three levels, else the rest of the line.
+_SUBST = (r'\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`')
+_PATH = r'''(?:(?:/|\./|~/)[\w.@%+:-]*(?:/[\w.@%+:-]*)+|[\w./~-]*\.(?:pem|key|crt|pub))'''
+_BARE = (r'(?:' + _SUBST + r'''|(?!\$\()[^\s'"\\;&|<>()`\x00]|\\[\s\S]|'[^']*'|'''
+         r'''"(?:[^"\\]|\\.)*")''')
 MACROS = {
     '{V}': (r"""(?:'(?<s>[^']*)'""" + _QUOTE_END
             + r'''|"(?<s>(?:[^"\\]|\\.)*)"''' + _QUOTE_END
-            + r'''|(?<s>(?:[^\s'"\\;&|<>()`\x00]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\.)*")+)'''
+            + r'|(?<s>' + _BARE + r'+(?:\$\([^\n]*)?|\$\([^\n]*)'
             + r"""|'(?<s>[^']+)$|"(?<s>[^"]+)$)"""),
     # Rest of the same logical line, continuation lines included.
     '{A}': r'[\s\S]*?',
     # Words that make a variable or key name a secret holder.
-    '{K}': (r'(?i:pass|pwd|secret|token|api[_-]?key|private[_-]?key|preshared[_-]?key'
-            r'|(?:encryption|signing|master|licen[cs]e|hmac)[_-]?key|credential|auth|salt|psk)'),
+    '{K}': (r'(?i:pass|pwd|pw|secret|token|key|credential|auth|salt|psk)'),
+    # Not a path-like value nor a public key line: those stay, whatever the name.
+    '{P}': (r'''(?!['"]?''' + _PATH + r'''['"]?(?:[\s;,})\]]|$))'''
+            r'''(?!['"]?(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-\S+|sk-\S+)\s+(?:AAAA|SECRET:))'''),
 }
 
 
@@ -108,7 +117,7 @@ def capture_groups(regex):
 def _check(rid, kind, regex):
     if not ID.match(rid):
         raise ValueError(f'bad rule id {rid!r}')
-    if kind not in PARAM_KINDS + ('token',):
+    if kind not in PARAM_KINDS + STATE_KINDS + ('token',):
         raise ValueError(f'{rid}: unknown kind {kind!r}')
     if '\t' in regex or '\n' in regex:
         raise ValueError(f'{rid}: tab or newline in regex')
