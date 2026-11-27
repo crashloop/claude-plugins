@@ -312,6 +312,42 @@ def test_json_argument_pairs_are_masked_in_named_mode():
     assert '/run/secrets/db' in got and '"--secret","--verbose"' in got
 
 
+# Fix round 2: short client flags inside docker JSON arrays and single command strings.
+CLIENT_FLAGS = [
+    '"Test":["CMD","mysql","-u","root","-pPLANTED_c1"]',
+    '"Test":["CMD","mysqladmin","ping","-p","PLANTED_c2"]',
+    '"Cmd":["redis-cli","-h","cache","-a","PLANTED_c3","ping"]',
+    '"Entrypoint":["redis-cli","-aPLANTED_c4"]',
+    '"Test":["CMD","mongosh","-u","admin","-p","PLANTED_c5","--eval","1"]',
+    '"Test":["CMD-SHELL","mysqladmin ping -u root -pPLANTED_c6 || exit 1"]',
+    '"Cmd":["redis-cli -a PLANTED_c7 ping"]',
+    '"Cmd":["sh","-c","mongosh -u admin -p PLANTED_c8 --eval 1"]',
+    '"Cmd":["redis-server --requirepass PLANTED_c9 --port 6379"]',
+]
+CLIENT_HARMLESS = ['"Cmd":["redis-cli","-p","6379","ping"]', '"Cmd":["mysql","-P","3306"]',
+                   '"Cmd":["mysql","-h","db","--port","3306"]']
+
+
+def test_short_client_flags_in_docker_arrays_are_masked():
+    got = mask.run_mask('\n'.join(CLIENT_FLAGS + CLIENT_HARMLESS) + '\n', salt='test-salt',
+                        mode='named').splitlines()
+    assert [n for n, line in enumerate(got) if 'PLANTED' in line] == []
+    assert got[len(CLIENT_FLAGS):] == CLIENT_HARMLESS
+    # The second check backs the mask: each unmasked form is a hit, no harmless one is.
+    for line in CLIENT_FLAGS:
+        assert scan.pattern_hits(line.encode()), line
+    for line in CLIENT_HARMLESS:
+        assert scan.pattern_hits(line.encode()) == [], line
+
+
+def test_json_client_row_reuses_the_shell_client_words():
+    rows = {r['id']: r['regex'] for r in mask.read_table(mask.PARAMS, mask.PARAM_COLUMNS)}
+    json_row = rows['config-json-client-flag']
+    for rid, words in (('flag-mysql-p', 'mysql|mariadb'), ('flag-redis-cli', 'redis-cli'),
+                       ('flag-mongo', 'mongo')):
+        assert words in rows[rid] and words in json_row, rid
+
+
 def test_imenv_names_with_spaces_and_bare_entries_are_masked():
     got = mask.run_mask('IMENV web A B=PLANTED_sp1\nIMENV web =PLANTED_sp2\n'
                         'IMENV web PLANTED_sp3\nIMENV web PATH=/usr/bin\n',

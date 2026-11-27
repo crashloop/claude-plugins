@@ -50,6 +50,10 @@ def test_clean_run_output_has_no_hit():
     ('client_secret: ' + 'PLANTED_3m', 'assignment'),
     ('"Args":["--requirepass","' + 'PLANTED_4r' + '"]', 'argument'),
     ('"Cmd": ["--api-key", "' + 'PLANTED_6t' + '"]', 'argument'),
+    ('"Cmd":["redis-server --requirepass ' + 'PLANTED_8w' + '"]', 'argument'),
+    ('"Test":["CMD","mysql","-u","root","-p' + 'PLANTED_2c' + '"]', 'client-flag'),
+    ('"Cmd":["redis-cli","-a","' + 'PLANTED_5d' + '"]', 'client-flag'),
+    ('mongosh -u admin -p ' + 'PLANTED_9e' + ' --eval 1', 'client-flag'),
     (AWS, 'aws-key-id'),
     ('bearer ' + JWT, 'jwt'),
 ])
