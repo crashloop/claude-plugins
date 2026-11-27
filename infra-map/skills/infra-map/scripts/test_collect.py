@@ -4,6 +4,8 @@ import gzip
 import hashlib
 import io
 import json
+import os
+import signal
 import stat
 import subprocess
 import threading
@@ -526,6 +528,36 @@ def test_collect_writes_outside_json(tmp_path, outside_calls, capsys):
     assert collect.collect(folders[2], dry_run=True, transport=fake()) == 0
     assert len(outside_calls['docs']) == 2
     assert not (run_dir(folders[2]) / 'net' / 'outside.json').exists()
+
+
+@pytest.mark.parametrize('sig, code', [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
+def test_a_signal_stops_every_host_session(tmp_path, sig, code):
+    made = []
+
+    def transport(host, script):  # a session that would run for a minute
+        made.append(collect._Process(['sh', '-c', 'sleep 60 & sleep 60; wait'], script))
+        return made[-1]
+    target = make_target(tmp_path, hosts=[{'id': 'a', 'ssh': 'a-alias'},
+                                          {'id': 'b', 'ssh': 'b-alias'}])
+    before = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+    timer = threading.Timer(1.0, os.kill, (os.getpid(), sig))
+    timer.start()
+    start = time.monotonic()
+    try:
+        got = collect.collect(target, transport=transport)
+    finally:
+        timer.cancel()
+    assert got == code and time.monotonic() - start < 5
+    assert len(made) == 2
+    for proc in made:
+        assert proc.proc.poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.killpg(proc.proc.pid, 0)  # no child of the session is left
+    run = run_dir(target)
+    meta = load(run / 'run.json')
+    assert meta['quarantined'] is True and meta['quarantine_reason'] == 'interrupted'
+    assert (run / 'QUARANTINED').read_text().startswith('interrupted')
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
 
 
 def test_ssh_forwards_nothing():

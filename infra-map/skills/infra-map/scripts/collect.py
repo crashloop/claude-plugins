@@ -3,9 +3,11 @@
 CLI: `python3 -I collect.py TARGET_DIR [--profile quick|deep] [--only ID] [--host ID]
 [--no-outside] [--dry-run]`. Exit codes: 0 done; 2 bad target or arguments; 3 quarantined
 (a hit, or an error before the second check passed); 4 a host was unreachable or its stream
-was cut (the others are still collected).
+was cut (the others are still collected); 130 or 143 interrupted by SIGINT or SIGTERM (every
+host session is closed and the run stays quarantined, reason `interrupted`).
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -122,6 +124,28 @@ def host_deadline(chosen):
     return min(sum(p.timeout for p in chosen) + DEADLINE_SLACK, DEADLINE_CAP)
 
 
+class Interrupted(BaseException):
+    """SIGINT or SIGTERM arrived during a run; `signum` names it."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+_LIVE, _LIVE_LOCK = set(), threading.Lock()  # host sessions running now
+
+
+def _close_live():
+    """Closes every running host session (TERM, a grace, KILL, reap); used on a signal."""
+    with _LIVE_LOCK:
+        live = list(_LIVE)
+    for source in live:
+        try:
+            getattr(source, 'close', lambda: None)()
+        except (ValueError, OSError):
+            pass  # a generator still running, or a process already gone
+
+
 def _receive(transport, host, script, deadline):
     """Reads a transport until it ends or the deadline passes.
 
@@ -133,6 +157,16 @@ def _receive(transport, host, script, deadline):
         source = iter(transport(host, script))
     except OSError:
         return b'', 'unreachable'
+    with _LIVE_LOCK:
+        _LIVE.add(source)
+    try:
+        return _read(source, deadline)
+    finally:
+        with _LIVE_LOCK:
+            _LIVE.discard(source)
+
+
+def _read(source, deadline):
     chunks, box = [], {}
 
     def pump():
@@ -326,15 +360,44 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
     outside = outside and only is None
     outside_doc = (doc if host is None else {**doc, 'hosts': hosts}) if outside else None
     try:
-        return _run(run, meta, doc, hosts, chosen, transport or default_transport,
-                    outside_doc)
+        with _signals_interrupt():
+            return _run(run, meta, doc, hosts, chosen, transport or default_transport,
+                        outside_doc)
+    except Interrupted as exc:  # every session is closed; the run stays refused
+        _fail_closed(run, meta, exc, reason='interrupted')
+        return 128 + exc.signum
     except Exception as exc:  # fail closed: any error after the marker quarantines the run
         return _fail_closed(run, meta, exc)
 
 
-def _fail_closed(run, meta, exc):
+@contextlib.contextmanager
+def _signals_interrupt():
+    """SIGINT and SIGTERM raise Interrupted in the main thread; the old handlers come back.
+
+    Host sessions run in their own process group, so a terminal's Ctrl-C reaches only
+    this process: the run closes them itself.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    seen = []
+
+    def handler(signum, frame):
+        if not seen:  # a second Ctrl-C must not cut the closing of the sessions short
+            seen.append(signum)
+            raise Interrupted(signum)
+    old = {s: signal.signal(s, handler) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, previous in old.items():
+            signal.signal(sig, previous)
+
+
+def _fail_closed(run, meta, exc, reason=None):
     """Leaves the run quarantined after an error; names the error type, never its text."""
-    reason = f'error: {type(exc).__name__}'
+    reason = reason or f'error: {type(exc).__name__}'
     try:
         _write_private(run / 'QUARANTINED', f'{reason}: the second check did not complete\n')
         _write_json(run / 'run.json', {**meta, 'quarantined': True,
@@ -372,13 +435,23 @@ def _outside(run, result):
 
 def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
     start, nonce = time.monotonic(), secrets.token_hex(8)
-    # The outside probes run beside the host streams, under their own deadline.
-    side = ThreadPoolExecutor(max_workers=1)
-    later = side.submit(_probe_outside, outside_doc) if outside_doc is not None else None
-    side.shutdown(wait=False)
-    with ThreadPoolExecutor(max_workers=max(1, min(MAX_HOSTS, len(hosts)))) as pool:
+    # The outside probes run beside the host streams, under their own deadline. A daemon
+    # thread: after a signal the run returns at once and the process may exit.
+    later = None
+    if outside_doc is not None:
+        later = {}
+        side = threading.Thread(target=lambda: later.update(out=_probe_outside(outside_doc)),
+                                daemon=True)
+        side.start()
+    pool = ThreadPoolExecutor(max_workers=max(1, min(MAX_HOSTS, len(hosts))))
+    try:
         results = list(pool.map(
             lambda h: _collect_host(h, chosen, nonce, doc, run, transport), hosts))
+    except BaseException:
+        _close_live()  # each reader then ends, so the pool's threads finish
+        raise
+    finally:
+        pool.shutdown(wait=True)
     cover, summary = {}, dict.fromkeys(bundle.STATUSES, 0)
     for res in results:
         got = bundle.coverage(res['sections'], res['expected'])
@@ -394,7 +467,8 @@ def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
     hits = [(res['id'], hit) for res in results if res['reachable']
             for hit in scan.scan_bundle(run / 'bundle' / f'{res["id"]}.txt.gz', workdir=run)]
     if later is not None:
-        hits += _outside(run, later.result())
+        side.join()  # bounded by the outside probes' own deadline
+        hits += _outside(run, later['out'])
     meta['elapsed_s'] = round(time.monotonic() - start, 1)
     meta['quarantined'], meta['quarantine_reason'] = bool(hits), 'hits' if hits else None
     if hits:
