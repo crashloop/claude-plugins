@@ -26,6 +26,7 @@ Three kinds hold state across lines, and a marker line resets them:
 | `block` | A YAML block scalar opens: the following lines that are blank or more indented than this line become one `SECRET:` line. |
 | `pair` | A name line holding a credential word: for the next 3 lines, `value` rows mask. |
 | `value` | Masks only inside a `pair` window. |
+| `heredoc` | Its capture `s` is the terminator of a here-document fed to a password reader (`sudo -S`, `passwd`, `mysql` and others): the body up to the terminator becomes one `SECRET:` line. |
 
 Their `sample` is a line the row leaves unchanged and `expect` repeats it; their tests are
 `test_yaml_block_scalars` and `test_name_value_pairs_across_lines`. Put them last in the
@@ -37,11 +38,16 @@ table.
    group: `mask.rules_text()` refuses a second capturing group. Duplicate `(?<s>` names in
    alternatives are fine; the filter masks the first that matched.
 2. Macros: `{V}` is one shell word (bare, `'single'` or `"double"`, `s` inside the quotes);
-   `{A}` is the rest of the logical line, continuation lines included; `{K}` is a word that
+   `{A}` is the rest of the logical line, continuation lines included, up to the next
+   occurrence of the command: the regex text from its first `\b` to its first `{A}`. That
+   keeps a match inside one command and the scan linear; `{K}` is a word that
    makes a name a secret holder (`pass`, `pwd`, `pw`, `secret`, `token`, `key`, `credential`,
    `auth`, `salt`, `psk`); `{P}`, placed before a value, exempts a path-like value (starts
    with `/`, `./` or `~/`, or ends in `.pem`, `.key`, `.crt` or `.pub`) and a public key
-   line. Rules compile with `(?am)`: `^` and `$` anchor each physical line, also inside a
+   line. Every rule must stay close to linear time on a 1 MB line
+   (`test_every_row_is_linear_on_a_1_mb_line`): anchor at `^`, or start at a literal, and
+   use atomic groups or possessive quantifiers for scans. Rules compile with `(?am)`:
+   `^` and `$` anchor each physical line, also inside a
    joined continuation, and `\w` and `\s` are ASCII.
 3. `sample` is one line the row must mask. `expect` is the same line with `§` where the mask
    stands, exactly once. Secrets are fake: `PLANTED_<n>`. In `tokens.tsv`, put one `~` inside

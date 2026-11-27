@@ -2,6 +2,8 @@
 
 Every secret here is fake. Real token shapes carry one `~` that `unmark` removes before use.
 """
+import concurrent.futures
+import os
 import re
 import time
 
@@ -78,6 +80,7 @@ def check_rows(rows, kind_of, params, tokens):
         if got != expected(row, kind_of(row)) + '\n':
             failures.append(row['id'])
     assert not failures, failures
+    rows = [row for row in rows if kind_of(row) not in mask.STATE_KINDS]
     joined = ''.join(row['sample'] + '\n' for row in rows)
     want = [expected(row, kind_of(row)) for row in rows]
     got = run(joined, mode='named').split('\n')[:-1]
@@ -428,3 +431,91 @@ def test_anchored_rules_after_a_continuation():
                                   'SSH_KEY_PATH=/root/.ssh/id_ed25519', 'tls_key: ./certs/a.pem'])
 def test_named_mode_keeps_image_refs_and_paths(line):
     assert run(line + '\n', mode='named') == line + '\n'
+
+
+# Fix round 2.
+@pytest.mark.parametrize('line,secret', [
+    ('{"Key": "DB_PASSWORD", "Value": "PLANTED_e1"}', 'PLANTED_e1'),
+    ('{"key": "app/db/password", "flags": 0, "value": "PLANTED_e2"}', 'PLANTED_e2'),
+    ('{"name": "DB_PASSWORD", "slotSetting": false, "value": "PLANTED_e3"}', 'PLANTED_e3'),
+    ('{"value": "PLANTED_e4", "slotSetting": true, "name": "API_TOKEN"}', 'PLANTED_e4'),
+    ('{"name": "DB_PASSWORD", "value": ["PLANTED_e5"]}', 'PLANTED_e5'),
+    ('yes PLANTED_e6 | passwd bob', 'PLANTED_e6'),
+    ('echo PLANTED_e7 | openssl passwd -6 -stdin', 'PLANTED_e7'),
+    ('echo PLANTED_e8 | htpasswd -i /etc/nginx/.htpasswd admin', 'PLANTED_e8'),
+    ('echo PLANTED_e9 | mkpasswd -s -m sha-512', 'PLANTED_e9'),
+    ('echo PLANTED_f1 | sshpass ssh host uptime', 'PLANTED_f1'),
+    ('vpnuser pptpd PLANTED_f2 *', 'PLANTED_f2'),
+    ('mx1:relay:PLANTED_f3', 'PLANTED_f3'),
+    ('127.0.0.1:6379> AUTH PLANTED_f4', 'PLANTED_f4'),
+    ('AUTH PLANTED_f5', 'PLANTED_f5'),
+    ('<key>SMTPPassword</key><string>PLANTED_f6</string>', 'PLANTED_f6'),
+])
+def test_round_two_forms_are_masked(line, secret):
+    want = line.replace(secret, secret_fp(secret), 1) + '\n'
+    for mode in ('named', 'full'):
+        assert run(line + '\n', mode=mode) == want
+
+
+@pytest.mark.parametrize('line', ['{"Key": "Name", "Value": "web-1"}',
+                                  '"Tags": [{"Key": "Owner", "Value": "ops"}],',
+                                  '<key>CFBundleIdentifier</key><string>org.example.app</string>',
+                                  'Thread(s) per core:              2',
+                                  'RequestHeader set X-Request-Id "abc"'])
+def test_pair_labels_are_not_credentials(line):
+    assert run(line + '\n', mode='named') == line + '\n'
+
+
+@pytest.mark.parametrize('head,body,term', [
+    ('sudo -S apt update <<EOF', ['PLANTED_h1'], 'EOF'),
+    ("cat <<'EOF' | passwd --stdin bob", ['PLANTED_h2'], 'EOF'),
+    ('mysql -uroot <<-SQL', ["\tALTER USER a IDENTIFIED BY 'PLANTED_h3';"], '\tSQL'),
+    ('sshpass ssh host <<"END"', ['PLANTED_h4', 'second'], 'END'),
+])
+def test_here_documents_are_masked(head, body, term):
+    text = f'{head}\n' + '\n'.join(body) + f'\n{term}\nafter\n'
+    got = run(text, mode='named')
+    assert got == f'{head}\n{secret_fp(chr(10).join(body))}\n{term}\nafter\n'
+
+
+def test_here_document_state_resets_at_a_marker():
+    text = f'sudo -S ls <<EOF\nPLANTED_h5\n@@IM1 {NONCE} done S0\nvisible\n'
+    assert run(text, mode='named') == (
+        f'sudo -S ls <<EOF\n{secret_fp("PLANTED_h5")}\n@@IM1 {NONCE} done S0\nvisible\n')
+    plain = 'cat <<EOF > /etc/motd\nWelcome\nEOF\n'
+    assert run(plain, mode='named') == plain
+
+
+def test_armor_does_not_hide_a_key_tail():
+    longs = ['PLANTEDarmor' + c * 52 for c in 'AB']
+    end = pem('RSA', ['x']).split('\n')[-1]
+    text = ('-----BEGIN CERTIFICATE-----\nMIIBcut\n' + '\n'.join(longs)
+            + '\nPLANTEDtail==\n' + end + '\n')
+    got = run(text, mode='named')
+    assert 'PLANTED' not in got and got.startswith('-----BEGIN CERTIFICATE-----\nMIIBcut\n')
+
+
+def _budget_lines(sample):
+    """Two 1 MB lines: the sample's first word repeated, and the sample repeated."""
+    word = (sample.split() or [sample])[0]
+    return [((unit + ' ') * (1000000 // (len(unit) + 1) + 1))[:1000000]
+            for unit in (word, sample)]
+
+
+def test_every_row_is_linear_on_a_1_mb_line():
+    """Budget: 5 s per 1 MB line for every row of both tables (measured worst in the report)."""
+    jobs = [(r['id'], line) for r in param_rows() + token_rows()
+            for line in _budget_lines(r['sample'])]
+    shapes = ['poll user ', 'poll pass ', 'echo a ', "more_set_headers -s 'X-Api-Key: ",
+              '$(', '- name: DB_PASSWORD value: x ', 'user ', '(echo a; ']
+    jobs += [('shape ' + unit, (unit * (1000000 // len(unit) + 1))[:1000000]) for unit in shapes]
+
+    def timed(job):
+        start = time.monotonic()
+        run(job[1] + '\n', mode='full')
+        return time.monotonic() - start, job[0]
+
+    workers = max(1, (os.cpu_count() or 2) // 2)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(timed, jobs))
+    assert [(rid, round(t, 1)) for t, rid in results if t >= 5.0] == []

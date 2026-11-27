@@ -29,9 +29,10 @@ die "mask: bad IM_NONCE\n" unless $NONCE eq '' || $NONCE =~ /\A[0-9a-f]{16}\z/;
 my $PIECE = 3900;
 my $JOIN_MAX = 64;
 
-# Masking rules, plus the state kinds: block (YAML block scalar), pair and value.
+# Masking rules, plus the state kinds: block (YAML block scalar), pair, value and heredoc
+# (its capture s is the terminator of a here-document whose body is masked).
 # (?m) lets ^ and $ anchor each physical line of a joined continuation.
-my (@RULES, @BLOCK, @PAIR, @VALUE);
+my (@RULES, @BLOCK, @PAIR, @VALUE, @HEREDOC);
 for my $rule (split /\n/, defined $ENV{IM_RULES} ? $ENV{IM_RULES} : '') {
     next if $rule eq '';
     my ($kind, $id, $re) = split /\t/, $rule, 3;
@@ -39,7 +40,7 @@ for my $rule (split /\n/, defined $ENV{IM_RULES} ? $ENV{IM_RULES} : '') {
     my $qr = eval { qr/(?am)$re/ };
     die "mask: rule $id does not compile\n" unless $qr;
     my $list = $kind eq 'block' ? \@BLOCK : $kind eq 'pair' ? \@PAIR
-        : $kind eq 'value' ? \@VALUE : \@RULES;
+        : $kind eq 'value' ? \@VALUE : $kind eq 'heredoc' ? \@HEREDOC : \@RULES;
     push @$list, [$kind eq 'blank', $qr];
 }
 die "mask: no rules\n" unless @RULES;
@@ -98,18 +99,16 @@ sub apply_rule {
     if (index($text, 'SECRET:') >= 0 || index($text, 'REDACTED') >= 0) {
         while ($text =~ /$PROT/g) { push @prot, $-[0], $+[0] }
     }
-    my ($out, $pos) = ('', 0);
+    my ($out, $pos, $k) = ('', 0, 0);
     while ($text =~ /$re/g) {
         my $i = 1;
         $i++ while $i < @- && !defined $-[$i];
         next if $i >= @-;
         my ($from, $to) = ($-[$i], $+[$i]);
         next if $from == $to || $from < $pos;
-        my $seen = 0;
-        for (my $k = 0; $k < @prot; $k += 2) {
-            if ($from < $prot[$k + 1] && $to > $prot[$k]) { $seen = 1; last }
-        }
-        next if $seen;
+        # Captures move left to right, so one pointer walks the protected spans.
+        $k += 2 while $k < @prot && $prot[$k + 1] <= $from;
+        next if $k < @prot && $prot[$k] < $to;
         my $secret = substr($text, $from, $to - $from);
         $out .= substr($text, $pos, $from - $pos) . ($blank ? 'REDACTED' : fp($secret));
         $pos = $to;
@@ -160,7 +159,8 @@ sub randomize {
 sub mask_text {
     my ($text) = @_;
     $text =~ s/$BEGIN([\s\S]*?)$END/keep_or_fp($1)/ge;
-    $text =~ s{<($VPN)>([\s\S]*?)</\1>}{
+    # Inline key blocks on one line; a short body is a label, such as a plist <key>.
+    $text =~ s{<($VPN)>([\s\S]{32,}?)</\1>}{
         my ($t, $b) = ($1, $2);
         "<$t>" . keep_or_fp($b) . "</$t>"
     }ge;
@@ -189,6 +189,7 @@ my @run;         # held base64-like lines [text, newline, short]: maybe a key wi
 my $armor = 0;   # inside a public PEM block such as a certificate
 my $yaml;        # a YAML block scalar being read, after a credential key
 my $pair = 0;    # lines left in which value rows apply, after a credential name line
+my $heredoc;     # a here-document body being read: {term, tabs, body}
 
 # Key body lines: 64 to 76 base64 characters, not all hex; a short line may end the body.
 my $LONG = qr{\A(?=[^\r]*[g-zG-Z+/])[A-Za-z0-9+/]{64,76}={0,2}\r?\z};
@@ -215,6 +216,36 @@ sub flush_pend {
         $raw =~ /\A([ \t]*)/;
         $yaml = {indent => length $1, body => []};
     }
+    for my $r (@HEREDOC) {
+        next unless $raw =~ $r->[1];
+        my $i = 1;
+        $i++ while $i < @- && !defined $-[$i];
+        my $term = substr($raw, $-[$i], $+[$i] - $-[$i]);
+        my $tabs = substr($raw, 0, $-[$i]) =~ /<<-\s*['"]?\z/ ? 1 : 0;
+        $heredoc = {term => $term, tabs => $tabs, body => []};
+        last;
+    }
+}
+
+# A here-document body becomes one SECRET line; the terminator line passes.
+sub close_heredoc {
+    my $h = $heredoc;
+    $heredoc = undef;
+    return unless $h && @{$h->{body}};
+    my @b = @{$h->{body}};
+    out_line(@b == 1 && $b[0] =~ /\A(?:$PROT)\z/ ? $b[0] : fp(join "\n", @b), 1);
+}
+
+sub heredoc_line {
+    my ($line, $nl) = @_;
+    my $bare = no_cr($line);
+    $bare =~ s/\A\t+// if $heredoc->{tabs};
+    if ($bare eq $heredoc->{term}) {
+        close_heredoc();
+        out_line($line, $nl);
+        return;
+    }
+    push @{$heredoc->{body}}, no_cr($line);
 }
 
 sub emit_raw {
@@ -230,13 +261,14 @@ sub no_cr {
 }
 
 # Held base64-like lines: two or more long lines are one key body, else plain lines.
+# Inside public armour (a certificate) they stay plain unless an orphan private END follows.
 # A short last line joins the body only before an END line (see orphan_end).
 sub resolve_run {
     return unless @run;
     my @r = @run;
     @run = ();
     my $tail = $r[-1][2] ? pop @r : undef;
-    if (@r >= 2) {
+    if (@r >= 2 && !$armor) {
         emit_raw(fp(join "\n", map { no_cr($_->[0]) } @r), $r[-1][1]);
     } else {
         emit_raw($_->[0], $_->[1]) for @r;
@@ -323,6 +355,7 @@ sub reset_state {
     resolve_run();
     flush_pend();
     close_yaml();
+    close_heredoc();
     ($pair, $armor) = (0, 0);
 }
 
@@ -333,6 +366,10 @@ while (defined(my $line = <STDIN>)) {
         reset_state();
         out_line($line, $nl);
         $MODE = $mode if defined $mode;
+        next;
+    }
+    if ($heredoc) {
+        heredoc_line($line, $nl);
         next;
     }
     next if $yaml && yaml_takes($line);
@@ -346,7 +383,9 @@ while (defined(my $line = <STDIN>)) {
         $blk = $b;
         next;
     }
-    if (!@pend && !$armor) {
+    # Public armour ends at any END line, a blank line or a marker.
+    my $ending = $line =~ /-----END / || $line =~ /\A\s*\z/;
+    if (!@pend) {
         if ($line =~ $LONG) {
             resolve_run() if @run && $run[-1][2];
             push @run, [$line, $nl, 0];
@@ -358,14 +397,15 @@ while (defined(my $line = <STDIN>)) {
             next;
         }
     }
-    if (!$armor && $line =~ $END && $line !~ $BEGIN) {
+    if ($line =~ $END && $line !~ $BEGIN) {
+        $armor = 0;
         flush_pend();
         orphan_end($line, $nl);
         next;
     }
     resolve_run();
+    $armor = 0 if $ending;
     $armor = 1 if $line =~ /-----BEGIN (?![^-]*PRIVATE)[A-Z0-9 ]+-----/;
-    $armor = 0 if $line =~ /-----END [A-Z0-9 ]+-----/;
     push @pend, [$line, $nl];
     next if $nl && @pend < $JOIN_MAX && $line =~ /(?<!\\)(?:\\\\)*\\\r?\z/;
     flush_pend();

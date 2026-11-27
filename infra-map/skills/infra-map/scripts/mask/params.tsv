@@ -2,8 +2,12 @@
 # Columns, tab-separated: id kind regex sample expect. Rows run in order; a value that an
 # earlier row masked is never masked again. Regex cells may pass 100 characters.
 # kind: flag pos env header url config, or blank (the capture becomes REDACTED).
+# State kinds, last in the table: block (YAML block scalar), pair and value (name/value
+# pairs across lines), heredoc (the capture is the terminator; the body is masked).
 # regex: Perl, the secret inside the named capture s, no other capturing group.
-# Macros: {V} one shell word, s inside the quotes; {A} the rest of the logical line;
+# Macros: {V} one shell word, s inside the quotes; {A} the rest of the logical line, up
+# to the next occurrence of the command (the text from the first \b to {A}); {P} before a
+# value exempts a path or a public key line;
 # {K} a word that makes a name a secret holder (pass, pwd, secret, token, api key, auth).
 # sample: one line the row must mask; expect: the same line with a section sign where the
 # fingerprint or REDACTED stands.
@@ -17,26 +21,27 @@ config-htpasswd	config	^[\w.@+-]+:(?<s>[!*]{0,2}(?:\$(?:apr1|2[abxy]?|1|5|6|y|gy
 config-rsyncd-secrets	config	^@?[\w.+-]+:(?!//)(?!(?:sha\d+|md5):)(?![^:\s]*[./@])(?![0-9a-fA-F]{32,}\s*$)(?!(?:latest|stable|alpine|slim|edge|main|master|mainline|bookworm|bullseye|buster|jammy|focal|noble|nightly)\s*$)(?<s>[^:\s]{6,})\s*$	backup:PLANTED_3	backup:§
 config-ipsec-secrets	config	(?i)^\s*(?:[^:#\s][^:#]*?\s*)?:\s*(?:PSK|EAP|XAUTH|NTLM|PIN|P12)\s+(?:"(?<s>[^"]*)"|\'(?<s>[^\']*)\'|(?<s>\S+))	vpn.example %any : PSK "PLANTED_68"	vpn.example %any : PSK "§"
 config-sasl-passwd	config	^\s*(?:\[[^\]\s]+\](?::\d+)?|[\w.-]+:\d+|[\w.+-]+@[\w.-]+)\s+[^\s:]+:(?<s>\S+)\s*$	[smtp.example]:587 relay:PLANTED_69	[smtp.example]:587 relay:§
-config-exim-passwd	config	^\s*(?:\*|[\w*-]+(?:\.[\w-]+)+):[^:\s]+:(?<s>[^:\s]+)\s*$	*.mail.example:relay:PLANTED_70	*.mail.example:relay:§
-config-chap-secrets	config	^\s*(?:"[^"]*"|[^\s#"]+)\s+(?:\*|"\*")\s+(?:"(?<s>[^"]*)"|(?<s>[^\s"*][^\s"]*))(?:\s+(?:\*|[\d./]+|"[^"]*"))*\s*$	vpnuser * PLANTED_71 *	vpnuser * § *
+config-exim-passwd	config	^\s*(?!\d+:)(?:\*|[\w*-]+(?:\.[\w-]+)*):[^:\s]+:(?!\d+\s*$)(?<s>[^:\s]+)\s*$	mx1:relay:PLANTED_70	mx1:relay:§
+config-chap-secrets	config	^\s*(?:"[^"]*"|[^\s#"]+)\s+(?:(?:\*|"\*")\s+(?:"(?<s>[^"]*)"|(?<s>[^\s"*][^\s"]*))(?:\s+(?:\*|[\d./]+|"[^"]*"))*|(?:"[^"]*"|[\w.-]+)\s+(?:"(?<s>[^"]*)"|(?<s>[^\s"*][^\s"]*(?<!:)))(?:\s+(?:\*|-|\d+\.\d+\.\d+\.\d+(?:/\d+)?))+)\s*$	vpnuser pptpd PLANTED_93 *	vpnuser pptpd § *
 config-redis-acl	config	(?i)(?:\bACL\s+SETUSER|^\s*user)\s+\S+(?:\s+\S+)*?\s>(?<s>\S+)	user default on >PLANTED_72 ~* +@all	user default on >§ ~* +@all
 config-pgbouncer-userlist	config	^\s*"[^"\s]+"\s+"(?<s>[^"]*)"\s*$	"app" "PLANTED_73"	"app" "§"
-config-fetchmail	config	(?i)\b(?:poll|user(?:name)?)\b{A}\s(?:password|pass|passwd)\s+(?:is\s+)?(?![=:-]){V}	poll mail.example protocol imap user "bob" password "PLANTED_74"	poll mail.example protocol imap user "bob" password "§"
+config-fetchmail	config	(?i)^\s*(?:poll|skip|defaults|user(?:name)?)\b[^\n]*?\s(?:password|pass|passwd)\s+(?:is\s+)?(?![=:-]){V}	poll mail.example protocol imap user "bob" password "PLANTED_74"	poll mail.example protocol imap user "bob" password "§"
 config-space	config	(?i)^\s*(?:requirepass|masterauth|rpcpassword|bindpw|rootpw|auth_pass|sasl_password)\s+(?!=)(?<s>\S(?:.*\S)?)\s*$	requirepass PLANTED_5	requirepass §
 config-line	config	^\s*(?:-\s+)?(?:(?:export|set|readonly|local|declare(?:\s+-\w+)?|var|let|const|my|our)\s+)?[$@]?(?:[\w$]+(?:->|::))*(?!(?:OLD)?PWD\s*=)[\w.-]*{K}[\w.-]*\s*(?::=|=>|=|:(?!:))\s*{P}(?!(?:!vault\s*)?[|>][0-9+-]*\s*(?:#.*)?$)(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	db_password = PLANTED_6 has spaces	db_password = §
 config-netrc	config	(?:\b(?:machine|default)\b{A}\s(?:password|passwd|account)|^\s*password)\s+(?![=:-]){V}	machine ftp.example login deploy password PLANTED_4	machine ftp.example login deploy password §
 config-setenv	config	(?i)^\s*(?:SetEnv|fastcgi_param|uwsgi_param|scgi_param|env)\s+[\w.-]*{K}[\w.-]*\s+{P}(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	SetEnv DB_PASS PLANTED_63	SetEnv DB_PASS §
 config-fpm-env	config	^\s*env\[[\w.-]*{K}[\w.-]*\]\s*=\s*{P}(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	env[DB_PASSWORD] = PLANTED_64	env[DB_PASSWORD] = §
-config-json	config	"[\w.-]*{K}[\w.-]*"\s*:\s*{P}(?:"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"\[{]+))	{"user": "app", "api_token": "PLANTED_7"}	{"user": "app", "api_token": "§"}
+config-json	config	(?!"(?i:key|name)")"[\w.-]*{K}[\w.-]*"\s*:\s*{P}(?:"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"\[{]+))	{"user": "app", "api_token": "PLANTED_7"}	{"user": "app", "api_token": "§"}
 config-define	config	\b(?:define|ini_set|putenv)\s*\(\s*['"][\w.-]*{K}[\w.-]*['"]\s*,\s*(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)")	define('DB_PASSWORD', 'PLANTED_8');	define('DB_PASSWORD', '§');
-config-quoted-key	config	(?:'[\w.-]*{K}[\w.-]*'|"[\w.-]*{K}[\w.-]*")\]?\s*(?:=>|=|:)\s*{P}(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)")	$cfg['Servers'][$i]['password'] = 'PLANTED_9';	$cfg['Servers'][$i]['password'] = '§';
-config-xml-element	config	<(?=[\w.:-]*{K})[\w.:-]+(?:\s[^>]*)?>(?<s>[^<]+)</	<smtpPassword>PLANTED_10</smtpPassword>	<smtpPassword>§</smtpPassword>
+config-quoted-key	config	(?!["'](?i:key|name)["'])(?:'[\w.-]*{K}[\w.-]*'|"[\w.-]*{K}[\w.-]*")\]?\s*(?:=>|=|:)\s*{P}(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)")	$cfg['Servers'][$i]['password'] = 'PLANTED_9';	$cfg['Servers'][$i]['password'] = '§';
+config-xml-element	config	<(?!key>)(?=[\w.:-]*{K})[\w.:-]+(?:\s[^>]*)?>(?<s>[^<]+)</	<smtpPassword>PLANTED_10</smtpPassword>	<smtpPassword>§</smtpPassword>
 config-xml-keyvalue	config	\b(?:key|name)\s*=\s*["'][\w.-]*{K}[\w.-]*["']\s+value\s*=\s*(?:"(?<s>[^"]*)"|'(?<s>[^']*)')	<add key="ClearTextPassword" value="PLANTED_11" />	<add key="ClearTextPassword" value="§" />
 config-quoted-assign	config	(?<![\w.:-])(?!(?:key|name)\s*=)(?=[\w.:-]*{K})[\w.:-]+\s*=\s*{P}(?:"(?<s>(?:[^"\\]|\\.)*)"|'(?<s>(?:[^'\\]|\\.)*)')	<user name="app" password="PLANTED_12 x"/>	<user name="app" password="§"/>
-config-json-namevalue	config	"(?i:name|key)"\s*:\s*"[\w.-]*{K}[\w.-]*"\s*,\s*"(?i:value)"\s*:\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"]+))	{"name": "DB_PASSWORD", "value": "PLANTED_75"}	{"name": "DB_PASSWORD", "value": "§"}
-config-json-valuename	config	"(?i:value)"\s*:\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"]+))\s*,\s*"(?i:name|key)"\s*:\s*"[\w.-]*{K}[\w.-]*"	{"value": "PLANTED_76", "name": "API_TOKEN"}	{"value": "§", "name": "API_TOKEN"}
+config-json-namevalue	config	"(?i:name|key)"\s*:\s*"[\w./-]*{K}[\w./-]*"\s*,(?>(?:(?!"(?i:value|name|key)"\s*:)(?:[^{}"]|"(?:[^"\\]|\\.)*"))*)"(?i:value)"\s*:\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|\[\s*"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"\[]+))	{"name": "DB_PASSWORD", "slotSetting": false, "value": "PLANTED_90"}	{"name": "DB_PASSWORD", "slotSetting": false, "value": "§"}
+config-json-valuename	config	"(?i:value)"\s*:\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|\[\s*"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"\[]+))(?=\s*,(?>(?:(?!"(?i:value|name|key)"\s*:)(?:[^{}"]|"(?:[^"\\]|\\.)*"))*)"(?i:name|key)"\s*:\s*"[\w./-]*{K}[\w./-]*")	{"value": "PLANTED_76", "flags": 0, "key": "app/db/password"}	{"value": "§", "flags": 0, "key": "app/db/password"}
 config-yaml-namevalue	config	(?i:name|key)\s*:\s*["']?[\w.-]*{K}[\w.-]*["']?\s*,\s*(?i:value)\s*:\s*(?:"(?<s>[^"]*)"|'(?<s>[^']*)'|(?<s>[^\s,}]+))	- {name: DB_PASSWORD, value: PLANTED_77}	- {name: DB_PASSWORD, value: §}
 config-xml-namevalue	config	<name>\s*[\w.-]*{K}[\w.-]*\s*</name>\s*<value>(?<s>[^<]*)</value>	<property><name>fs.s3a.secret.key</name><value>PLANTED_78</value></property>	<property><name>fs.s3a.secret.key</name><value>§</value></property>
+config-plist-keyvalue	config	<key>\s*[\w.-]*{K}[\w.-]*\s*</key>\s*<string>(?<s>[^<]*)</string>	<key>SMTPPassword</key><string>PLANTED_91</string>	<key>SMTPPassword</key><string>§</string>
 url-userinfo	url	\b[A-Za-z][\w+.-]*://[^\s/@:'"]*:(?<s>[^\s/'"]+)@	DATABASE_URL_RO mysql://app:PLANTED_13@db.internal:3306/shop	DATABASE_URL_RO mysql://app:§@db.internal:3306/shop
 url-user-token	url	\b[A-Za-z][\w+.-]*://(?<s>[^\s/@:'"]{16,})@	git remote add o https://PLANTED_66_0000000000000@git.example/a/b.git	git remote add o https://§@git.example/a/b.git
 url-query	url	(?i)[?&;](?:[\w.-]*[_.-])?(?:password|passwd|pass|pwd|token|api_?key|secret|sig|signature|key|auth|credential)=(?<s>[^&\s'"#;]+)	GET /api/v1/items?id=4&access_token=PLANTED_14&page=2 HTTP/1.1	GET /api/v1/items?id=4&access_token=§&page=2 HTTP/1.1
@@ -53,7 +58,8 @@ flag-mysqladmin-password	flag	\bmysqladmin\b{A}\spassword\s+{V}	mysqladmin -uroo
 flag-ssh-keygen	flag	\bssh-keygen\b{A}\s-[NP]\s*{V}	ssh-keygen -t ed25519 -N PLANTED_82 -f /root/.ssh/k	ssh-keygen -t ed25519 -N § -f /root/.ssh/k
 flag-ssh-keygen-second	flag	\bssh-keygen\b{A}\s-[NP]\s*\S+{A}\s-[NP]\s*{V}	ssh-keygen -p -P SECRET:0123456789ab -N PLANTED_89 -f k	ssh-keygen -p -P SECRET:0123456789ab -N § -f k
 flag-redis-auth	flag	\bredis-cli\b{A}\s(?i:auth)\s+(?:(?:'[^']*'|"[^"]*"|[^\s'"]+)\s+)?{V}	redis-cli -h cache AUTH PLANTED_83	redis-cli -h cache AUTH §
-flag-mkpasswd	flag	\bmkpasswd\b(?:\s+(?:-[mSR]|--(?:method|salt|rounds))(?:=|\s+)\S+|\s+-\w+)*\s+(?!-){V}	mkpasswd -m sha-512 PLANTED_84	mkpasswd -m sha-512 §
+flag-redis-auth-line	flag	(?i)(?:^\s*|>\s*)auth\s+(?:(?:'[^']*'|"[^"]*"|[^\s'"]+)\s+)?{V}\s*$	127.0.0.1:6379> AUTH PLANTED_94	127.0.0.1:6379> AUTH §
+flag-mkpasswd	flag	\bmkpasswd\b(?>(?:\s+(?:-[mSRP]|--(?:method|salt|rounds|password-fd))(?:=|\s+)\S+|\s+-\w+)*)\s+(?!-){V}	mkpasswd -m sha-512 PLANTED_84	mkpasswd -m sha-512 §
 flag-openssl-passwd	flag	\bopenssl\s+passwd\b(?:\s+(?:-(?:salt|in)\s+\S+|-\S+))*\s+(?!-){V}	openssl passwd -6 -salt abc PLANTED_85	openssl passwd -6 -salt abc §
 flag-sshpass	flag	\bsshpass\b{A}\s-p\s*{V}	sshpass -p PLANTED_22 ssh -p 23 user@backup.example	sshpass -p § ssh -p 23 user@backup.example
 flag-curl-user	flag	\bcurl\b{A}(?<=[\s'"])(?:-u|--user|--proxy-user|-U)(?:=|\s*)(?:'[^':]*:(?<s>[^']*)'|"[^":]*:(?<s>(?:[^"\\]|\\.)*)"|[^\s:'"]*:(?<s>[^\s'"]+))	curl -s -u deploy:PLANTED_23 https://repo.example/upload	curl -s -u deploy:§ https://repo.example/upload
@@ -86,10 +92,11 @@ pos-htpasswd-b	pos	\bhtpasswd\s+(?:-[A-Za-z]+\s+)*-(?![A-Za-z]*n)(?=[A-Za-z]*b)[
 pos-rabbitmqctl	pos	\brabbitmqctl\b{A}\s(?:add_user|change_password)\s+(?:'[^']*'|"[^"]*"|\S+)\s+{V}	rabbitmqctl add_user monitor PLANTED_50	rabbitmqctl add_user monitor §
 pos-chpasswd-echo	pos	\b(?:echo|printf)\s+(?:-[neE]+\s+)?['"]?[\w.-]+:(?<s>[^\s:'"]+)['"]?\s*\|\s*(?:sudo\s+)?chpasswd\b	echo "deploy:PLANTED_51" | chpasswd	echo "deploy:§" | chpasswd
 pos-chpasswd-here	pos	\bchpasswd\b{A}<<<\s*['"]?[\w.-]+:(?<s>[^\s'"]+)	chpasswd <<< 'deploy:PLANTED_52'	chpasswd <<< 'deploy:§'
-pos-passwd-stdin	pos	\b(?:echo|printf)\s+(?:-[neE]+\s+)?(?:(?:'%s\\n'|"%s\\n"|'%s'|"%s")\s+)?{V}\s*\|\s*(?:sudo\s+(?=\S*passwd))?(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--(?:password-stdin|passphrase-fd|stdin)\b)	echo PLANTED_53 | sudo -S apt-get update	echo § | sudo -S apt-get update
-pos-stdin-subshell	pos	\b(?:echo|printf)\s+(?:-[neE]+\s+)?{V}(?=[^|]*\)\s*\|\s*(?:sudo\s+)?(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--(?:password-stdin|passphrase-fd|stdin)\b))	(echo PLANTED_86; sleep 1) | smbpasswd -s -a bk	(echo §; sleep 1) | smbpasswd -s -a bk
+pos-passwd-stdin	pos	\b(?:echo|printf|yes)\s+(?:-[neE]+\s+)?(?:(?:'%s\\n'|"%s\\n"|'%s'|"%s")\s+)?{V}\s*\|\s*(?:sudo\s+(?=\S*passwd))?(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sshpass\b(?![^|;&]*\s-[pfde])|htpasswd\b[^|;&]*?\s-\w*i\b|mkpasswd\b[^|;&]*?\s(?:-\w*s\b|--stdin\b)|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--?(?:password-stdin|passphrase-fd|stdin)\b)	echo PLANTED_53 | sudo -S apt-get update	echo § | sudo -S apt-get update
+pos-stdin-subshell	pos	\(\s*(?:echo|printf|yes)\s+(?:-[neE]+\s+)?{V}(?=(?>[^()|]*)\)\s*\|\s*(?:sudo\s+)?(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sshpass\b(?![^|;&]*\s-[pfde])|htpasswd\b[^|;&]*?\s-\w*i\b|mkpasswd\b[^|;&]*?\s(?:-\w*s\b|--stdin\b)|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--?(?:password-stdin|passphrase-fd|stdin)\b))	(echo PLANTED_86; sleep 1) | smbpasswd -s -a bk	(echo §; sleep 1) | smbpasswd -s -a bk
+pos-stdin-subshell-last	pos	;\s*(?:echo|printf)\s+(?:-[neE]+\s+)?{V}(?=\s*\)\s*\|\s*(?:sudo\s+)?(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sshpass\b(?![^|;&]*\s-[pfde])|htpasswd\b[^|;&]*?\s-\w*i\b|mkpasswd\b[^|;&]*?\s(?:-\w*s\b|--stdin\b)|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--?(?:password-stdin|passphrase-fd|stdin)\b))	(sleep 1; echo PLANTED_92) | smbpasswd -s -a bk	(sleep 1; echo §) | smbpasswd -s -a bk
 pos-echo-to-secret-file	pos	\b(?:echo|printf)\s+(?:-[neE]+\s+)?{V}\s*>>?\s*\S*(?i:auth|pass|secret|cred|token|key)	printf "vpnuser\nPLANTED_87\n" > /etc/openvpn/auth.txt	printf "§" > /etc/openvpn/auth.txt
-pos-passwd-here	pos	\b(?:passwd|chpasswd|smbpasswd|cryptsetup|kinit|vncpasswd|sudo\b[^|;&<]*?\s-\w*S\b|[^|;&<]*?\s--(?:password-stdin|passphrase-fd|stdin)\b){A}<<<\s*{V}	sudo -S systemctl restart nginx <<< PLANTED_54	sudo -S systemctl restart nginx <<< §
+pos-passwd-here	pos	^(?>[^<\n]*?(?:\b(?:passwd|chpasswd|smbpasswd|cryptsetup|kinit|vncpasswd|sshpass|mkpasswd)\b|\bhtpasswd\b[^<\n]*?\s-\w*i\b|\bsudo\b[^<\n]*?\s-\w*S\b|\s--?(?:password-stdin|passphrase-fd|stdin)\b))[^<\n]*+<<<\s*{V}	sudo -S systemctl restart nginx <<< PLANTED_54	sudo -S systemctl restart nginx <<< §
 pos-useradd-p	pos	\buser(?:add|mod)\b{A}\s(?:-p|--password)(?:=|\s+){V}	useradd -m -p '$6$PLANTED_55$hash' deploy	useradd -m -p '§' deploy
 pos-cli-set	pos	\b(?:aws\s+configure\s+set|rclone\s+config\s+(?:create|update)|git\s+config|(?:npm|yarn|pnpm|pip)\s+config\s+set)\b{A}\s[\w.:-]*{K}[\w.:-]*(?:\s+|=)(?!-){V}	aws configure set aws_secret_access_key PLANTED_65	aws configure set aws_secret_access_key §
 pos-sql-identified	pos	(?i)(?<![A-Za-z_])IDENTIFIED(?:\s|\\040)+(?:WITH(?:\s|\\040)+[\w\'"]+(?:\s|\\040)+)?(?:BY|AS)(?:\s|\\040)+(?:PASSWORD(?:\s|\\040)+)?(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")	CREATE USER 'app'@'%' IDENTIFIED BY 'PLANTED_56';	CREATE USER 'app'@'%' IDENTIFIED BY '§';
@@ -100,11 +107,15 @@ env-imenv	env	^IMENV\s+\S+\s+[^=\s]+=(?<s>.+)$	IMENV web DATABASE_HOST=db.intern
 env-named	env	(?<![\w.-])(?:PGPASSWORD|MYSQL_PWD|RSYNC_PASSWORD|AWS_SECRET_ACCESS_KEY|SSHPASS|RESTIC_PASSWORD|BORG_PASSPHRASE)={V}	cd /srv && RSYNC_PASSWORD=PLANTED_60 rsync -a . bk@store::data	cd /srv && RSYNC_PASSWORD=§ rsync -a . bk@store::data
 env-quoted	env	"(?=[A-Za-z_])\w*{K}\w*={P}(?<s>(?:[^"\\]|\\.)*)"	"Env": ["PATH=/usr/bin", "DB_PASSWORD=PLANTED_61 x"],	"Env": ["PATH=/usr/bin", "DB_PASSWORD=§"],
 env-assign	env	(?<![\w.-])(?:export\s+)?(?!(?:OLD)?PWD=|(?i:key|name)=)(?=[A-Za-z_])\w*{K}\w*={P}{V}	docker run -e APP_SECRET=PLANTED_62 -d app	docker run -e APP_SECRET=§ -d app
-value-json	value	^\s*"(?i:value)"\s*:\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"]+))	      "value": "not-armed"	      "value": "not-armed"
+value-json	value	^\s*"(?i:value)"\s*:\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|\[\s*"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"\[]+))	      "value": "not-armed"	      "value": "not-armed"
 value-yaml	value	^\s*(?i:value)\s*:\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|'(?<s>[^']*)'|(?<s>\S(?:.*\S)?))\s*$	    value: not-armed	    value: not-armed
 value-xml	value	^\s*<value>(?<s>[^<]*)</value>	  <value>not-armed</value>	  <value>not-armed</value>
+value-plist	value	^\s*<string>(?<s>[^<]*)</string>	  <string>not-armed</string>	  <string>not-armed</string>
 pair-json-name	pair	"(?i:name|key)"\s*:\s*"(?<s>[\w.-]*{K}[\w.-]*)"\s*,?\s*$	      "name": "DB_PASSWORD",	      "name": "DB_PASSWORD",
 pair-yaml-name	pair	^\s*(?:-\s+)?(?i:name|key)\s*:\s*["']?(?<s>[\w.-]*{K}[\w.-]*)["']?\s*$	  - name: DB_PASSWORD	  - name: DB_PASSWORD
 pair-xml-name	pair	<name>\s*(?<s>[\w.-]*{K}[\w.-]*)\s*</name>\s*$	  <name>fs.s3a.secret.key</name>	  <name>fs.s3a.secret.key</name>
+pair-plist-key	pair	<key>\s*(?<s>[\w.-]*{K}[\w.-]*)\s*</key>\s*$	  <key>SMTPPassword</key>	  <key>SMTPPassword</key>
+heredoc-command	heredoc	^(?>[^<\n]*?\b(?:sudo\b[^<\n]*?\s-\w*S\b|passwd\b|chpasswd\b|htpasswd\b|mkpasswd\b|openssl\s+passwd\b|smbpasswd\b|sshpass\b|mysql\w*\b|mariadb\w*\b))[^<\n]*+(?<!<)<<(?!<)-?\s*(?:'(?<s>\w+)'|"(?<s>\w+)"|(?<s>\w+))	sudo -S apt-get update <<EOF	sudo -S apt-get update <<EOF
+heredoc-piped	heredoc	(?<!<)<<(?!<)-?\s*(?:'(?<s>\w+)'|"(?<s>\w+)"|(?<s>\w+))(?=[^|\n]*+\|\s*(?:sudo\s+)?(?:(?:passwd\b|chpasswd\b|smbpasswd\b|cryptsetup\b|kinit\b|vncpasswd\b|sshpass\b(?![^|;&]*\s-[pfde])|htpasswd\b[^|;&]*?\s-\w*i\b|mkpasswd\b[^|;&]*?\s(?:-\w*s\b|--stdin\b)|sudo\b[^|;&]*?\s-\w*S\b|[^|;&]*?\s--?(?:password-stdin|passphrase-fd|stdin)\b)|(?:sudo\b[^<\n]*?\s-\w*S\b|passwd\b|chpasswd\b|htpasswd\b|mkpasswd\b|openssl\s+passwd\b|smbpasswd\b|sshpass\b|mysql\w*\b|mariadb\w*\b)))	cat <<'EOF' | passwd --stdin bob	cat <<'EOF' | passwd --stdin bob
 block-yaml	block	^[ \t]*(?:-[ \t]+)?["']?[\w.-]*{K}[\w.-]*["']?[ \t]*:[ \t]*(?:!vault[ \t]*)?(?<s>[|>][0-9+-]*)[ \t]*(?:#.*)?$	ssl_key: |	ssl_key: |
 block-vault	block	^[ \t]*(?:-[ \t]+)?[\w."'-]+[ \t]*:[ \t]*(?<s>!vault[ \t]*\|[0-9+-]*)[ \t]*$	db_host: !vault |	db_host: !vault |

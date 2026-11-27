@@ -18,8 +18,9 @@ FILTER = MASK_DIR / 'mask.pl'
 PARAM_COLUMNS = ('id', 'kind', 'regex', 'sample', 'expect')
 TOKEN_COLUMNS = ('id', 'regex', 'sample', 'expect')
 PARAM_KINDS = ('flag', 'pos', 'env', 'header', 'url', 'config', 'blank')
-# State kinds: `block` opens a YAML block scalar, `pair` arms `value` rows for 3 lines.
-STATE_KINDS = ('block', 'pair', 'value')
+# State kinds: `block` opens a YAML block scalar, `pair` arms `value` rows for 3 lines,
+# `heredoc` captures the terminator of a here-document whose body is masked.
+STATE_KINDS = ('block', 'pair', 'value', 'heredoc')
 MODES = ('full', 'named')
 MAX_BYTES = 100000
 ID = re.compile(r'^[a-z0-9][a-z0-9-]*\Z')
@@ -37,8 +38,8 @@ MACROS = {
             + r'''|"(?<s>(?:[^"\\]|\\.)*)"''' + _QUOTE_END
             + r'|(?<s>' + _BARE + r'+(?:\$\([^\n]*)?|\$\([^\n]*)'
             + r"""|'(?<s>[^']+)$|"(?<s>[^"]+)$)"""),
-    # Rest of the same logical line, continuation lines included.
-    '{A}': r'[\s\S]*?',
+    # Rest of the logical line up to the next occurrence of the command (see expand).
+    '{A}': r'(?:(?!{CMD})[\s\S])*?',
     # Words that make a variable or key name a secret holder.
     '{K}': (r'(?i:pass|pwd|pw|secret|token|key|credential|auth|salt|psk)'),
     # Not a path-like value nor a public key line: those stay, whatever the name.
@@ -72,9 +73,22 @@ def read_table(path, columns):
 
 
 def expand(regex):
-    """Replace the macros `{V}`, `{A}` and `{K}` in a table regex."""
+    """Replace the macros `{V}`, `{A}`, `{K}` and `{P}` in a table regex.
+
+    `{A}` stops before the next occurrence of the command: the regex text from its first
+    `\\b` to its first `{A}`. That keeps a match inside one command and the scan linear.
+
+    Raises:
+        ValueError: `{A}` has no `\\b` before it.
+    """
+    if '{A}' in regex:
+        start, end = regex.find('\\b'), regex.find('{A}')
+        if not 0 <= start < end:
+            raise ValueError('{A} needs a command starting with \\b before it')
+        regex = regex.replace('{A}', MACROS['{A}'].replace('{CMD}', regex[start:end]))
     for name, body in MACROS.items():
-        regex = regex.replace(name, body)
+        if name != '{A}':
+            regex = regex.replace(name, body)
     return regex
 
 

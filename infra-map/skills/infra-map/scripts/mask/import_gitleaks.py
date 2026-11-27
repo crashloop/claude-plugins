@@ -47,6 +47,8 @@ ALLOW = {'generic-api-key': r'''(?![a-zA-Z_.-]+(?:[\x60'"\s;]|\\[nr]|$))'''
                            r'''(?!(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-\S+)\s+(?:AAAA|SECRET:))'''}
 # A lazy name prefix that only widens the match; in Perl it costs seconds per long line.
 NAME_PREFIX = r'(?i)[\w.-]{0,50}?'
+# JSON pair labels: a quoted `key` or `name` field names the secret, it does not hold one.
+LABELS = {'generic-api-key': r'''(?!(?:key|name)["']\s*:)'''}
 
 
 def convert(regex, secret_group=0, policy=None):
@@ -86,7 +88,7 @@ def main(argv):
         rule = rules[rid]
         regex = convert(rule['regex'], rule.get('secretGroup', 0), policy)
         if regex.startswith(NAME_PREFIX):
-            regex = '(?i)' + regex[len(NAME_PREFIX):]
+            regex = '(?i)' + LABELS.get(rid, '') + regex[len(NAME_PREFIX):]
         if rid in ALLOW:
             regex = regex.replace('(?<s>', ALLOW[rid] + '(?<s>', 1)
         print(f'{rid}\t{regex}\t\t')
