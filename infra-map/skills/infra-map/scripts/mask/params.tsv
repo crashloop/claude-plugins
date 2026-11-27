@@ -20,6 +20,8 @@
 # {K} a word that makes a name a secret holder (pass, pwd, secret, token, api key, auth).
 # sample: one line the row must mask; expect: the same line with a section sign where the
 # fingerprint or REDACTED stands.
+# env-imenv runs first, so a container variable is masked whole even when it holds a URL.
+env-imenv	env	^IMENV\s+\S+\s+[^=\s]+=(?<s>.+)$	IMENV web DATABASE_HOST=db.internal	IMENV web DATABASE_HOST=§
 blank-pubkey-comment	blank	(?:^|\s)(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp\d+|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+AAAA[A-Za-z0-9+/]+=*\s+(?<s>\S(?:.*\S)?)\s*$	ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePublicKeyBody admin@laptop	ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePublicKeyBody §
 blank-keygen-comment	blank	^\d+\s+(?:SHA256|MD5):\S+\s+(?<s>\S(?:.*\S)?)\s+\((?:RSA|DSA|ECDSA|ED25519|ECDSA-SK|ED25519-SK)\)\s*$	256 SHA256:ExampleFingerprintBodyAbCdEfGhIjKlMnOpQrStU backup key of ops (ED25519)	256 SHA256:ExampleFingerprintBodyAbCdEfGhIjKlMnOpQrStU § (ED25519)
 blank-gecos	blank	^[^:\s]+:[^:]*:\d+:\d+:(?<s>[^:]+):[^:]*:[^:]*$	jdoe:x:1001:1001:Jane Doe,Room 4,,:/home/jdoe:/bin/bash	jdoe:x:1001:1001:§:/home/jdoe:/bin/bash
@@ -40,6 +42,9 @@ config-line	config	^\s*(?:-\s+)?(?:(?:export|set|readonly|local|declare(?:\s+-\w
 config-netrc	config	(?:\b(?:machine|default)\b{A}\s(?:password|passwd|account)|^\s*password)\s+(?![=:-]){V}	machine ftp.example login deploy password PLANTED_4	machine ftp.example login deploy password §
 config-setenv	config	(?i)^\s*(?:SetEnv|fastcgi_param|uwsgi_param|scgi_param|env)\s+[\w.-]*{K}[\w.-]*\s+{P}(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	SetEnv DB_PASS PLANTED_63	SetEnv DB_PASS §
 config-fpm-env	config	^\s*env\[[\w.-]*{K}[\w.-]*\]\s*=\s*{P}(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	env[DB_PASSWORD] = PLANTED_64	env[DB_PASSWORD] = §
+config-fpm-php-value	config	^\s*php(?:_admin)?_value\[[\w.-]*{K}[\w.-]*\]\s*=\s*{P}(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	php_admin_value[mail.smtp_password] = PLANTED_721	php_admin_value[mail.smtp_password] = §
+config-label-list	config	(?:(?<="Labels":")|(?<=,))[\w.-]*{K}[\w.-]*=(?<s>(?:[^,"\\]|\\.)+)	{"Labels":"app=web,k3d.cluster.token=PLANTED_723,tier=db"}	{"Labels":"app=web,k3d.cluster.token=§,tier=db"}
+config-supervisor-env	config	(?i)(?:^\s*environment\s*=|(?!^)\G\s*,)\s*(?:[\w.-]+=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^,\s"']*)\s*,\s*)*?(?=[\w.-]*{K})[\w.-]+=(?:"(?<s>(?:[^"\\]|\\.)*)"|'(?<s>[^']*)'|(?<s>[^,\s"']+))	environment=APP_ENV="prod",HOME="/srv",API_TOKEN=PLANTED_722	environment=APP_ENV="prod",HOME="/srv",API_TOKEN=§
 config-json	config	(?!"(?i:key|name)")"[\w.-]*{K}[\w.-]*"\s*:\s*{P}(?:"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"\[{]+))	{"user": "app", "api_token": "PLANTED_7"}	{"user": "app", "api_token": "§"}
 config-define	config	\b(?:define|ini_set|putenv)\s*\(\s*['"][\w.-]*{K}[\w.-]*['"]\s*,\s*(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)")	define('DB_PASSWORD', 'PLANTED_8');	define('DB_PASSWORD', '§');
 config-quoted-key	config	(?!["'](?i:key|name)["'])(?:'[\w.-]*{K}[\w.-]*'|"[\w.-]*{K}[\w.-]*")\]?\s*(?:=>|=|:)\s*{P}(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)")	$cfg['Servers'][$i]['password'] = 'PLANTED_9';	$cfg['Servers'][$i]['password'] = '§';
@@ -106,7 +111,6 @@ pos-sql-identified	pos	(?i)(?<![A-Za-z_])IDENTIFIED(?:\s|\\040)+(?:WITH(?:\s|\\0
 pos-sql-password-fn	pos	(?i)(?<![A-Za-z_])(?:OLD_)?PASSWORD(?:\s|\\040)*\((?:\s|\\040)*(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")(?:\s|\\040)*\)	SET PASSWORD FOR 'app'@'%' = PASSWORD('PLANTED_57');	SET PASSWORD FOR 'app'@'%' = PASSWORD('§');
 pos-sql-set-password	pos	(?i)(?<![A-Za-z_])SET(?:\s|\\040)+PASSWORD\b[^=;]*=(?:\s|\\040)*(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")	SET PASSWORD FOR 'app'@'localhost' = 'PLANTED_58';	SET PASSWORD FOR 'app'@'localhost' = '§';
 pos-sql-alter-user	pos	(?i)(?<![A-Za-z_])(?:ALTER|CREATE)(?:\s|\\040)+(?:USER|ROLE)\b[^;]*?\bPASSWORD(?:\s|\\040)+(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")	ALTER USER report WITH ENCRYPTED PASSWORD 'PLANTED_59';	ALTER USER report WITH ENCRYPTED PASSWORD '§';
-env-imenv	env	^IMENV\s+\S+\s+[^=\s]+=(?<s>.+)$	IMENV web DATABASE_HOST=db.internal	IMENV web DATABASE_HOST=§
 env-named	env	(?<![\w.-])(?:PGPASSWORD|MYSQL_PWD|RSYNC_PASSWORD|AWS_SECRET_ACCESS_KEY|SSHPASS|RESTIC_PASSWORD|BORG_PASSPHRASE)={V}	cd /srv && RSYNC_PASSWORD=PLANTED_60 rsync -a . bk@store::data	cd /srv && RSYNC_PASSWORD=§ rsync -a . bk@store::data
 env-quoted	env	"(?=[A-Za-z_])\w*{K}\w*={P}(?<s>(?:[^"\\]|\\.)*)"	"Env": ["PATH=/usr/bin", "DB_PASSWORD=PLANTED_61 x"],	"Env": ["PATH=/usr/bin", "DB_PASSWORD=§"],
 env-assign	env	(?<![\w.-])(?:export\s+)?(?!(?:OLD)?PWD=|(?i:key|name)=)(?=[A-Za-z_])\w*{K}\w*={P}{V}	docker run -e APP_SECRET=PLANTED_62 -d app	docker run -e APP_SECRET=§ -d app

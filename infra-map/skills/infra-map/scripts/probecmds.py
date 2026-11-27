@@ -6,6 +6,8 @@ long option. A long option whose value is optional takes it only as `--name=VALU
 the command's argument words (`probelint.Word`) and report through `ctx.bad(line, message)`.
 """
 import fnmatch
+import itertools
+import math
 import re
 from pathlib import Path
 
@@ -56,7 +58,8 @@ class Spec:
     """The options and operands one command may take.
 
     `operands` is `any` (an expansion must be quoted, start with a literal other than `-`, or
-    follow `--`), `literal`, `none` or `free`. `stop` ends option parsing at the first operand.
+    follow `--`), `literal`, `disk` (literal, or a disk variable the parser saw guarded),
+    `none` or `free`. `stop` ends option parsing at the first operand.
     """
 
     def __init__(self, flags='', operands='any', most=None, numeric=False, stop=False,
@@ -91,6 +94,62 @@ DISK = re.compile(
     r'/dev/((sd[a-z]+|hd[a-z]+|vd[a-z]+|xvd[a-z]+|md[0-9]+)(p?[0-9]+)?'
     r'|nvme[0-9]+(n[0-9]+(p[0-9]+)?)?'
     r'|(md|mapper|disk/by-(id|uuid|path))/(?!\.\.?$)[A-Za-z0-9._:-]+)')
+
+
+DISK_LISTS = frozenset({'/proc/mdstat', '/proc/partitions'})  # files a disk read loop reads
+ALNUM = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
+GLOB_CAP = 4096  # most names one disk pattern may stand for
+
+
+def glob_sets(text):
+    """The characters each position of a fixed-length glob may hold, or None.
+
+    Only ASCII letters and digits, and bracket classes of them (ranges allowed), qualify.
+    """
+    sets, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c in ALNUM:
+            sets.append({c})
+            i += 1
+            continue
+        end = text.find(']', i + 1)
+        if c != '[' or end < 0:
+            return None
+        body, chars, k = text[i + 1:end], set(), 0
+        while k < len(body):
+            if k + 2 < len(body) and body[k + 1] == '-':
+                lo, hi = body[k], body[k + 2]
+                if lo not in ALNUM or hi not in ALNUM or hi < lo:
+                    return None
+                chars |= {chr(x) for x in range(ord(lo), ord(hi) + 1)}
+                k += 3
+            elif body[k] in ALNUM:
+                chars.add(body[k])
+                k += 1
+            else:
+                return None
+        if not chars:
+            return None
+        sets.append(chars)
+        i = end + 1
+    return sets
+
+
+def disk_pattern(w):
+    """True when a case pattern is a bare glob and every name it matches is a disk name."""
+    sets = glob_sets(w.text) if w.bare() else None
+    if not sets or math.prod(len(s) for s in sets) > GLOB_CAP:
+        return False
+    return all(DISK.fullmatch('/dev/' + ''.join(p)) for p in itertools.product(*sets))
+
+
+def disk_var(w):
+    """The variable of a word that is exactly `"/dev/$VAR"` or `"/dev/${VAR}"`, or None."""
+    if (w.text == '/dev/\0' and len(w.vars) == 1 and w.plain_refs == [True]
+            and not w.unq_exp):
+        return w.vars[0]
+    return None
 
 
 def segments(text):
@@ -240,6 +299,9 @@ def scan(ctx, cmd, name, args, spec):
         bad(f'takes at most {spec.most} operand{"s" if spec.most > 1 else ""}')
     elif spec.operands == 'literal' and any(dynamic(w) for w, _ in ops):
         bad('operands must be literal')
+    elif spec.operands == 'disk' and any(dynamic(w) and disk_var(w) not in cmd.disk_ok
+                                         for w, _ in ops):
+        bad('operands must be literal, or "/dev/$VAR" inside a case branch that names disks')
     elif spec.operands == 'any' and not all(operand_ok(w, f) for w, f in ops):
         bad('an expanded operand could become an option; quote it after a literal or '
             'put it after --')
@@ -288,7 +350,9 @@ SPECS = {
     'pvs': Spec('-a -o: --noheadings --nosuffix --readonly --units: --separator:'),
     'readlink': Spec('-f -e'),
     'sha256sum': Spec(),
-    'smartctl': Spec('-a -x -H -i -A -j -l:error|selftest -d: --scan', operands='literal'),
+    # -n standby: skip a disk that sleeps rather than spin it up.
+    'smartctl': Spec('-a -x -H -i -A -j -l:error|selftest -d: --scan -n:standby',
+                     operands='disk'),
     'sort': Spec('-n -r -u -h -s -k: -t: -S:'),
     'ss': Spec('-H -l -n -t -u -p -a -e -i -o', operands='literal'),
     'stat': Spec('-c: -L -f -t'),
@@ -367,9 +431,15 @@ def covered(name):
 # Post-scan checks for commands with an allow-list.
 
 def disks(ctx, cmd, name, ops):
-    """Refuses a device operand that is not a disk name: opening other devices can act."""
+    """Refuses a device operand that is not a disk name: opening other devices can act.
+
+    A guarded disk variable passes; the parser later checks how its loop was fed.
+    """
     for w, _ in ops:
-        if not DISK.fullmatch(w.lit or ''):
+        var = disk_var(w)
+        if var is not None and var in cmd.disk_ok:
+            cmd.disk_used.append(var)
+        elif not DISK.fullmatch(w.lit or ''):
             ctx.bad(cmd.line, f'{name}: {show(w)} is not a disk name such as /dev/sda, '
                     '/dev/nvme0n1, /dev/md0 or /dev/mapper/NAME')
 
@@ -663,7 +733,7 @@ def c_systemctl(ctx, cmd, name, args):
 
 
 DOCKER = {
-    'ps': Spec('-a -q --no-trunc --format:', operands='none'),
+    'ps': Spec('-a -q -s --no-trunc --format:', operands='none'),  # -s: layer sizes
     'inspect': Spec('-f: --format: -s --type:'),
     'version': Spec('--format:', operands='none'),
     'info': Spec('--format:', operands='none'),
@@ -747,7 +817,7 @@ def c_iptables(ctx, cmd, name, args):
 def c_mdadm(ctx, cmd, name, args):
     flags, ops = scan(ctx, cmd, name, args,
                       Spec('--detail -D --examine -E --scan -s --brief -b --verbose -v',
-                           operands='literal'))
+                           operands='disk'))
     if not given(flags, '-D', '-E', '--detail', '--examine'):
         ctx.bad(cmd.line, 'mdadm: only --detail or --examine')
     disks(ctx, cmd, name, ops)

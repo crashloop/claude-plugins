@@ -484,7 +484,15 @@ def test_mysql_statements_outside_the_list_are_refused(stmt):
 
 def test_listed_mysql_statements_pass():
     listed = probecmds.read_statements()
-    assert listed == {'SHOW DATABASES', "SHOW VARIABLES LIKE 'version'"}
+    tables = ' FROM information_schema.tables '
+    assert listed == {
+        'SHOW DATABASES', "SHOW VARIABLES LIKE 'version'", 'SHOW GLOBAL STATUS',
+        'SHOW GLOBAL VARIABLES',
+        'SELECT table_schema, SUM(data_length + index_length)' + tables + 'GROUP BY table_schema',
+        'SELECT table_schema, engine, COUNT(*)' + tables + 'GROUP BY table_schema, engine',
+        'SELECT table_schema, table_name, engine, table_rows, data_length, index_length' + tables
+        + 'ORDER BY data_length + index_length DESC LIMIT 20',
+        "SELECT user, host FROM mysql.user WHERE host NOT IN ('localhost', '127.0.0.1', '::1')"}
     for stmt in listed:
         body = f'mysql --no-defaults -N -B -e "{stmt}"'
         assert problems(body) == [], stmt
@@ -579,3 +587,62 @@ def test_cli_ignores_a_folder_s_own_sidecar_hashes(tmp_path):
     assert done.stdout == f'{pack / "a.pl"}: sidecar is not listed in sidecars.sha256\n'
     assert run_cli(tmp_path, '--hashes', tmp_path / 'sidecars.sha256').returncode == 0
     assert 'for tests only' in ' '.join(run_cli('--help').stdout.split())
+
+
+# A disk named by a loop variable: only inside a case branch whose patterns name disks.
+LSBLK = 'for d in $(lsblk -dn -o NAME); do\n'
+MDSTAT = 'while read -r a rest; do\n'
+
+
+@pytest.mark.parametrize('body', [
+    LSBLK + 'case "$d" in sd[a-z]|nvme[0-9]n[0-9]|vd[a-z]) smartctl -H "/dev/$d";; esac\ndone',
+    LSBLK + 'case $d in\n    sd[a-z][a-z]|xvd[a-z])\n        smartctl -n standby -i "/dev/${d}"'
+    ' || true\n        ;;\n    *) echo skip ;;\nesac\ndone',
+    MDSTAT + 'case "$a" in md[0-9]|md[0-9][0-9]) mdadm --detail "/dev/$a";; esac\n'
+    'done < /proc/mdstat',
+    'while IFS= read -r x y z name; do\n    case "$name" in sd[a-z]) nice smartctl -A '
+    '"/dev/$name" ;; esac\ndone < /proc/partitions 2>/dev/null',
+    LSBLK + 'case "$d" in sda) echo x; case "$d" in *) smartctl -H "/dev/$d";; esac;; esac\ndone'])
+def test_guarded_disk_variables_pass(body):
+    assert problems(body) == [], body
+
+
+@pytest.mark.parametrize('body,ok', [
+    ('docker ps -a -s --format "{{.Names}}"', True), ('smartctl -n standby -H /dev/sda', True),
+    ('smartctl -n never -H /dev/sda', False), ('smartctl -n idle -H /dev/sda', False),
+    ('PYTHONDONTWRITEBYTECODE=1 supervisorctl status', True),
+    ('PYTHONDONTWRITEBYTECODE=0 supervisorctl status', False),
+    ('PYTHONPATH=/tmp supervisorctl status', False)])
+def test_storage_and_service_options(body, ok):
+    assert (problems(body) == []) == ok, body
+
+
+@pytest.mark.parametrize('body', [
+    LSBLK + 'case "$d" in *) smartctl -H "/dev/$d";; esac\ndone',
+    LSBLK + 'case "$d" in s*) smartctl -H "/dev/$d";; esac\ndone',
+    LSBLK + 'case "$d" in sd?) smartctl -H "/dev/$d";; esac\ndone',
+    LSBLK + 'case "$d" in sd[!a]) smartctl -H "/dev/$d";; esac\ndone',
+    LSBLK + 'case "$d" in sda|watchdog) smartctl -H "/dev/$d";; esac\ndone',
+    LSBLK + "case \"$d\" in 'sd[a-z]') smartctl -H \"/dev/$d\";; esac\ndone",
+    LSBLK + 'smartctl -H "/dev/$d"\ndone',
+    LSBLK + 'case "$d" in sda) smartctl -H "/dev/$d/x";; esac\ndone',
+    LSBLK + 'case "$d" in sda) smartctl -H /dev/$d;; esac\ndone',
+    LSBLK + 'case "$d" in sda) smartctl -H "/dev/$e";; esac\ndone',
+    LSBLK + 'case "$d" in sda) :;; *) smartctl -H "/dev/$d";; esac\ndone',
+    LSBLK + 'case "$d" in sda) :;; esac; smartctl -H "/dev/$d"\ndone',
+    LSBLK + 'case "$d" in sda) d=watchdog; smartctl -H "/dev/$d";; esac\ndone',
+    LSBLK + 'case "$d" in sda) for i in 1 2; do smartctl -H "/dev/$d"; d=x; done;; esac\ndone',
+    LSBLK + 'case "$d" in sda) read -r d; mdadm --detail "/dev/$d";; esac\ndone',
+    LSBLK + 'case "$d" in sda) echo "${d:=x}"; mdadm --detail "/dev/$d";; esac\ndone',
+    LSBLK + 'case "$d" in sda) x=$(smartctl -H "/dev/$d");; esac\ndone',
+    'for d in $(lsblk -o NAME); do case "$d" in sda) smartctl -H "/dev/$d";; esac; done',
+    'for d in sda; do case "$d" in sda) smartctl -H "/dev/$d";; esac; done',
+    'case "$d" in sda) smartctl -H "/dev/$d";; esac',
+    MDSTAT + 'case "$a" in md0) mdadm --detail "/dev/$a";; esac\ndone < /etc/hosts',
+    MDSTAT + 'case "$a" in md0) mdadm --detail "/dev/$a";; esac\ndone',
+    MDSTAT + 'case "$a" in md0) mdadm --detail "/dev/$a";; esac\ndone 3< /proc/mdstat',
+    MDSTAT + 'case "$rest" in md0) mdadm --detail "/dev/$a";; esac\ndone < /proc/mdstat',
+    'until read -r a; do case "$a" in md0) mdadm -D "/dev/$a";; esac; done < /proc/mdstat',
+    LSBLK + 'case "$d" in sda) find /etc -type f -print0 | xargs -0 smartctl -H;; esac\ndone'])
+def test_unguarded_disk_variables_are_refused(body):
+    assert problems(body), body

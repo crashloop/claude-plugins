@@ -37,6 +37,7 @@ ARITH = re.compile(r'[0-9\s+*/%()<>=!&|^~?:-]*')
 BRACED = re.compile(r'#?([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(}|:[-=?+]|[-=?+]|##?|%%?)')
 BARE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*}')
 LOG_LIMIT = 256
+LSBLK = 'lsblk -dn -o NAME'  # the one command a for loop over disk names may take
 
 
 class Word:
@@ -57,6 +58,7 @@ class Word:
         self.sq_only = False
         self.vars = []
         self.plain_refs = []  # True per expansion that is a bare $NAME or ${NAME}
+        self.subs = []  # the source text of each $( ) inside the word
         self.fed = None  # xargs input only: True when a find of regular files feeds it
 
     @property
@@ -101,6 +103,8 @@ class Cmd:
         self.merged = False  # has a >& duplication, such as 2>&1
         self.xargs0 = None  # under xargs: True when each one has -0
         self.feeds = False  # a find that prints only regular files, NUL-ended
+        self.disk_ok = {}  # guarded disk variable: (case frame, loop frame)
+        self.disk_used = []  # guarded disk variables a disk command took
 
 
 class Context:
@@ -150,6 +154,9 @@ class Parser:
         self.cmd = None
         self.pipe = []
         self.stack = []
+        self.frames = []  # per stack entry: the facts of a loop or case frame, else None
+        self.ionum = None  # the fd number before the next redirect
+        self.await_src = None  # [read loop frame, fed from a listed file] after its done
         self.mode = 'start'
 
     def line(self, pos=None):
@@ -287,6 +294,7 @@ class Parser:
         elif nxt == '(':
             sub = Parser(self.ctx, s, j + 1, self.base, sub=True)
             self.i = sub.parse()
+            w.subs.append(s[j + 1:self.i - 1])
             self.expansion(w, buf, quoted)
         elif nxt == '{':
             self.i = j + 1
@@ -297,6 +305,8 @@ class Parser:
                 self.bad('only POSIX parameter expansions are allowed')
             elif braced[2] in (':=', '=', ':?', '?') and not self.ctx.var_ok(braced[1]):
                 self.bad(f'${{{braced[1]}{braced[2]}}} may only name a lowercase variable')
+            if braced and braced[2] in (':=', '='):
+                self.assigned(braced[1])
             self.read_braced(quoted)
             self.expansion(w, buf, quoted, match[0] if match else None, bare)
         elif nxt and (nxt.isalpha() or nxt == '_'):
@@ -368,6 +378,7 @@ class Parser:
                     self.bad(f'unclosed {frame}', line)
                 return self.i
             if kind == 'ionum':
+                self.ionum = value.text
                 continue
             if kind == 'word':
                 self.on_word(value, line)
@@ -405,12 +416,14 @@ class Parser:
             if not self.stack or self.stack[-1] != 'case':
                 self.bad('unexpected ;;', line)
             self.end_pipeline()
+            if self.stack and self.stack[-1] == 'case':
+                self.settle_branch(self.frames[-1])
             self.mode = 'pattern'
         elif value == '(':
             if self.mode == 'pattern':
                 self.mode = 'pattern_word'
             elif self.mode == 'start' and not self.cmd:
-                self.stack.append('paren')
+                self.push('paren')
             else:
                 self.bad('function definitions are not allowed', line)
                 self.end_command()
@@ -420,9 +433,13 @@ class Parser:
         """Handles `)`; returns True when it closes this `$(`."""
         if self.mode == 'pattern_sep':
             self.mode = 'start'
+            if self.stack and self.stack[-1] == 'case':
+                frame = self.frames[-1]
+                frame['open'] = True
+                frame['ok'] = all(probecmds.disk_pattern(w) for w in frame['pats'])
         elif self.stack and self.stack[-1] == 'paren':
             self.end_command()
-            self.stack.pop()
+            self.pop()
             self.mode = 'after'
         elif self.sub and not self.stack:
             self.end_pipeline()
@@ -434,7 +451,11 @@ class Parser:
         return False
 
     def on_redirect(self, op, line):
+        fd, self.ionum = self.ionum, None
         kind, target, _ = self.token()
+        if self.await_src is not None and fd in (None, '0') and op in ('<', '<&', '<>'):
+            self.await_src[1] = (op == '<' and kind == 'word'
+                                 and target.lit in probecmds.DISK_LISTS)
         if op in ('<<', '<<-'):
             self.bad('here-documents are not allowed', line)
             return
@@ -470,6 +491,8 @@ class Parser:
             if not (w.bare() and NAME.fullmatch(text)):
                 self.bad('for needs a variable name', line)
             self.check_name(text, line)
+            self.assigned(text)
+            self.frames[-1]['var'] = text
             self.for_var, self.mode = text, 'for_in'
         elif mode == 'for_in':
             if w.bare() and text in ('in', 'do'):
@@ -477,6 +500,7 @@ class Parser:
             else:
                 self.bad('for: expected in or do', line)
         elif mode == 'for_words':
+            self.frames[-1]['words'].append(w)
             if self.ctx.is_log(w):
                 self.ctx.log_vars.add(self.for_var)
         elif mode == 'for_do':
@@ -484,6 +508,8 @@ class Parser:
                 self.bad('for: expected do', line)
             self.mode = 'start'
         elif mode == 'case_word':
+            if text == '\0' and len(w.vars) == 1 and w.plain_refs == [True]:
+                self.frames[-1]['var'] = w.vars[0]
             self.mode = 'case_in'
         elif mode == 'case_in':
             if not (w.bare() and text == 'in'):
@@ -493,6 +519,8 @@ class Parser:
             if mode == 'pattern' and w.bare() and text == 'esac':
                 self.close('esac', line)
             else:
+                if self.stack and self.stack[-1] == 'case':
+                    self.frames[-1]['pats'].append(w)
                 self.mode = 'pattern_sep'
         elif mode == 'pattern_sep':
             self.bad('case: expected | or )', line)
@@ -518,6 +546,7 @@ class Parser:
         match = ASSIGN.match(text)
         if match and match.end() <= w.plain and not self.cmd.words:
             name = text[:match.end() - 1]
+            self.assigned(name)
             self.cmd.assigns.append((name, text[match.end():] if w.lit is not None else None))
             if self.ctx.is_log(w):
                 self.ctx.log_vars.add(name)
@@ -528,31 +557,102 @@ class Parser:
     def reserved(self, text, line):
         self.end_command()
         if text in OPENERS:
-            self.stack.append(OPENERS[text])
+            loop = {'loop': text, 'binds': set(), 'cond': True, 'pending': []}
+            self.push(OPENERS[text], loop if text in ('while', 'until') else None)
         elif text in CLOSERS:
             self.close(text, line)
             return
         elif text == 'for':
-            self.stack.append('loop')
+            self.push('loop', {'loop': 'for', 'var': None, 'words': [], 'pending': []})
             self.mode = 'for_name'
             return
         elif text == 'case':
-            self.stack.append('case')
+            self.push('case', {'var': None, 'pats': [], 'open': False, 'ok': False,
+                               'uses': [], 'tainted': False})
             self.mode = 'case_word'
             return
         elif text in ('then', 'else', 'elif') and (not self.stack or self.stack[-1] != 'if'):
             self.bad(f'unexpected {text}', line)
         elif text == 'do' and (not self.stack or self.stack[-1] != 'loop'):
             self.bad('unexpected do', line)
+        elif text == 'do' and self.frames[-1] is not None:
+            self.frames[-1]['cond'] = False
         self.mode = 'start'
 
     def close(self, text, line):
+        frame = None
         if not self.stack or self.stack[-1] != CLOSERS[text]:
             self.bad(f'unexpected {text}', line)
         else:
-            self.stack.pop()
+            frame = self.pop()
         self.end_command()
+        if frame is not None and CLOSERS[text] == 'case':
+            self.settle_branch(frame)
+        elif frame is not None and frame.get('pending'):
+            self.await_src = [frame, False]
         self.mode = 'after'
+
+    def push(self, kind, frame=None):
+        """Opens a compound command; `frame` holds what the disk rule tracks about it."""
+        self.stack.append(kind)
+        self.frames.append(frame)
+
+    def pop(self):
+        """Closes the innermost compound command; returns its frame."""
+        self.stack.pop()
+        return self.frames.pop()
+
+    def assigned(self, name):
+        """Notes that a variable may change: an open case branch on it no longer guards."""
+        for frame in self.frames:
+            if frame and 'pats' in frame and frame['var'] == name and frame['open']:
+                frame['tainted'] = True
+
+    def settle_branch(self, frame):
+        """Ends a case branch: its disk uses fail when the case variable changed in it."""
+        if frame['tainted']:
+            for line in frame['uses']:
+                self.ctx.bad(line, f'the case variable {frame["var"]} changes inside the '
+                             'branch that guards a disk name')
+        frame.update(pats=[], open=False, ok=False, uses=[], tainted=False)
+
+    def settle_source(self):
+        """After a read loop's redirect: its disk uses fail unless it read a listed file."""
+        frame, fed = self.await_src
+        self.await_src = None
+        if not fed:
+            for line in frame['pending']:
+                self.ctx.bad(line, 'a disk variable read in a while loop needs the loop '
+                             'fed by < ' + ' or < '.join(sorted(probecmds.DISK_LISTS)))
+
+    def disk_guards(self, words):
+        """Maps each `"/dev/$VAR"` word to its guard: (case frame, loop frame).
+
+        The guard is an open case branch on VAR whose patterns all name disks, inside a loop
+        that sets VAR: a `for` over `$(lsblk -dn -o NAME)` or a `while read`.
+        """
+        found = {}
+        for w in words:
+            var = probecmds.disk_var(w)
+            at = next((i for i in range(len(self.frames) - 1, -1, -1)
+                       if self.frames[i] and 'pats' in self.frames[i]
+                       and self.frames[i]['var'] == var and self.frames[i]['open']
+                       and self.frames[i]['ok']), None) if var else None
+            if at is None:
+                continue
+            for frame in reversed(self.frames[:at]):
+                if not frame or 'loop' not in frame:
+                    continue
+                if frame['loop'] == 'for' and frame['var'] == var:
+                    src = frame['words']
+                    if (len(src) == 1 and src[0].text == '\0' and len(src[0].subs) == 1
+                            and ' '.join(src[0].subs[0].split()) == LSBLK):
+                        found[var] = (self.frames[at], frame)
+                    break
+                if var in frame['binds']:
+                    found[var] = (self.frames[at], frame)
+                    break
+        return found
 
     def check_name(self, name, line):
         """Refuses a variable a probe may not set (see `Context.var_ok`)."""
@@ -561,11 +661,22 @@ class Parser:
 
     def end_command(self):
         cmd, self.cmd = self.cmd, None
+        if self.await_src is not None:
+            self.settle_source()
         if cmd and cmd.words:
             first = cmd.words[0].lit
+            if first in ('read', 'unset'):
+                names = [w.lit for w in cmd.words[1:] if w.lit and not w.lit.startswith('-')]
+                for name in names:
+                    self.assigned(name)
+                top = self.frames[-1] if self.frames else None
+                if first == 'read' and top and top.get('loop') == 'while' and top['cond']:
+                    top['binds'].update(names)
+            cmd.disk_ok = self.disk_guards(cmd.words[1:])
             for name, value in cmd.assigns:
                 if not ((name == 'IFS' and first == 'read') or (name == 'LC_ALL' and value == 'C')
-                        or (name == 'TZ' and value is not None)):
+                        or (name == 'TZ' and value is not None)
+                        or (name == 'PYTHONDONTWRITEBYTECODE' and value == '1')):
                     self.bad(f'prefix assignment {name} is not allowed', cmd.line)
         elif cmd:
             for name, _ in cmd.assigns:
@@ -574,6 +685,11 @@ class Parser:
             cmd.depth = len(self.stack)
             if cmd.words:
                 self.check_words(cmd, cmd.words, False)
+            for var in cmd.disk_used:
+                case, loop = cmd.disk_ok[var]
+                case['uses'].append(cmd.line)
+                if loop['loop'] == 'while':
+                    loop['pending'].append(cmd.line)
             self.pipe.append(cmd)
 
     def end_pipeline(self):

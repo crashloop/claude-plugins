@@ -1,4 +1,5 @@
 """Tests for the shipped probes: every pack under `probes/`, and the base pack in detail."""
+import json
 import re
 import shutil
 import subprocess
@@ -6,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+import mask
 import probelint
 import probes
+import scan
 import stream
 
 HERE = Path(__file__).parent
@@ -54,6 +57,36 @@ BASE = {
     'base.logs': ('both', 'yes', 'full'),
     'base.monitoring': ('host', 'no', 'full'),
 }
+# id: (scope, root, mask, needs), as the plan's table for these packs sets them.
+SERVICES = {
+    'storage.mdstat': ('host', 'no', 'full', ()),
+    'storage.md_detail': ('host', 'yes', 'full', ('mdadm',)),
+    'storage.lvm': ('host', 'yes', 'full', ('lvs',)),
+    'storage.swap': ('host', 'no', 'full', ()),
+    'storage.smart': ('host', 'yes', 'full', ('smartctl',)),
+    'docker.version': ('host', 'prefer', 'named', ('docker',)),
+    'docker.containers': ('host', 'prefer', 'named', ('docker',)),
+    'docker.inspect': ('host', 'prefer', 'named', ('docker',)),
+    'docker.env': ('host', 'prefer', 'named', ('docker',)),
+    'docker.df': ('host', 'prefer', 'named', ('docker',)),
+    'docker.stats': ('host', 'prefer', 'named', ('docker',)),
+    'docker.networks': ('host', 'prefer', 'named', ('docker',)),
+    'docker.layers': ('host', 'prefer', 'named', ('docker',)),
+    'svc.nginx': ('both', 'prefer', 'full', ('nginx',)),
+    'svc.weblogs': ('both', 'prefer', 'full', ('nginx',)),
+    'svc.tls_files': ('both', 'yes', 'named', ('nginx', 'openssl')),
+    'svc.php': ('both', 'no', 'full', ('php',)),
+    'svc.mysql': ('both', 'prefer', 'full', ('mysql',)),
+    'svc.rabbitmq': ('both', 'prefer', 'full', ('rabbitmqctl',)),
+    'svc.openvpn': ('both', 'prefer', 'full', ('openvpn',)),
+    'svc.rsyncd': ('both', 'prefer', 'full', ()),
+    'svc.supervisor': ('both', 'prefer', 'full', ()),
+}
+CONFIGS = HERE / 'fixtures' / 'configs'
+# Per fixture config: one harmless line the mask must leave as it is.
+KEEP = {'nginx.conf': 'listen 443 ssl;', 'php-fpm-pool.conf': 'pm.max_children = 12',
+        'my.cnf': 'user = backup', 'openvpn-server.conf': 'client-to-client',
+        'rsyncd.conf': 'read only = yes', 'supervisord.conf': 'autorestart=true'}
 LOG_PROBES = {'base.pkg_history', 'base.auth_log'}
 # Tools whose first run can load a kernel module, and the tests that show it is loaded.
 AUTOLOAD = {
@@ -169,6 +202,114 @@ def test_base_pack_is_complete(shipped):
     got = {p.id: (p.scope, p.root, p.mask) for p in shipped if p.id.startswith('base.')}
     assert got == BASE
     assert all(p.cost == 'light' for p in shipped if p.id in BASE)
+
+
+def test_storage_docker_and_svc_packs_are_complete(shipped):
+    packs = ('storage.', 'docker.', 'svc.')
+    got = {p.id: (p.scope, p.root, p.mask, tuple(p.needs)) for p in shipped
+           if p.id.startswith(packs)}
+    assert got == SERVICES
+    assert all(p.cost == 'light' for p in shipped if p.id in SERVICES)
+    assert next(p for p in shipped if p.id == 'docker.layers').timeout == 30
+
+
+def fake_docker(tmp_path, inspect):
+    """A `docker` that lists two containers and prints `inspect` for any inspect call."""
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    out = tmp_path / 'inspect.txt'
+    out.write_text(inspect, encoding='utf-8')
+    tool = fake / 'docker'
+    tool.write_text('#!/bin/sh\ncase "$1" in\n    ps) echo c1; echo c2 ;;\n'
+                    f'    inspect) cat {out} ;;\nesac\n', encoding='utf-8')
+    tool.chmod(0o755)
+    return f'{fake}:/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+ENV_VALUES = ('PLANTED_env1', 'PLANTED_env2 with spaces', 'PLANTED_env3]', 'PLANTED_env4')
+PRETTY = '''[
+    {
+        "Id": "c1",
+        "Config": {
+            "Hostname": "web",
+            "Env": [
+                "DB_PASSWORD=PLANTED_env1",
+                "NOTE=PLANTED_env2 with spaces",
+                "ODD=PLANTED_env3]"
+            ],
+            "Cmd": ["nginx"]
+        },
+        "Name": "/web"
+    },
+    {
+        "Id": "c2",
+        "Config": {
+            "Env": ["X=PLANTED_env4"],
+            "Labels": {}
+        }
+    },
+    {
+        "Id": "c3",
+        "Config": {
+            "Env": null
+        }
+    }
+]
+'''
+
+
+@pytest.mark.parametrize('inspect', [PRETTY, ' '.join(PRETTY.split()) + '\n'])
+def test_docker_inspect_drops_env(shipped, tmp_path, inspect):
+    probe = next(p for p in shipped if p.id == 'docker.inspect')
+    code, out = run_body(probe, fake_docker(tmp_path, inspect))
+    assert code == 0
+    assert all(v not in out for v in ENV_VALUES)
+    assert 'PLANTED' not in out
+    if inspect == PRETTY:  # the indented form stays JSON, its other fields kept
+        assert out.count('"Env": null') == 3 and '"Hostname": "web"' in out
+        assert json.loads(out)[0]['Config']['Cmd'] == ['nginx']
+
+
+def test_docker_env_lines_are_always_masked(shipped, tmp_path):
+    def run(text):
+        return mask.run_mask(text, salt='test-salt', mode='named')
+
+    assert '/usr/bin' not in run('IMENV c PATH=/usr/bin\n')
+    assert 'h.example' not in run('IMENV c DB=postgres://u:pw@h.example/db\n')
+    one, two = run('IMENV a X=v1\nIMENV b Y=v1\n').splitlines()
+    assert one.split('=', 1)[1] == two.split('=', 1)[1]
+    assert one.startswith('IMENV a X=SECRET:')
+    # The probe prints each variable on one line, its name visible, a newline kept escaped.
+    probe = next(p for p in shipped if p.id == 'docker.env')
+    printed = 'IMENV /web "PATH=/usr/bin"\nIMENV /web "MULTI=PLANTED_a\\nPLANTED_b"\n'
+    code, out = run_body(probe, fake_docker(tmp_path, printed))
+    assert code == 0
+    assert out.splitlines() == ['IMENV web PATH=/usr/bin', 'IMENV web MULTI=PLANTED_a\\nPLANTED_b']
+    masked = run(out)
+    assert 'IMENV web PATH=SECRET:' in masked and 'IMENV web MULTI=SECRET:' in masked
+    assert 'PLANTED' not in masked and '/usr/bin' not in masked
+
+
+def test_docker_ps_label_secrets_are_masked():
+    # docker ps joins the labels into one "k=v,k=v" string; a key can hold dots.
+    line = ('{"ID":"c1","Labels":"app=web,k3d.cluster.token=PLANTED_lbl1,tier=db",'
+            '"Names":"web"}\n')
+    got = mask.run_mask(line, salt='test-salt', mode='named')
+    assert 'PLANTED' not in got and 'app=web' in got and 'tier=db' in got
+    assert scan.pattern_hits(got.encode()) == []
+
+
+@pytest.mark.parametrize('mode', ['full', 'named'])
+def test_service_configs_come_out_clean(mode):
+    files = sorted(CONFIGS.iterdir())
+    assert sorted(p.name for p in files) == sorted(KEEP)
+    for path in files:
+        text = path.read_text(encoding='utf-8')
+        assert len(set(re.findall(r'PLANTED_\w+', text))) >= 2, path.name
+        got = mask.run_mask(text, salt='test-salt', mode=mode)
+        leaks = [n for n, line in enumerate(got.splitlines(), 1) if 'PLANTED' in line]
+        assert leaks == [], (path.name, leaks)
+        assert KEEP[path.name] in [line.strip() for line in got.splitlines()], path.name
 
 
 def test_no_target_specific_text():

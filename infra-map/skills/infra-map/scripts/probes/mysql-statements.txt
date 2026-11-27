@@ -3,3 +3,9 @@
 
 SHOW DATABASES
 SHOW VARIABLES LIKE 'version'
+SHOW GLOBAL STATUS
+SHOW GLOBAL VARIABLES
+SELECT table_schema, SUM(data_length + index_length) FROM information_schema.tables GROUP BY table_schema
+SELECT table_schema, engine, COUNT(*) FROM information_schema.tables GROUP BY table_schema, engine
+SELECT table_schema, table_name, engine, table_rows, data_length, index_length FROM information_schema.tables ORDER BY data_length + index_length DESC LIMIT 20
+SELECT user, host FROM mysql.user WHERE host NOT IN ('localhost', '127.0.0.1', '::1')
