@@ -1,7 +1,9 @@
 """Tests for the second secret check. Planted values are made up; most are built by joining
 parts, so no scanner of this repository reads them as live secrets."""
 import ast
+import gzip
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -155,6 +157,78 @@ def test_trufflehog_never_verifies():
     argv = run.calls[0]
     assert '--no-verification' in argv and '--no-update' in argv
     assert not run.folders[0].exists()
+
+
+@pytest.mark.parametrize('error', [subprocess.TimeoutExpired(['trufflehog'], 600),
+                                   FileNotFoundError('trufflehog'), PermissionError('x')])
+def test_a_scanner_that_cannot_run_is_a_hit(error):
+    def run(*args, **kwargs):
+        raise error
+    hits = scan.external_hits('trufflehog', [sec('a\n')], run=run)
+    assert hits == [scan.Hit('-', '-', 0, 'trufflehog:failed')]
+
+
+NONCE = '0123456789abcdef'
+
+
+def _marker(*fields):
+    return ' '.join(('@@IM1', NONCE) + fields).encode()
+
+
+def _bundle(path, extra=b''):
+    """A bundle with one section per target and `extra` lines after the host section."""
+    streams = {'S0': [_marker('stream', 'S0', 'host'), _marker('begin', 't.ok', 'full'),
+                      b'one', b'', _marker('end', 't.ok', 'ok', '0', '1', '-')]
+               + ([extra] if extra else []) + [_marker('done', 'S0')],
+               'S1': [_marker('stream', 'S1', 'container:c1'),
+                      _marker('begin', 't.env', 'named'), b'a', b'b', b'',
+                      _marker('end', 't.env', 'ok', '0', '1', '-'), _marker('done', 'S1')]}
+    bundle.write_bundle(path, streams, NONCE)
+    return path
+
+
+def test_scan_bundle_of_a_clean_bundle(tmp_path):
+    assert scan.scan_bundle(_bundle(tmp_path / 'web.txt.gz')) == []
+
+
+def test_scan_bundle_reads_lines_between_sections(tmp_path):
+    path = _bundle(tmp_path / 'web.txt.gz', b'DB_PASSWORD=' + b'PLANTED_7z')
+    hits = scan.scan_bundle(path)
+    # Bundle line 1 is the IM1 header; the stray line follows t.ok's end at line 6.
+    assert {(h.probe, h.target, h.line) for h in hits} == {('-', 'host', 7)}
+    assert {h.rule for h in hits} >= {'assignment', 'mask'}
+
+
+def test_scan_bundle_maps_section_lines(tmp_path):
+    path = _bundle(tmp_path / 'web.txt.gz')
+    leak = gzip.decompress(path.read_bytes()).replace(b'\nb\n', b'\nAKIA'
+                                                     + b'PLANTEDXXQWERTY7\n')
+    path.write_bytes(gzip.compress(leak))
+    hits = scan.scan_bundle(path)
+    assert {(h.probe, h.target, h.line) for h in hits} == {('t.env', 'container:c1', 2)}
+    assert {h.rule for h in hits} == {'aws-key-id', 'mask'}
+
+
+def test_scan_bundle_gives_the_scanner_the_whole_bundle(tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, 'external_scanner', lambda: 'gitleaks')
+    path = _bundle(tmp_path / 'web.txt.gz')
+    seen = {}
+
+    def report(argv, folder, files):
+        seen['text'] = (folder / files[0]).read_bytes()
+        seen['parent'] = folder.parent.parent
+        rows = [{'File': str(folder / files[0]), 'StartLine': n, 'RuleID': 'r'}
+                for n in (4, 10, 14)]
+        Path(argv[argv.index('--report-path') + 1]).write_text(json.dumps(rows))
+        return b''
+    run = FakeRun(report)
+    hits = scan.scan_bundle(path, workdir=tmp_path, run=run)
+    assert seen['text'] == gzip.decompress(path.read_bytes())
+    assert seen['parent'] == tmp_path and not run.folders[0].exists()
+    # Line 4 is t.ok's first line, 10 is t.env's line 1, 14 is the S1 done marker.
+    assert hits == [scan.Hit('t.ok', 'host', 1, 'gitleaks:r'),
+                    scan.Hit('t.env', 'container:c1', 1, 'gitleaks:r'),
+                    scan.Hit('-', 'container:c1', 14, 'gitleaks:r')]
 
 
 def test_a_failing_scanner_is_a_hit():

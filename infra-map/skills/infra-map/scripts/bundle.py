@@ -51,6 +51,11 @@ def _marker(nonce):
         rb'|(?P<done>done) S[0-9]+)\Z')
 
 
+def marker_pattern(nonce):
+    """The compiled marker line pattern of a nonce; groups as `_parse` reads them."""
+    return _marker(nonce)
+
+
 def _parse(lines, nonce):
     """Sections of consecutive stream lines; a `stream` marker names the target."""
     marker = _marker(nonce)

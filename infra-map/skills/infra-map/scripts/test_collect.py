@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import stat
+import subprocess
 import threading
 import time
 import zlib
@@ -22,7 +23,7 @@ from test_stream import ALL
 FAST = [p for p in ALL if p.id in ('t.ok', 't.fail', 't.needs', 't.root', 't.container',
                                    't.heavy')]
 RUN_KEYS = {'schema', 'stamp', 'target', 'profile', 'only', 'hosts', 'elapsed_s', 'rules',
-            'scanner', 'supplied', 'quarantined'}
+            'scanner', 'supplied', 'quarantined', 'quarantine_reason'}
 HOST_KEYS = {'id', 'reachable', 'elapsed_s', 'privilege', 'gzip'}
 LEAK = 'PLANTED_LEAK_77'
 
@@ -393,11 +394,88 @@ def test_process_reads_stdout_and_feeds_stdin():
     assert list(collect._Process(['sh', '-c', 'exit 3'], '')) == []
 
 
-def test_deadline_kills_a_hanging_process():
+def _alive(pid):
+    """True while `pid` runs; a zombie waiting for its reaper counts as gone."""
+    try:
+        with open(f'/proc/{pid}/stat', encoding='utf-8') as src:
+            return src.read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except FileNotFoundError:
+        return False
+
+
+def test_deadline_kills_the_whole_process_group():
     start = time.monotonic()
 
     def transport(host, script):
-        return collect._Process(['sh', '-c', 'echo IM1 plain root; exec sleep 30'], script)
+        return collect._Process(
+            ['sh', '-c', 'echo IM1 plain root; sleep 30 & echo "$!"; wait'], script)
     raw, state = collect._receive(transport, {'id': 'web'}, '', 1.0)
-    assert (raw, state) == (b'IM1 plain root\n', 'cut')
-    assert time.monotonic() - start < 10
+    took = time.monotonic() - start
+    head, child = raw.split(b'\n')[:2]
+    assert (head, state) == (b'IM1 plain root', 'cut')
+    assert 1.0 <= took < 3.5
+    deadline = time.monotonic() + 2
+    while _alive(int(child)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _alive(int(child))
+
+
+def _reason(run):
+    return load(run / 'run.json')['quarantine_reason']
+
+
+@pytest.mark.parametrize('error', [subprocess.TimeoutExpired(['gitleaks'], 600),
+                                   RuntimeError('mask: perl failed'), OSError('disk full')])
+def test_a_failing_second_check_quarantines(tmp_path, monkeypatch, capsys, error):
+    def broken(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(scan, 'scan_bundle', broken)
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake()) == 3
+    run = run_dir(target)
+    assert load(run / 'run.json')['quarantined'] is True
+    assert _reason(run) == f'error: {type(error).__name__}'
+    assert 'perl failed' not in (run / 'QUARANTINED').read_text(encoding='utf-8')
+    with pytest.raises(bundle.Quarantined):
+        bundle.read_run(run)
+    assert 'QUARANTINED' in capsys.readouterr().out
+
+
+def test_a_failing_host_worker_quarantines(tmp_path):
+    def transport(host, script):
+        raise RuntimeError('worker bug')
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=transport) == 3
+    run = run_dir(target)
+    assert _reason(run) == 'error: RuntimeError'
+    with pytest.raises(bundle.Quarantined):
+        bundle.read_run(run)
+
+
+def test_the_run_is_refused_until_the_scan_is_clean(tmp_path):
+    seen = []
+    good = fake()
+
+    def transport(host, script):
+        seen.append((run_dir(target) / 'QUARANTINED').exists())
+        return good(host, script)
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=transport) == 0
+    assert seen == [True]
+    run = run_dir(target)
+    assert not (run / 'QUARANTINED').exists() and _reason(run) is None
+    assert sorted(bundle.read_run(run)) == ['web']
+
+
+def test_a_line_between_sections_is_scanned(tmp_path):
+    def mangle(host, raw):
+        head, body = plain(raw)
+        at = body.index(b' end t.fail ')
+        at = body.index(b'\n', at) + 1
+        return head + b'\n' + body[:at] + f'S0.\tpassword={LEAK}\n'.encode() + body[at:]
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake(mangle=mangle)) == 3
+    run = run_dir(target)
+    text = (run / 'QUARANTINED').read_text(encoding='utf-8')
+    assert 'web: - host line ' in text and LEAK not in text
+    assert _reason(run) == 'hits'

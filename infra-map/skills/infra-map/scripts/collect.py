@@ -1,8 +1,9 @@
 """The collector: runs each host's bootstrap, writes the run folder, then the second check.
 
 CLI: `python3 -I collect.py TARGET_DIR [--profile quick|deep] [--only ID] [--host ID]
-[--no-outside] [--dry-run]`. Exit codes: 0 done; 2 bad target or arguments; 3 quarantined;
-4 a host was unreachable or its stream was cut (the others are still collected).
+[--no-outside] [--dry-run]`. Exit codes: 0 done; 2 bad target or arguments; 3 quarantined
+(a hit, or an error before the second check passed); 4 a host was unreachable or its stream
+was cut (the others are still collected).
 """
 import argparse
 import hashlib
@@ -10,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -32,6 +34,7 @@ MAX_HOSTS = 4
 DEADLINE_SLACK = 60
 DEADLINE_CAP = 1800
 CHUNK = 65536
+KILL_GRACE = 1
 EXIT_OK, EXIT_BAD, EXIT_QUARANTINED, EXIT_PARTIAL = 0, 2, 3, 4
 STREAM_LINE = re.compile(rb'^@@IM1 ([0-9a-f]{16}) (stream|done) (S[0-9]+)(?: (\S+))?\Z')
 
@@ -57,7 +60,9 @@ class _Process:
 
     def __init__(self, argv, script):
         self.argv, self.got = argv, False
-        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # Its own process group, so `close` reaches every child that holds the pipe.
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     start_new_session=True)
         self.writer = threading.Thread(target=self._feed, args=(script.encode(),),
                                        daemon=True)
         self.writer.start()
@@ -83,10 +88,24 @@ class _Process:
             raise OSError(f'{self.argv[0]} exited 255: the host was not reached')
         raise StopIteration
 
+    def _signal_group(self, sig):
+        try:
+            os.killpg(self.proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
     def close(self):
-        """Kills the command; what it printed so far stays with the reader."""
-        if self.proc.returncode is None:
-            self.proc.kill()
+        """Stops the command's process group: TERM, a short grace, KILL, then reaps it.
+
+        What it printed so far stays with the reader.
+        """
+        self._signal_group(signal.SIGTERM)
+        try:
+            self.proc.wait(KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+        self._signal_group(signal.SIGKILL)
+        self.proc.wait()
 
 
 def default_transport(host, script):
@@ -133,6 +152,7 @@ def _receive(transport, host, script, deadline):
         reader.join(5)
     if 'error' in box:
         raise box['error']
+    # A reader still alive may append; list() takes a snapshot (atomic under the GIL).
     raw = b''.join(list(chunks))
     if box.get('oserror'):
         return raw, 'cut' if raw else 'unreachable'
@@ -293,11 +313,32 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
         run = target.new_run(folder, datetime.now(timezone.utc))
     except FileExistsError:
         return _fail('a run with the same stamp exists; retry in a second')
-    return _run(run, doc, hosts, chosen, profile, only, supplied,
-                transport or default_transport)
+    meta = {'schema': 1, 'stamp': run.name, 'target': doc['id'], 'profile': profile,
+            'only': only, 'hosts': [], 'elapsed_s': None, 'rules': None, 'scanner': None,
+            'supplied': supplied, 'quarantined': True, 'quarantine_reason': 'pending'}
+    # Refused by read_run until a clean scan removes it, so a crash leaves it refused too.
+    _write_private(run / 'QUARANTINED', 'pending: the second check has not passed\n')
+    try:
+        return _run(run, meta, doc, hosts, chosen, transport or default_transport)
+    except Exception as exc:  # fail closed: any error after the marker quarantines the run
+        return _fail_closed(run, meta, exc)
 
 
-def _run(run, doc, hosts, chosen, profile, only, supplied, transport):
+def _fail_closed(run, meta, exc):
+    """Leaves the run quarantined after an error; names the error type, never its text."""
+    reason = f'error: {type(exc).__name__}'
+    try:
+        _write_private(run / 'QUARANTINED', f'{reason}: the second check did not complete\n')
+        _write_json(run / 'run.json', {**meta, 'quarantined': True,
+                                       'quarantine_reason': reason})
+    except OSError:
+        pass  # the pending marker written first still refuses the run
+    print(f'QUARANTINED: {reason}; the run must not be read or reported')
+    print(f'run: {run}')
+    return EXIT_QUARANTINED
+
+
+def _run(run, meta, doc, hosts, chosen, transport):
     start, nonce = time.monotonic(), secrets.token_hex(8)
     with ThreadPoolExecutor(max_workers=max(1, min(MAX_HOSTS, len(hosts)))) as pool:
         results = list(pool.map(
@@ -309,20 +350,21 @@ def _run(run, doc, hosts, chosen, profile, only, supplied, transport):
         for status, count in got['summary'].items():
             summary[status] += count
     _write_json(run / 'coverage.json', {'hosts': cover, 'summary': summary})
-    hits = [(res['id'], hit) for res in results for hit in scan.scan_sections(res['sections'])]
+    meta['hosts'] = [{k: res[k] for k in ('id', 'reachable', 'elapsed_s', 'privilege', 'gzip')}
+                     for res in results]
+    meta['rules'] = {'params': hashlib.sha256(mask.PARAMS.read_bytes()).hexdigest(),
+                     'tokens': hashlib.sha256(mask.TOKENS.read_bytes()).hexdigest()}
+    meta['scanner'] = scan.external_scanner()
+    hits = [(res['id'], hit) for res in results if res['reachable']
+            for hit in scan.scan_bundle(run / 'bundle' / f'{res["id"]}.txt.gz', workdir=run)]
+    meta['elapsed_s'] = round(time.monotonic() - start, 1)
+    meta['quarantined'], meta['quarantine_reason'] = bool(hits), 'hits' if hits else None
     if hits:
         _write_private(run / 'QUARANTINED', ''.join(
             f'{hid}: {h.probe} {h.target} line {h.line} {h.rule}\n' for hid, h in hits))
-    _write_json(run / 'run.json', {
-        'schema': 1, 'stamp': run.name, 'target': doc['id'], 'profile': profile,
-        'only': only,
-        'hosts': [{k: res[k] for k in ('id', 'reachable', 'elapsed_s', 'privilege', 'gzip')}
-                  for res in results],
-        'elapsed_s': round(time.monotonic() - start, 1),
-        'rules': {'params': hashlib.sha256(mask.PARAMS.read_bytes()).hexdigest(),
-                  'tokens': hashlib.sha256(mask.TOKENS.read_bytes()).hexdigest()},
-        'scanner': scan.external_scanner(), 'supplied': supplied,
-        'quarantined': bool(hits)})
+    _write_json(run / 'run.json', meta)
+    if not hits:
+        (run / 'QUARANTINED').unlink()
     print(_summary(results))
     print(f'run: {run}')
     if hits:

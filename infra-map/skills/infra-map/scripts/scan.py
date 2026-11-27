@@ -3,8 +3,10 @@
 Four checks, each independent of the target filter's result: (1) the mask, run again here,
 changes nothing; (2) a short pattern list of this file, not the rule tables; (3) in `full`
 sections, the random-token rule; (4) gitleaks or trufflehog, when installed, over a plain
-copy in a temp folder that is removed. A hit names a section and a line, never a value.
+copy in a temp folder that is removed. `scan_bundle` covers a bundle file as written, data
+lines between sections included. A hit names a section and a line, never a value.
 """
+import gzip
 import json
 import math
 import re
@@ -16,6 +18,7 @@ from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
+import bundle
 import mask
 
 SCANNERS = ('gitleaks', 'trufflehog')
@@ -151,42 +154,74 @@ def _findings(name, proc, report):
     return out
 
 
-def external_hits(name, sections, *, run=subprocess.run):
+def _external(name, files, *, workdir=None, run=subprocess.run):
+    """Runs a scanner over plain copies of `files` (name to bytes) in a private temp folder.
+
+    The folder is made under `workdir` (the run folder) when given, so a leftover after a
+    kill stays beside the bundle it copies, and is removed afterwards.
+
+    Returns:
+        (file name, line, rule) per finding, or None when the scanner could not run, failed
+        or gave a report that does not parse.
+    """
+    root = Path(tempfile.mkdtemp(prefix='im-scan-', dir=workdir))
+    try:
+        folder, report = root / 'data', root / 'report.json'
+        folder.mkdir(mode=0o700)
+        for file_name, data in files.items():
+            (folder / file_name).write_bytes(data)
+        try:
+            proc = run(_scanner_argv(name, folder, report), capture_output=True,
+                       timeout=SCANNER_TIMEOUT, check=False)
+            if proc.returncode != 0:
+                return None
+            return _findings(name, proc, report)
+        except (subprocess.SubprocessError, ValueError, KeyError, TypeError, OSError):
+            return None
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def external_hits(name, sections, *, run=subprocess.run, workdir=None):
     """Runs an external scanner over a plain copy of the sections, one file per section.
 
-    The copy lives in a private temp folder removed afterwards. A scanner that fails, or
-    whose report does not parse, counts as one hit: the check fails closed.
+    A scanner that cannot run, fails, times out, or whose report does not parse counts as
+    one hit: the check fails closed.
 
     Args:
         name: `gitleaks` or `trufflehog`.
         sections: The sections to scan.
         run: `subprocess.run` or a stand-in for tests.
+        workdir: The folder that holds the temp copy; None uses the system temp folder.
 
     Returns:
         The hits, rule `<name>:<rule id>`.
     """
-    root = Path(tempfile.mkdtemp(prefix='im-scan-'))
-    try:
-        folder, report = root / 'data', root / 'report.json'
-        folder.mkdir(mode=0o700)
-        for i, sec in enumerate(sections):
-            (folder / f'{i}.txt').write_bytes(sec.text)
-        proc = run(_scanner_argv(name, folder, report), capture_output=True,
-                   timeout=SCANNER_TIMEOUT, check=False)
-        try:
-            if proc.returncode != 0:
-                raise ValueError('scanner failed')
-            found = _findings(name, proc, report)
-        except (ValueError, KeyError, TypeError, OSError):
-            return [Hit('-', '-', 0, f'{name}:failed')]
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    found = _external(name, {f'{i}.txt': s.text for i, s in enumerate(sections)},
+                      workdir=workdir, run=run)
+    if found is None:
+        return [Hit('-', '-', 0, f'{name}:failed')]
     hits = []
     for file_name, line, rule in found:
         stem = file_name.removesuffix('.txt')
         sec = sections[int(stem)] if stem.isdigit() and int(stem) < len(sections) else None
         hits.append(Hit(sec.probe if sec else '-', sec.target if sec else '-', line,
                         f'{name}:{rule}'))
+    return hits
+
+
+def _local_hits(sections):
+    """Checks 1 to 3 over sections: (section index, hit) pairs in section order."""
+    hits = []
+    masked = _mask_hits(sections) if sections else {}
+    for i, sec in enumerate(sections):
+        if i in masked:
+            hits.append((i, masked[i]))
+        hits.extend((i, Hit(sec.probe, sec.target, n, rule))
+                    for rule, n in pattern_hits(sec.text))
+        if sec.mask == 'full':
+            hits.extend((i, Hit(sec.probe, sec.target, n, 'random-token'))
+                        for n in random_token_lines(sec.text))
     return hits
 
 
@@ -202,16 +237,91 @@ def scan_sections(sections):
     sections = list(sections)
     if not sections:
         return []
-    hits = []
-    masked = _mask_hits(sections)
-    for i, sec in enumerate(sections):
-        if i in masked:
-            hits.append(masked[i])
-        hits.extend(Hit(sec.probe, sec.target, n, rule) for rule, n in pattern_hits(sec.text))
-        if sec.mask == 'full':
-            hits.extend(Hit(sec.probe, sec.target, n, 'random-token')
-                        for n in random_token_lines(sec.text))
+    hits = [hit for _, hit in _local_hits(sections)]
     name = external_scanner()
     if name is not None:
         hits.extend(external_hits(name, sections))
+    return hits
+
+
+def _layout(lines, nonce):
+    """Splits bundle lines (line 1 the header) as `bundle.read_bundle` does, keeping strays.
+
+    Returns:
+        (units, place): units are (section, bundle line or None); a data line outside any
+        section is its own `full` unit with probe `-` and its bundle line. `place` maps each
+        bundle line to the (probe, target, line) a hit there reports.
+    """
+    marker = bundle.marker_pattern(nonce)
+    units, place, target, open_ = [], {1: ('-', '-', 1)}, '-', None
+
+    def close():
+        probe, where, mode, body = open_
+        units.append((bundle.Section(probe, where, mode, 'ok', '-', None, None,
+                                     b'\n'.join(body)), None))
+
+    for num, line in enumerate(lines[1:], 2):
+        match = marker.match(line)
+        if match is None:
+            if open_ is not None:
+                open_[3].append(line)
+                place[num] = (open_[0], open_[1], len(open_[3]))
+            else:
+                units.append((bundle.Section('-', target, 'full', 'ok', '-', None, None, line),
+                              num))
+                place[num] = ('-', target, num)
+            continue
+        if match['stream']:
+            target = match['target'].decode()
+        place[num] = ('-', target, num)
+        if open_ is not None:
+            close()
+            open_ = None
+            if match['end']:
+                continue
+        if match['begin']:
+            open_ = (match['bid'].decode(), target, match['mask'].decode(), [])
+    if open_ is not None:
+        close()
+    return units, place
+
+
+def scan_bundle(path, *, workdir=None, run=subprocess.run):
+    """Runs the four checks over a bundle file exactly as written.
+
+    Checks 1 to 3 cover every section and every data line between sections; the external
+    scanner reads the whole uncompressed bundle as one file. A hit inside a section names
+    its probe, target and section line; any other names probe `-` and the bundle line.
+
+    Args:
+        path: A bundle written by `bundle.write_bundle`.
+        workdir: The folder for the external scanner's temp copy (the run folder).
+        run: `subprocess.run` or a stand-in for tests.
+
+    Returns:
+        The hits; empty when clean.
+
+    Raises:
+        bundle.BundleError: The first line is not `IM1 <nonce>`.
+    """
+    with gzip.open(path, 'rb') as src:
+        data = src.read()
+    lines = data.split(b'\n')
+    match = bundle.HEADER.match(lines[0])
+    if not match:
+        raise bundle.BundleError(f'{path}: line 1: expected IM1 and a nonce')
+    if lines[-1] == b'':
+        lines.pop()
+    units, place = _layout(lines, match[1].decode())
+    hits = []
+    for i, hit in _local_hits([sec for sec, _ in units]):
+        stray = units[i][1]
+        hits.append(hit if stray is None else hit._replace(line=stray))
+    name = external_scanner()
+    if name is not None:
+        found = _external(name, {'bundle.txt': data}, workdir=workdir, run=run)
+        if found is None:
+            return hits + [Hit('-', '-', 0, f'{name}:failed')]
+        hits.extend(Hit(*place.get(line, ('-', '-', line)), f'{name}:{rule}')
+                    for _, line, rule in found)
     return hits
