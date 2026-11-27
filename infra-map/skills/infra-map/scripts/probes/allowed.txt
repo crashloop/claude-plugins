@@ -22,10 +22,9 @@ find          # -delete, -exec, -ok, -fprint, -fls refused
 findmnt       # lists mounts
 free          # memory usage
 getcap        # lists file capabilities
-getent        # reads name service databases
 grep          # text filter
 head          # text filter
-hostname      # prints names; an operand or -F is refused
+hostname      # -s only: other flags can ask DNS
 id            # prints user ids
 ionice        # wrapper; -p, -P, -u refused
 ip            # show, list and get only
@@ -68,7 +67,6 @@ sysctl        # reads kernel settings; writes refused
 systemctl     # list-*, show, status, cat, is-* only
 tail          # text filter
 test          # shell test
-timedatectl   # status and show only
 tr            # text filter
 true          # no-op
 ufw           # status only

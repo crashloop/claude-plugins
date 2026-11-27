@@ -336,10 +336,10 @@ SPECS = {
     'findmnt': Spec('-n -l -r -J -o: -t:'),
     'free': Spec('-m -h -b -k -w -t', operands='none'),
     'getcap': Spec('-r -v'),
-    'getent': Spec(),
     'grep': Spec('-c -i -v -E -F -h -H -l -n -o -q -s -w -x -e:q -m: -A: -B: -C:'),
     'head': Spec('-n: -c:', numeric=True),
-    'hostname': Spec('-f -s -d -i -I -A -a', operands='none'),
+    # -s only: -f, -d, -i, -A and -a can ask DNS. getent is absent: NSS can reach LDAP.
+    'hostname': Spec('-s', operands='none'),
     'id': Spec('-u -g -G -n -r', most=1),
     'iptables-save': Spec('-t:', operands='none'),
     'last': Spec('-n: -F -w -x -i -f:q', numeric=True, files=('-f',)),
@@ -930,8 +930,6 @@ CHECKS = {
     'rabbitmqctl': c_verbs(Spec('-q', operands='literal'),
                            {'status', 'list_vhosts', 'list_users', 'version'}),
     'supervisorctl': c_verbs(Spec(operands='literal'), {'status', 'avail', 'version', 'pid'}),
-    'timedatectl': c_verbs(Spec('--no-pager --all --value --property:', operands='literal'),
-                           {'status', 'show'}, most=1),
     'ufw': c_verbs(Spec(operands='literal'), {'status'}, rest={'verbose', 'numbered'},
                    most=2),
 }
