@@ -35,6 +35,40 @@ control and out of shared folders: they hold the sensitive rows in clear text.
 
 The `map.json` contract is in `skills/infra-map/references/map-json.md`.
 
+## Collecting
+
+`collect.py` gathers the facts a map is built from. It reads `TARGET_DIR/target.json`, runs
+read-only shell probes on each host over SSH, masks every byte on the host and writes a run
+folder `TARGET_DIR/runs/<stamp>/`: one bundle per host, a coverage summary and `run.json`.
+
+```sh
+python3 -I skills/infra-map/scripts/target.py check TARGET_DIR/target.json   # validate
+python3 -I skills/infra-map/scripts/collect.py TARGET_DIR --dry-run   # print, contact nothing
+python3 -I skills/infra-map/scripts/collect.py TARGET_DIR             # collect
+```
+
+`--only ID` runs one probe, `--host ID` one host, `--no-outside` skips the DNS, TLS, HTTP and
+port probes of public names, and `--profile deep` adds the heavy probes.
+
+- **Read-only.** Probes write nothing on a host, change no state, start or stop no service,
+  fetch nothing and run no binary found there. `probelint.py` refuses any body that could, and
+  every probe passes it before it is sent. Paths in `exclude` are never read.
+- **Secrets.** The mask runs on the host before any byte leaves: a secret becomes `SECRET:`
+  plus 12 hex digits of a salted hash, a blanked value `REDACTED`. The workstation then checks
+  the run a second time. Run folders stay secret anyway: keep `runs/` git-ignored and never
+  quote a bundle.
+- **Adding a mask rule.** Add a row with a made-up sample to `scripts/mask/params.tsv` or
+  `scripts/mask/tokens.tsv` and rerun the mask tests; see
+  `skills/infra-map/references/secret-mask.md`.
+- **Quarantined run.** When the second check finds a secret, or the run fails before it ends,
+  the run folder gets a `QUARANTINED` file, `run.json` reads `quarantined: true` and
+  `collect.py` exits 3. Readers refuse it. Do not open or report it: fix the rule, collect
+  again, then delete the quarantined folder.
+
+Exit codes: 0 done, 2 bad target or arguments, 3 quarantined, 4 a host was unreachable or its
+stream was cut. The target file, probe format, stream protocol and run folder are in
+`skills/infra-map/references/collect.md`.
+
 ## Test
 
 ```sh
