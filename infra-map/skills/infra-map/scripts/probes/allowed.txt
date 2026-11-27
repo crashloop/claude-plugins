@@ -1,0 +1,111 @@
+# Commands a shipped probe may run, one per line, with an optional # reason.
+# Each must be read-only by nature; probelint.py limits the subcommands of some.
+
+awk           # text filter; probelint refuses system(), pipes and print to a file
+cat           # prints files
+atq           # lists queued at jobs
+basename      # string tool
+column        # formats text
+comm          # compares sorted text
+cut           # text filter
+date          # prints the clock; -s and operands are refused
+df            # disk usage
+dirname       # string tool
+dmesg         # kernel log; clear and console flags are refused
+docker        # read-only subcommands only
+dpkg          # -S, -l, -L, --verify only
+dpkg-query    # package database queries
+du            # disk usage
+echo          # prints text
+expr          # arithmetic and string tool
+find          # -delete, -exec, -ok, -fprint, -fls refused
+findmnt       # lists mounts
+free          # memory usage
+getcap        # lists file capabilities
+getent        # reads name service databases
+grep          # text filter
+head          # text filter
+hostname      # prints names; an operand or -F is refused
+id            # prints user ids
+ionice        # wrapper; -p, -P, -u refused
+ip            # show, list and get only
+iptables      # -S and -L only
+iptables-save # prints the rule set
+ip6tables     # -S and -L only
+last          # reads the login history
+lastlog       # reads the last-login file; -C and -S refused
+ls            # lists folders
+lsblk         # lists block devices
+lsmod         # lists kernel modules
+lvs           # lists LVM volumes
+mdadm         # --detail and --examine only
+mysql         # -e with one SELECT or SHOW only
+mysqladmin    # status, variables, extended-status, version only
+nft           # list only
+nginx         # -V and -v only
+nice          # wrapper
+nproc         # counts CPUs
+openssl       # x509 reading and version only
+perl          # -e only; probelint refuses writes
+pgrep         # lists processes
+php           # -v, -i, -m only
+printf        # prints text
+ps            # lists processes
+pvs           # lists LVM volumes
+rabbitmqctl   # status and lists only
+readlink      # resolves links
+sed           # text filter; -i and the w and e commands refused
+sha256sum     # digests files
+smartctl      # reads SMART data; tests and settings refused
+sort          # text filter; -o, -T, --compress-program refused
+ss            # lists sockets; -K refused
+ssh-keygen    # -l only
+sshd          # -T only
+stat          # file metadata
+supervisorctl # status, avail, version, pid only
+swapon        # --show and --summary only
+sysctl        # reads kernel settings; writes refused
+systemctl     # list-*, show, status, cat, is-* only
+tail          # text filter
+test          # shell test
+timedatectl   # status and show only
+tr            # text filter
+true          # no-op
+ufw           # status only
+uname         # kernel name
+uniq          # text filter; an output file is refused
+uptime        # load and uptime
+vgs           # lists LVM volumes
+vmstat        # memory statistics
+vnstat        # traffic statistics; database changes refused
+wc            # counts
+who           # logged-in users
+xargs         # wrapper; the wrapped command is linted
+zcat          # prints compressed files
+
+# Shell words and builtins
+
+[             # shell syntax or builtin
+if            # shell syntax or builtin
+then          # shell syntax or builtin
+else          # shell syntax or builtin
+elif          # shell syntax or builtin
+fi            # shell syntax or builtin
+for           # shell syntax or builtin
+while         # shell syntax or builtin
+do            # shell syntax or builtin
+done          # shell syntax or builtin
+case          # shell syntax or builtin
+esac          # shell syntax or builtin
+in            # shell syntax or builtin
+command       # shell syntax or builtin
+exit          # shell syntax or builtin
+return        # shell syntax or builtin
+shift         # shell syntax or builtin
+local         # shell syntax or builtin
+set           # shell syntax or builtin
+unset         # shell syntax or builtin
+read          # shell syntax or builtin
+:             # shell syntax or builtin
+.             # shell syntax or builtin
+im_skip       # collector function: true when a path is excluded

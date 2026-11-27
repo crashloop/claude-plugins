@@ -1,0 +1,645 @@
+"""Read-only lint for probe bodies: a static check of POSIX `sh` text.
+
+The lint parses the body into simple commands and refuses anything that could write, delete,
+control a service or fetch from the network. When it cannot tell what a word does (an
+`eval`, a command name held in a variable, an option that comes from an expansion) it
+reports a problem instead of passing.
+
+CLI: `python3 -I probelint.py FILE_OR_FOLDER`; exit 1 and one line per problem.
+"""
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
+
+from probecmds import Rules, has_flag, show  # noqa: E402
+
+OPS = ('<<-', '&&', '||', ';;', '<<', '>>', '<&', '>&', '<>', '>|', '&', ';', '|', '(', ')',
+       '<', '>')
+REDIRECTS = {'<<-', '<<', '>>', '<&', '>&', '<>', '>|', '<', '>'}
+SEPARATORS = {';', '&', '&&', '||'}
+META = ' \t\n&;|()<>'
+NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+OPENERS = {'if': 'if', 'while': 'loop', 'until': 'loop', '{': 'brace'}
+CLOSERS = {'fi': 'if', 'done': 'loop', '}': 'brace', 'esac': 'case'}
+RESERVED = {'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'case', 'esac', 'while',
+            'until', 'for', '{', '}', '!'}
+GRAMMAR = {'{', '}', '!'}  # always permitted: they run nothing
+PROTECTED = {'PATH', 'IFS', 'ENV', 'BASH_ENV', 'CDPATH', 'PS4', 'SHELLOPTS'}
+READERS = {'cat', 'zcat', 'grep', 'awk', 'sed', 'head', 'tail', 'perl', 'sort', 'wc'}
+LOG = re.compile(r'/var/log\b|(^|/)logs?/|\.log(\b|$)|\.log\.')
+WRAPPERS = {'nice', 'ionice', 'xargs', 'command'}
+LOG_LIMIT = 256
+
+
+class Word:
+    """One shell word. `text` holds the value with each expansion replaced by NUL.
+
+    `plain` counts the leading unquoted literal characters; `first_dyn` is true when the
+    first character comes from an expansion or an unquoted glob.
+    """
+
+    def __init__(self, line):
+        self.line = line
+        self.text = ''
+        self.plain = 0
+        self.has_exp = False
+        self.unq_exp = False
+        self.glob = False
+        self.first_dyn = False
+        self.vars = []
+
+    @property
+    def lit(self):
+        """The literal value, or None when the word holds an expansion."""
+        return None if self.has_exp else self.text
+
+    @property
+    def dyn(self):
+        """True when the word could become an option or several words at run time."""
+        return self.first_dyn or self.unq_exp
+
+    def bare(self):
+        """True for an unquoted literal word such as a reserved word."""
+        return not self.has_exp and self.plain == len(self.text)
+
+
+def dynamic_word(line):
+    """A word standing for arguments supplied at run time, as `xargs` appends them."""
+    word = Word(line)
+    word.text, word.has_exp, word.unq_exp, word.first_dyn = '\0', True, True, True
+    return word
+
+
+class Cmd:
+    """A simple command: its words, redirects and the facts rule 5 needs."""
+
+    def __init__(self, line):
+        self.line = line
+        self.words = []
+        self.redirs = 0
+        self.reads_log = False
+        self.mentions_log = False
+        self.xargs_reader = False
+        self.aggregates = False
+        self.name = None
+        self.uniq_c = False
+        self.assigns = []
+
+
+class Context:
+    """Shared state of one lint: allowed set, probe limits and the problems found."""
+
+    def __init__(self, allowed, cost, limit):
+        self.allowed = allowed
+        self.cost = cost
+        self.limit = limit
+        self.problems = []
+        self.log_vars = set()
+
+    def bad(self, line, msg):
+        """Records one problem once."""
+        if (line, msg) not in self.problems:
+            self.problems.append((line, msg))
+
+    def is_log(self, word):
+        """True when the word names a log path or a variable holding one."""
+        return bool(LOG.search(word.text.replace('\0', ' '))) or any(
+            'log' in v.lower() or v in self.log_vars for v in word.vars)
+
+
+class Parser:
+    """Tokenizer and parser over `src` from `pos`; `sub` parses the inside of `$(`."""
+
+    def __init__(self, ctx, src, pos=0, line_base=1, sub=False):
+        self.ctx = ctx
+        self.s = src
+        self.i = pos
+        self.base = line_base
+        self.sub = sub
+        self.cmd = None
+        self.pipe = []
+        self.stack = []
+        self.mode = 'start'
+
+    def line(self, pos=None):
+        """The body line of a position, counted from 1."""
+        pos = self.i if pos is None else pos
+        return self.base + self.s.count('\n', 0, pos)
+
+    def bad(self, msg, line=None):
+        """Records a problem at `line`, default the current position."""
+        self.ctx.bad(self.line() if line is None else line, msg)
+
+    # Tokenizer
+
+    def token(self):
+        """Returns (kind, value, line): kind is word, ionum, op, nl or eof."""
+        s, n = self.s, len(self.s)
+        while True:
+            while self.i < n and s[self.i] in ' \t':
+                self.i += 1
+            if s.startswith('\\\n', self.i):
+                self.i += 2
+            elif self.i < n and s[self.i] == '#':
+                end = s.find('\n', self.i)
+                self.i = n if end < 0 else end
+            else:
+                break
+        line = self.line()
+        if self.i >= n:
+            return 'eof', None, line
+        c = s[self.i]
+        if c == '\n':
+            self.i += 1
+            return 'nl', None, line
+        if c in '&;|()<>':
+            op = next(o for o in OPS if s.startswith(o, self.i))
+            self.i += len(op)
+            return 'op', op, line
+        word = self.read_word(line)
+        if word.bare() and word.text.isdigit() and self.i < n and s[self.i] in '<>':
+            return 'ionum', word, line
+        return 'word', word, line
+
+    def read_word(self, line):
+        """Reads one word, linting each command substitution inside it."""
+        s, n, w = self.s, len(self.s), Word(line)
+        buf, plain = [], True
+        while self.i < n and s[self.i] not in META:
+            c = s[self.i]
+            if c == '\\':
+                if s.startswith('\\\n', self.i):
+                    self.i += 2
+                    continue
+                buf.append(s[self.i + 1:self.i + 2] or '\\')
+                self.i += 2
+                plain = False
+            elif c == "'":
+                end = s.find("'", self.i + 1)
+                if end < 0:
+                    self.bad('unterminated single quote')
+                    end = n
+                buf.append(s[self.i + 1:end])
+                self.i, plain = end + 1, False
+            elif c == '"':
+                self.i += 1
+                self.read_dq(w, buf)
+                plain = False
+            elif c == '$' or c == '`':
+                before = len(buf)
+                self.read_dollar(w, buf, False) if c == '$' else self.read_bq(w, buf, False)
+                if plain and buf[before:] == ['$']:
+                    w.plain += 1
+                else:
+                    plain = False
+            else:
+                if c in '*?[':
+                    w.glob = True
+                    if not ''.join(buf):
+                        w.first_dyn = True
+                buf.append(c)
+                self.i += 1
+                if plain:
+                    w.plain += 1
+        w.text = ''.join(buf)
+        return w
+
+    def expansion(self, w, buf, quoted, var=None):
+        if not ''.join(buf):
+            w.first_dyn = True
+        buf.append('\0')
+        w.has_exp = True
+        w.unq_exp = w.unq_exp or not quoted
+        if var:
+            w.vars.append(var)
+
+    def read_dq(self, w, buf):
+        s, n = self.s, len(self.s)
+        while self.i < n:
+            c = s[self.i]
+            if c == '"':
+                self.i += 1
+                return
+            if c == '\\' and s[self.i + 1:self.i + 2] in ('$', '`', '"', '\\', '\n'):
+                if s[self.i + 1] != '\n':
+                    buf.append(s[self.i + 1])
+                self.i += 2
+            elif c == '$':
+                self.read_dollar(w, buf, True)
+            elif c == '`':
+                self.read_bq(w, buf, True)
+            else:
+                buf.append(c)
+                self.i += 1
+        self.bad('unterminated double quote')
+
+    def read_dollar(self, w, buf, quoted):
+        s, n = self.s, len(self.s)
+        j = self.i + 1
+        nxt = s[j:j + 1]
+        if s.startswith('((', j):
+            depth, k = 0, j
+            while k < n:
+                depth += {'(': 1, ')': -1}.get(s[k], 0)
+                if depth == 0:
+                    break
+                k += 1
+            inner = s[j + 2:k - 1]
+            if k >= n or s[k - 1] != ')' or '$(' in inner or '`' in inner:
+                self.bad('arithmetic expansion must not hold a command')
+            self.i = min(k + 1, n)
+            self.expansion(w, buf, quoted)
+        elif nxt == '(':
+            sub = Parser(self.ctx, s, j + 1, self.base, sub=True)
+            self.i = sub.parse()
+            self.expansion(w, buf, quoted)
+        elif nxt == '{':
+            self.i = j + 1
+            match = NAME.match(s, self.i)
+            self.read_braced(quoted)
+            self.expansion(w, buf, quoted, match[0] if match else None)
+        elif nxt and (nxt.isalpha() or nxt == '_'):
+            match = NAME.match(s, j)
+            self.i = match.end()
+            self.expansion(w, buf, quoted, match[0])
+        elif nxt and nxt in '0123456789@*#?$!-':
+            self.i = j + 1
+            self.expansion(w, buf, quoted)
+        elif nxt in ("'", '"') and not quoted:
+            self.i = j  # bash $'..' and $"..": never literal
+            self.expansion(w, buf, quoted)
+        else:
+            buf.append('$')
+            self.i = j
+
+    def read_braced(self, quoted):
+        """Skips the body of a `${` expansion, linting any command substitution in it."""
+        s, n, scratch = self.s, len(self.s), Word(self.line())
+        while self.i < n:
+            c = s[self.i]
+            if c == '}':
+                self.i += 1
+                return
+            if c == '\\':
+                self.i += 2
+            elif c == "'" and not quoted:
+                end = s.find("'", self.i + 1)
+                self.i = n if end < 0 else end + 1
+            elif c == '"':
+                self.i += 1
+                self.read_dq(scratch, [])
+            elif c == '$':
+                self.read_dollar(scratch, [], quoted)
+            elif c == '`':
+                self.read_bq(scratch, [], quoted)
+            else:
+                self.i += 1
+        self.bad('unterminated ${')
+
+    def read_bq(self, w, buf, quoted):
+        s, n = self.s, len(self.s)
+        start, k, inner = self.i, self.i + 1, []
+        while k < n and s[k] != '`':
+            if s[k] == '\\' and k + 1 < n:
+                keep = s[k + 1] in '$`\\' or (quoted and s[k + 1] == '"')
+                inner.append(s[k + 1] if keep else s[k:k + 2])
+                k += 2
+            else:
+                inner.append(s[k])
+                k += 1
+        if k >= n:
+            self.bad('unterminated backquote')
+        Parser(self.ctx, ''.join(inner), 0, self.line(start)).parse()
+        self.i = min(k + 1, n)
+        self.expansion(w, buf, quoted)
+
+    # Parser
+
+    def parse(self):
+        """Parses to the end (or to the `)` closing a `$(`); returns the end position."""
+        while True:
+            kind, value, line = self.token()
+            if kind == 'eof':
+                self.end_pipeline()
+                if self.sub:
+                    self.bad('unterminated $(', line)
+                for frame in self.stack:
+                    self.bad(f'unclosed {frame}', line)
+                return self.i
+            if kind == 'ionum':
+                continue
+            if kind == 'word':
+                self.on_word(value, line)
+            elif kind == 'nl' or value in SEPARATORS:
+                self.on_separator(kind, value, line)
+            elif value in REDIRECTS:
+                self.on_redirect(value, line)
+            elif value == ')' and self.on_close(line):
+                return self.i
+            elif value != ')':
+                self.on_op(value, line)
+
+    def on_separator(self, kind, value, line):
+        mode = self.mode
+        if mode in ('pattern', 'case_in', 'for_do') and kind == 'nl':
+            return
+        if mode in ('for_in', 'for_words') and (kind == 'nl' or value == ';'):
+            self.mode = 'for_do'
+            return
+        if mode not in ('start', 'args', 'after'):
+            self.bad(f'unexpected {value or "newline"}', line)
+        self.end_pipeline()
+        self.mode = 'start'
+
+    def on_op(self, value, line):
+        if value == '|':
+            if self.mode == 'pattern_sep':
+                self.mode = 'pattern_word'
+                return
+            self.end_command()
+            self.mode = 'start'
+        elif value == ';;':
+            if not self.stack or self.stack[-1] != 'case':
+                self.bad('unexpected ;;', line)
+            self.end_pipeline()
+            self.mode = 'pattern'
+        elif value == '(':
+            if self.mode == 'pattern':
+                self.mode = 'pattern_word'
+            elif self.mode == 'start' and not self.cmd:
+                self.stack.append('paren')
+            else:
+                self.bad('function definitions are not allowed', line)
+                self.end_command()
+                self.mode = 'start'
+
+    def on_close(self, line):
+        """Handles `)`; returns True when it closes this `$(`."""
+        if self.mode == 'pattern_sep':
+            self.mode = 'start'
+        elif self.stack and self.stack[-1] == 'paren':
+            self.stack.pop()
+            self.end_command()
+            self.mode = 'after'
+        elif self.sub and not self.stack:
+            self.end_pipeline()
+            return True
+        else:
+            self.bad('unexpected )', line)
+            self.end_pipeline()
+            self.mode = 'start'
+        return False
+
+    def on_redirect(self, op, line):
+        kind, target, _ = self.token()
+        if op in ('<<', '<<-'):
+            self.bad('here-documents are not allowed', line)
+            return
+        if kind != 'word':
+            self.bad(f'redirect {op} without a target', line)
+            return
+        if self.cmd is None:
+            self.cmd = Cmd(line)
+        self.cmd.redirs += 1
+        lit = target.lit
+        if op in ('>', '>>', '>|'):
+            if lit != '/dev/null':
+                self.bad(f'redirect to a file: {op}{show(target)}', line)
+        elif op in ('>&', '<&'):
+            if lit is None or not (lit.isdigit() or lit == '-'):
+                self.bad(f'redirect {op} must name a file descriptor', line)
+        elif op == '<>':
+            self.bad('redirect <> opens a file for writing', line)
+        elif self.ctx.is_log(target):
+            self.cmd.reads_log = self.cmd.mentions_log = True
+
+    def on_word(self, w, line):
+        mode, text = self.mode, w.text
+        if mode == 'for_name':
+            if not (w.bare() and NAME.fullmatch(text)):
+                self.bad('for needs a variable name', line)
+            self.check_name(text, line)
+            self.for_var, self.mode = text, 'for_in'
+        elif mode == 'for_in':
+            if w.bare() and text in ('in', 'do'):
+                self.mode = 'for_words' if text == 'in' else 'start'
+            else:
+                self.bad('for: expected in or do', line)
+        elif mode == 'for_words':
+            if self.ctx.is_log(w):
+                self.ctx.log_vars.add(self.for_var)
+        elif mode == 'for_do':
+            if not (w.bare() and text == 'do'):
+                self.bad('for: expected do', line)
+            self.mode = 'start'
+        elif mode == 'case_word':
+            self.mode = 'case_in'
+        elif mode == 'case_in':
+            if not (w.bare() and text == 'in'):
+                self.bad('case: expected in', line)
+            self.mode = 'pattern'
+        elif mode in ('pattern', 'pattern_word'):
+            if mode == 'pattern' and w.bare() and text == 'esac':
+                self.close('esac', line)
+            else:
+                self.mode = 'pattern_sep'
+        elif mode == 'pattern_sep':
+            self.bad('case: expected | or )', line)
+        elif mode == 'args':
+            self.cmd.words.append(w)
+        elif mode == 'after' and not (w.bare() and text in RESERVED - set(OPENERS) - {
+                'for', 'case', '!'}):
+            self.bad(f'unexpected word after a compound command: {show(w)}', line)
+            self.mode = 'start'
+            self.on_word(w, line)
+        else:
+            self.start_word(w, line)
+
+    def start_word(self, w, line):
+        text = w.text
+        if w.bare() and text in RESERVED and not (self.cmd and self.cmd.words):
+            if text not in GRAMMAR and text not in self.ctx.allowed:
+                self.bad(f'command not allowed: {text}', line)
+            self.reserved(text, line)
+            return
+        if self.cmd is None:
+            self.cmd = Cmd(line)
+        match = ASSIGN.match(text)
+        if match and match.end() <= w.plain and not self.cmd.words:
+            name = text[:match.end() - 1]
+            self.cmd.assigns.append(name)
+            if self.ctx.is_log(w):
+                self.ctx.log_vars.add(name)
+            return
+        self.cmd.words.append(w)
+        self.mode = 'args'
+
+    def reserved(self, text, line):
+        self.end_command()
+        if text in OPENERS:
+            self.stack.append(OPENERS[text])
+        elif text in CLOSERS:
+            self.close(text, line)
+            return
+        elif text == 'for':
+            self.stack.append('loop')
+            self.mode = 'for_name'
+            return
+        elif text == 'case':
+            self.stack.append('case')
+            self.mode = 'case_word'
+            return
+        elif text in ('then', 'else', 'elif') and (not self.stack or self.stack[-1] != 'if'):
+            self.bad(f'unexpected {text}', line)
+        elif text == 'do' and (not self.stack or self.stack[-1] != 'loop'):
+            self.bad('unexpected do', line)
+        self.mode = 'start'
+
+    def close(self, text, line):
+        if not self.stack or self.stack[-1] != CLOSERS[text]:
+            self.bad(f'unexpected {text}', line)
+        else:
+            self.stack.pop()
+        self.end_command()
+        self.mode = 'after'
+
+    def check_name(self, name, line):
+        if name in PROTECTED or name.startswith(('LD_', 'IM_')):
+            self.bad(f'changing {name} is not allowed', line)
+
+    def end_command(self):
+        cmd, self.cmd = self.cmd, None
+        if cmd:
+            before_read = bool(cmd.words) and cmd.words[0].lit == 'read'
+            for name in cmd.assigns:
+                if not (name == 'IFS' and before_read):
+                    self.check_name(name, cmd.line)
+        if cmd and (cmd.words or cmd.redirs):
+            if cmd.words:
+                self.check_words(cmd, cmd.words, False)
+            self.pipe.append(cmd)
+
+    def end_pipeline(self):
+        """Ends the pipeline and applies rule 5 to it."""
+        self.end_command()
+        pipe, self.pipe = self.pipe, []
+        reads = [i for i, c in enumerate(pipe) if c.reads_log or (
+            c.xargs_reader and any(p.mentions_log for p in pipe[:i]))]
+        if not reads:
+            return
+        first = reads[0]
+        line = pipe[first].line
+        if self.ctx.cost != 'heavy' and self.ctx.limit > LOG_LIMIT:
+            self.ctx.bad(line, f'a log read needs limit at most {LOG_LIMIT}')
+        rest = pipe[first:]
+        sort_uniq = any(c.name == 'sort' and any(d.uniq_c for d in rest[k + 1:])
+                        for k, c in enumerate(rest))
+        if not (sort_uniq or any(c.aggregates for c in rest)):
+            self.ctx.bad(line, 'a log read needs an aggregator in the same pipeline '
+                         '(awk, sort | uniq -c, wc, grep -c, head, tail)')
+
+    # Command rules
+
+    def check_words(self, cmd, words, dyn_tail):
+        """Applies rules 1, 3 and 4 to a command; `dyn_tail` adds xargs arguments."""
+        head, args = words[0], list(words[1:])
+        name = head.lit
+        if name is None:
+            self.ctx.bad(cmd.line, 'the command word must be a literal name, not an expansion')
+            return
+        if name in ('eval', 'exec', 'source'):
+            self.ctx.bad(cmd.line, f'{name} is not allowed')
+            return
+        if name not in self.ctx.allowed:
+            self.ctx.bad(cmd.line, f'command not allowed: {name}')
+            return
+        if any(self.ctx.is_log(w) for w in args):
+            cmd.mentions_log = True
+        if name in WRAPPERS:
+            rest = Rules.unwrap(self.ctx, cmd, name, args)
+            if rest:
+                self.check_words(cmd, rest, dyn_tail or name == 'xargs')
+            return
+        cmd.name = name
+        if name in READERS:
+            if any(self.ctx.is_log(w) for w in args):
+                cmd.reads_log = True
+            if dyn_tail:
+                cmd.xargs_reader = True
+        cmd.aggregates = name in ('awk', 'wc', 'head', 'tail') or (
+            name == 'grep' and has_flag(args, 'c', '--count'))
+        cmd.uniq_c = name == 'uniq' and has_flag(args, 'c', '--count')
+        if dyn_tail:
+            args.append(dynamic_word(cmd.line))
+        key = 'dot' if name == '.' else name.replace('-', '_')
+        check = getattr(Rules, 'c_' + key, None) if re.fullmatch(r'\w+', key) else None
+        if check:
+            check(self.ctx, cmd, name, args)
+        elif name in ('read', 'local', 'unset'):
+            for w in args:
+                if w.lit and NAME.match(w.lit):
+                    self.check_name(NAME.match(w.lit)[0], cmd.line)
+
+
+def check(body, allowed, *, cost='light', limit=LOG_LIMIT):
+    """Lints a probe body.
+
+    Args:
+        body: POSIX `sh` text.
+        allowed: Allowed command words.
+        cost: The probe's cost; `heavy` probes may read logs with a larger limit.
+        limit: The probe's output cap in KB.
+
+    Returns:
+        (line, message) pairs, line counted from 1 at the body's first line.
+    """
+    ctx = Context(allowed, cost, limit)
+    Parser(ctx, body).parse()
+    return sorted(ctx.problems, key=lambda p: p[0])
+
+
+def lint(probe, allowed):
+    """Lints a probe.
+
+    Args:
+        probe: A `probes.Probe`.
+        allowed: Allowed command words.
+
+    Returns:
+        One `line N: message` per problem; empty when the body is read-only.
+    """
+    return [f'line {line}: {msg}' for line, msg in
+            check(probe.body, allowed, cost=probe.cost, limit=probe.limit)]
+
+
+def main(argv=None):
+    """Command line entry point; returns the exit status."""
+    import probes  # pylint: disable=import-outside-toplevel
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 1:
+        print('usage: probelint.py FILE_OR_FOLDER')
+        return 2
+    target = Path(argv[0])
+    if target.is_dir():
+        root, files = target, probes.probe_files(target)
+    elif target.is_file():
+        root, files = target.parent.parent, [target]
+    else:
+        print(f'error: {target}: no such file or folder')
+        return 2
+    try:
+        own = root / 'allowed.txt'
+        allowed = probes.read_allowed(own if own.is_file() else probes.DEFAULT_ALLOWED)
+        probes.load_files(files, allowed)
+    except probes.ProbeError as exc:
+        print('\n'.join(exc.errors))
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
