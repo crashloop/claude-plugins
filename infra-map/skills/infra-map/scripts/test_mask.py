@@ -179,6 +179,31 @@ def test_awkward_forms_are_masked(line, secret, want):
     assert got == want.format(secret_fp(secret)) + '\n'
 
 
+@pytest.mark.parametrize('mode', ['full', 'named'])
+@pytest.mark.parametrize('line', [
+    '{"Healthcheck":{"Test":["CMD","mysql","-p"]},"Cmd":["mysqld"]}',
+    '{"Test":["CMD","mysql","-u","root","-p"],"Interval":5000000000}',
+    '{"Test":["CMD","mariadb","-p" ],"Cmd":["x"]}',
+    '{"Test":["CMD","redis-cli","-a"],"Cmd":["redis-server"]}',
+])
+def test_a_bare_client_flag_ending_an_array_leaves_the_json_whole(line, mode):
+    assert run(line + '\n', mode=mode) == line + '\n'
+
+
+@pytest.mark.parametrize('line, secret, want', [
+    ('{"Test":["CMD","mysql","-p","PLANTED_j"],"Cmd":["x"]}', 'PLANTED_j',
+     '{{"Test":["CMD","mysql","-p","{}"],"Cmd":["x"]}}'),
+    ('{"Test":["CMD","mysql","-pPLANTED_k"],"Cmd":["x"]}', 'PLANTED_k',
+     '{{"Test":["CMD","mysql","-p{}"],"Cmd":["x"]}}'),
+    ('{"Cmd":["redis-cli","-a","PLANTED_l","ping"]}', 'PLANTED_l',
+     '{{"Cmd":["redis-cli","-a","{}","ping"]}}'),
+    ('mysql -h db -p"PLANTED_m" shop', 'PLANTED_m', 'mysql -h db -p"{}" shop'),
+])
+def test_json_client_flags_with_a_value_stay_masked(line, secret, want):
+    got = run(line + '\n', mode='named')
+    assert got == want.format(secret_fp(secret)) + '\n'
+
+
 def test_secret_inside_a_long_line():
     line = 'x ' * 500000 + 'PGPASSWORD=PLANTED_f ' + 'y ' * 10
     got = run('head\n' + line + '\ntail\n', mode='full')
