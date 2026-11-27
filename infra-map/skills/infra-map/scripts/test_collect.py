@@ -355,7 +355,8 @@ def test_overhead_budget(tmp_path, monkeypatch):
 def test_ssh_command_line():
     assert collect.transport_command({'id': 'web', 'ssh': 'web-alias'}) == [
         'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
-        '-o', 'ServerAliveInterval=15', 'web-alias', 'sh', '-s']
+        '-o', 'ServerAliveInterval=15', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
+        '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no', 'web-alias', 'sh', '-s']
 
 
 class FakePopen:
@@ -525,6 +526,36 @@ def test_collect_writes_outside_json(tmp_path, outside_calls, capsys):
     assert collect.collect(folders[2], dry_run=True, transport=fake()) == 0
     assert len(outside_calls['docs']) == 2
     assert not (run_dir(folders[2]) / 'net' / 'outside.json').exists()
+
+
+def test_ssh_forwards_nothing():
+    argv = collect.transport_command({'id': 'web', 'ssh': 'web-alias'})
+    opts = {argv[i + 1] for i, word in enumerate(argv) if word == '-o'}
+    assert {'ForwardAgent=no', 'ForwardX11=no', 'ClearAllForwardings=yes',
+            'PermitLocalCommand=no', 'BatchMode=yes'} <= opts
+    assert argv[-3:] == ['web-alias', 'sh', '-s']
+
+
+def test_outside_probes_run_while_hosts_are_collected(tmp_path, monkeypatch):
+    started = threading.Event()
+
+    def probe(doc, **kwargs):
+        started.set()
+        time.sleep(1.0)
+        return json.loads(json.dumps(OUTSIDE))
+    monkeypatch.setattr(outside, 'probe_target', probe)
+    inner = fake()
+
+    def transport(host, script):
+        assert started.wait(5), 'the outside probes had not started'
+        time.sleep(1.0)
+        yield from inner(host, script)
+    target = make_target(tmp_path, hosts=[{'id': 'web', 'ssh': 'web-alias',
+                                           'names': ['www.demo.test']}])
+    start = time.monotonic()
+    assert collect.collect(target, transport=transport) == 0
+    assert time.monotonic() - start < 1.9
+    assert load(run_dir(target) / 'net' / 'outside.json') == OUTSIDE
 
 
 def test_only_skips_the_outside_probes(tmp_path, outside_calls, capsys):

@@ -2,7 +2,10 @@
 
 `scripts/collect.py TARGET_DIR` reads `TARGET_DIR/target.json`, runs the probes on each host
 over SSH (or locally), masks every byte on the host, checks the result a second time on the
-workstation and writes `TARGET_DIR/runs/<stamp>/`.
+workstation and writes `TARGET_DIR/runs/<stamp>/`. SSH runs with agent, X11 and port
+forwarding off. The outside probes (DNS, TLS, HTTP, ports of public names) run beside the
+host streams, up to 8 names at once, under one 90 s deadline: a part still open then reads
+`timeout`, and `net/outside.json` is always written.
 
 ## `target.json` (schema 1)
 

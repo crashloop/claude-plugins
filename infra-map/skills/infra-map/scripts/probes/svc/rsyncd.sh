@@ -2,6 +2,7 @@
 # about: rsync daemon config (rsyncd.conf, rsyncd.d) and the mode of each secrets file.
 # scope: both
 # root: prefer
+# limit: 1024
 
 if [ ! -e /etc/rsyncd.conf ] && [ ! -d /etc/rsyncd.d ]; then
     exit 127

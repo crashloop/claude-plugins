@@ -78,17 +78,17 @@ def stubs(monkeypatch):
     seen = {'tls': [], 'http': [], 'ports': [], 'cert_names': [WWW], 'location': None,
             'raise': {}}
 
-    def tls(address, name, *, run):
+    def tls(address, name, *, run, timeout=None):
         seen['tls'].append((address, name))
         return {'subject': f'CN={name}', 'names': list(seen['cert_names'])}
 
-    def web(address, name, scheme):
+    def web(address, name, scheme, timeout=None):
         seen['http'].append((address, name, scheme))
         if name in seen['raise']:
             raise seen['raise'][name]
         return {'status': 301 if seen['location'] else 200, 'location': seen['location']}
 
-    def port(address, number):
+    def port(address, number, timeout=None):
         seen['ports'].append((address, number))
         return 'open'
     monkeypatch.setattr(outside, 'tls_info', tls)
@@ -294,6 +294,64 @@ def test_a_clean_result_passes_the_second_check(stubs, monkeypatch):
     text = (json.dumps(got, indent=2) + '\n').encode()
     section = bundle.Section('outside', 'net', 'named', 'ok', '-', None, None, text)
     assert scan.scan_sections([section]) == []
+
+
+SLOW = 'slow.mine.test'
+
+
+class HangingRun(FakeRun):
+    """A FakeRun whose dig hangs for the whole timeout on the names in `hang`."""
+
+    def __init__(self, answers, hang=(), delay=0.0):
+        super().__init__(answers)
+        self.hang, self.delay, self.lock = set(hang), delay, threading.Lock()
+        self.active = self.most = 0
+
+    def __call__(self, argv, **kwargs):
+        with self.lock:
+            self.active += 1
+            self.most = max(self.most, self.active)
+        try:
+            if argv[0] == 'dig' and '-q' in argv and argv[argv.index('-q') + 1] in self.hang:
+                time.sleep(4)  # hangs past any timeout it was given
+                raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+            time.sleep(self.delay)
+            return super().__call__(argv, **kwargs)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+def test_the_deadline_holds_and_finished_names_keep_their_results(stubs):
+    target = make_target()
+    target['hosts'][0]['names'].append(SLOW)
+    start = time.monotonic()
+    got = outside.probe_target(target, run=HangingRun(zone(), hang={SLOW}), deadline=1.5)
+    assert time.monotonic() - start < 2.5
+    assert 'timeout' not in got['names'][WWW]
+    assert got['names'][WWW]['dns']['records']['A']['resolver']
+    assert got['names'][WWW]['http']
+    assert 'dns' in got['names'][SLOW]['timeout']
+    json.dumps(got)  # outside.json is always written
+
+
+def test_names_are_probed_in_parallel_with_a_small_pool(stubs):
+    names = [f'n{k}.mine.test' for k in range(20)]
+    target = make_target()
+    target['hosts'][0]['names'] = names
+    fake = HangingRun(zone(), delay=0.02)
+    got = outside.probe_target(target, run=fake)
+    assert sorted(got['names']) == sorted(names)
+    assert 1 < fake.most <= outside.MAX_WORKERS == 8
+
+
+def test_a_dead_name_costs_seconds():
+    assert outside.DEADLINE_S == 90 and outside.DIG_TIMEOUT <= 5
+    fake = FakeRun({})
+    prober = outside._Prober(make_target(), fake)
+    prober.dig(RESOLVER, WWW, 'A')
+    (call,) = fake.digs()
+    assert '+time=3' in call and '+tries=1' in call
 
 
 def test_elapsed_uses_the_given_clock(stubs):

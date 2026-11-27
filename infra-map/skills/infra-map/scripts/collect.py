@@ -30,8 +30,10 @@ import probes  # noqa: E402
 import scan  # noqa: E402
 import stream  # noqa: E402
 import target  # noqa: E402
+# No forwarding: an agent or X socket on the target would be a file there, and a risk.
 SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
-               '-o', 'ServerAliveInterval=15')
+               '-o', 'ServerAliveInterval=15', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
+               '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no')
 MAX_HOSTS = 4
 DEADLINE_SLACK = 60
 DEADLINE_CAP = 1800
@@ -344,17 +346,21 @@ def _fail_closed(run, meta, exc):
     return EXIT_QUARANTINED
 
 
-def _outside(run, doc):
-    """Runs the outside probes, writes `net/outside.json` and scans it as one section.
+def _probe_outside(doc):
+    """The outside probes' result; an error becomes `{error: class}` with empty parts."""
+    try:
+        return outside_probes.probe_target(doc)
+    except Exception as exc:  # noqa: BLE001 (the outside probes must not fail the host run)
+        return {'error': type(exc).__name__, 'tools': {}, 'names': {}, 'not_probed': [],
+                'elapsed_s': None}
+
+
+def _outside(run, result):
+    """Writes the outside probes' result to `net/outside.json` and scans it as one section.
 
     Returns:
         (`outside`, hit) pairs; a hit names the file's line, never a value.
     """
-    try:
-        result = outside_probes.probe_target(doc)
-    except Exception as exc:  # noqa: BLE001 (the outside probes must not fail the host run)
-        result = {'error': type(exc).__name__, 'tools': {}, 'names': {}, 'not_probed': [],
-                  'elapsed_s': None}
     text = json.dumps(result, indent=2) + '\n'
     _write_private(run / 'net' / 'outside.json', text)
     print(f'outside: {len(result["names"])} names probed, '
@@ -366,6 +372,10 @@ def _outside(run, doc):
 
 def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
     start, nonce = time.monotonic(), secrets.token_hex(8)
+    # The outside probes run beside the host streams, under their own deadline.
+    side = ThreadPoolExecutor(max_workers=1)
+    later = side.submit(_probe_outside, outside_doc) if outside_doc is not None else None
+    side.shutdown(wait=False)
     with ThreadPoolExecutor(max_workers=max(1, min(MAX_HOSTS, len(hosts)))) as pool:
         results = list(pool.map(
             lambda h: _collect_host(h, chosen, nonce, doc, run, transport), hosts))
@@ -383,8 +393,8 @@ def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
     meta['scanner'] = scan.external_scanner()
     hits = [(res['id'], hit) for res in results if res['reachable']
             for hit in scan.scan_bundle(run / 'bundle' / f'{res["id"]}.txt.gz', workdir=run)]
-    if outside_doc is not None:
-        hits += _outside(run, outside_doc)
+    if later is not None:
+        hits += _outside(run, later.result())
     meta['elapsed_s'] = round(time.monotonic() - start, 1)
     meta['quarantined'], meta['quarantine_reason'] = bool(hits), 'hits' if hits else None
     if hits:

@@ -12,7 +12,9 @@ import re
 import socket
 import ssl
 import subprocess
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.parse import urlsplit  # parsing a Location only; no request goes through urllib
 
 RECORD_TYPES = ('A', 'AAAA', 'CNAME', 'MX', 'NS', 'TXT', 'CAA')
@@ -22,9 +24,12 @@ HTTP_PORTS = {'http': 80, 'https': 443}
 USER_AGENT = 'infra-map-outside-probe/1'
 HTTP_TIMEOUT = 35
 CONNECT_TIMEOUT = 5
-DIG_TIMEOUT = 20  # dig itself waits 5 s for one try
+DIG_TIMEOUT = 5  # dig itself waits 3 s for one try: a dead name costs seconds
 OPENSSL_TIMEOUT = 20
 TOOL_TIMEOUT = 10
+DEADLINE_S = 90  # the whole run; parts still open then read `Timeout`
+MAX_WORKERS = 8  # names probed at once
+PARTS = ('dns', 'tls', 'http', 'ports')
 MAX_BODY = 10 * 1024 * 1024
 TITLE_MAX = 200
 _TITLE = re.compile(rb'<title[^>]*>(.*?)</title', re.I | re.S)
@@ -128,19 +133,55 @@ def _agree(name, mine, theirs):
             == {r for r in theirs if _split(r)[0] == name})
 
 
-class _Prober:
-    """The state of one run of the outside probes: tools, caches and names seen."""
+class Timeout(Exception):
+    """The run's deadline passed before a part could start."""
 
-    def __init__(self, doc, run):
+
+class _Prober:
+    """The state of one run of the outside probes: tools, caches and names seen.
+
+    Names are probed from several threads: each dig query and each address's ports run
+    once (`_once`), and every call's timeout ends at the run's deadline at the latest.
+    """
+
+    def __init__(self, doc, run, deadline=None):
         out = doc.get('outside', {})
         self.run = run
+        self.deadline = time.monotonic() + DEADLINE_S if deadline is None else deadline
         self.resolver = out.get('resolver', DEFAULT_RESOLVER)
         self.ports = list(out.get('ports', DEFAULT_PORTS))
         self.listed = _listed_addresses(doc)
         self.domains = {valid_name(d) for d in doc.get('domains', [])} - {None}
+        self.lock = threading.Lock()
         self.tools = {'dig': self._has(['dig', '-v']),
                       'openssl': self._has(['openssl', 'version'])}
         self.cache, self.zones, self.port_states, self.seen = {}, {}, {}, {}
+        self.partial = {}  # name: the parts finished so far
+
+    def left(self, cap):
+        """Seconds a call may take: `cap`, cut to the time left; raises Timeout when none."""
+        rest = self.deadline - time.monotonic()
+        if rest <= 0:
+            raise Timeout()
+        return min(cap, rest)
+
+    def _once(self, store, key, make):
+        """`make()` run once per key across threads; the others wait for its value."""
+        with self.lock:
+            slot = store.get(key)
+            mine = slot is None
+            if mine:
+                slot = store[key] = [threading.Event(), {'error': 'Timeout'}]
+        if mine:
+            try:
+                slot[1] = make()
+            except Exception as exc:  # noqa: BLE001 (stored like any other answer)
+                slot[1] = {'error': type(exc).__name__}
+            finally:
+                slot[0].set()
+        else:
+            slot[0].wait(max(0.0, self.deadline - time.monotonic()) + 1)
+        return slot[1]
 
     def see(self, name, reason='not a probe target'):
         """Notes a name that is not probed; an invalid one is kept cut, with reason `invalid`."""
@@ -160,10 +201,8 @@ class _Prober:
 
     def dig(self, server, name, rtype):
         """The answers of one server, or `{'error': class}`; each query is asked once."""
-        key = (server, name, rtype)
-        if key not in self.cache:
-            self.cache[key] = self._dig(server, name, rtype)
-        return self.cache[key]
+        return self._once(self.cache, (server, name, rtype),
+                          lambda: self._dig(server, name, rtype))
 
     def _dig(self, server, name, rtype):
         if not self.tools['dig']:
@@ -171,11 +210,11 @@ class _Prober:
         if _ip(server) is None or valid_name(name) != name or rtype not in RECORD_TYPES:
             return {'error': 'InvalidQuery'}
         # `-q` and `-t` keep the name from ever parsing as an option or a server.
-        argv = ['dig', '+noall', '+answer', '+time=5', '+tries=1', f'@{server}', '-q', name,
+        argv = ['dig', '+noall', '+answer', '+time=3', '+tries=1', f'@{server}', '-q', name,
                 '-t', rtype]
         try:
-            proc = self.run(argv, capture_output=True, timeout=DIG_TIMEOUT, check=False,
-                            stdin=subprocess.DEVNULL)
+            proc = self.run(argv, capture_output=True, timeout=self.left(DIG_TIMEOUT),
+                            check=False, stdin=subprocess.DEVNULL)
         except FileNotFoundError:
             self.tools['dig'] = False
             return {'error': 'FileNotFoundError'}
@@ -261,28 +300,41 @@ class _Prober:
         resolved address of a `listed` or `domain` name, and only to the listed addresses
         of an `address` name. Each address left out is in `skipped`, reason `not listed`.
         """
-        dns = _guard(self.dns, name)
+        done = self.partial.setdefault(name, {})
+        dns = done['dns'] = _guard(self.dns, name)
         tls, web, ports, skipped = {}, {}, {}, []
         for address in _addresses(dns):
             mine = _ip(address) in self.listed
             parts = [] if mine or rule != 'address' else ['tls', 'http']
             if not parts:
                 if self.tools['openssl']:
-                    tls[address] = _guard(tls_info, address, name, run=self.run)
-                web[address] = {scheme: _guard(http_info, address, name, scheme)
-                                for scheme in HTTP_PORTS}
+                    tls[address] = _guard(self._timed, tls_info, OPENSSL_TIMEOUT, address,
+                                          name, run=self.run)
+                web[address] = {scheme: _guard(self._timed, http_info, HTTP_TIMEOUT, address,
+                                               name, scheme) for scheme in HTTP_PORTS}
                 for result in web[address].values():
                     self._see_location(result)
-            if mine:
-                if address not in self.port_states:  # an address shared by names: once
-                    self.port_states[address] = {str(p): _guard(port_state, address, p)
-                                                 for p in self.ports}
-                ports[address] = self.port_states[address]
+            if mine:  # an address shared by names: once, its ports one after another
+                ports[address] = self._once(self.port_states, address, lambda a=address: {
+                    str(p): _guard(self._timed, port_state, CONNECT_TIMEOUT, a, p)
+                    for p in self.ports})
             else:
                 parts.append('ports')
             if parts:
                 skipped.append({'address': address, 'parts': parts, 'reason': 'not listed'})
+        done.update(tls=tls, http=web, ports=ports, skipped=skipped)
         return {'dns': dns, 'tls': tls, 'http': web, 'ports': ports, 'skipped': skipped}
+
+    def _timed(self, part, cap, *args, **kwargs):
+        """Runs one contact with a timeout that ends at the deadline at the latest."""
+        return part(*args, timeout=self.left(cap), **kwargs)
+
+    def unfinished(self, name):
+        """A name the deadline cut: its finished parts, and the others under `timeout`."""
+        done = dict(self.partial.get(name, {}))
+        entry = {'dns': {}, 'tls': {}, 'http': {}, 'ports': {}, 'skipped': [], **done}
+        entry['timeout'] = [p for p in PARTS if p not in done]
+        return entry
 
     def _see_location(self, result):
         try:
@@ -304,52 +356,75 @@ def _addresses(dns):
     return out
 
 
-def probe_target(target, *, run=subprocess.run, now=None):
-    """Probes every name of the target from outside.
+def probe_target(target, *, run=subprocess.run, now=None, deadline=DEADLINE_S):
+    """Probes every name of the target from outside, at most `MAX_WORKERS` names at once.
 
     Names probed: every `hosts[].names` entry, then certificate names that pass `allowed`.
     Every other name seen goes to `not_probed` and is never contacted, with a reason:
     `invalid` (not a host name, see `valid_name`), `not allowed` (a foreign certificate
     name) or `not a probe target` (CNAME, MX and NS targets, redirect hosts). One name's
-    failure is recorded as `{error: class}` and the others are still probed.
+    failure is recorded as `{error: class}` and the others are still probed. At the
+    deadline a name still open keeps its finished parts and lists the rest under `timeout`.
 
     Args:
         target: The parsed target file.
         run: `subprocess.run` or a stand-in for tests; runs `dig` and `openssl`.
         now: A clock in seconds for `elapsed_s`; None uses `time.monotonic`.
+        deadline: Seconds the whole run may take; every call's timeout ends there.
 
     Returns:
-        `{tools: {dig, openssl}, names: {name: {dns, tls, http, ports, skipped}},
-        not_probed: [{name, reason}], elapsed_s}`.
+        `{tools: {dig, openssl}, names: {name: {dns, tls, http, ports, skipped[,
+        timeout]}}, not_probed: [{name, reason}], elapsed_s}`.
     """
     clock = now or time.monotonic
     start = clock()
-    prober = _Prober(target, run)
-    queue = []
+    prober = _Prober(target, run, deadline=time.monotonic() + deadline)
+    order, futures, names = [], {}, {}
+    pool = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+
+    def submit(name, rule):
+        order.append(name)
+        futures[pool.submit(_guard, prober.probe_name, name, rule)] = name
+
     for name in (n for h in target.get('hosts', []) for n in h.get('names', [])):
         if valid_name(name) is None:
             prober.see(name)
-        elif (valid_name(name), 'listed') not in queue:
-            queue.append((valid_name(name), 'listed'))
-    names = {}
-    while queue:
-        name, rule = queue.pop(0)
-        names[name] = _guard(prober.probe_name, name, rule)
-        for tls in names[name].get('tls', {}).values():
-            for cert in tls.get('names', []) if isinstance(tls, dict) else []:
-                good = valid_name(cert)
-                if good is None:
-                    prober.see(cert)
-                elif good not in names and all(good != n for n, _ in queue):
-                    got = _guard(_rule, good, target, prober.resolve)
-                    if isinstance(got, str):
-                        queue.append((good, got))
-                    else:
-                        prober.see(good, 'not allowed')
+        elif valid_name(name) not in order:
+            submit(valid_name(name), 'listed')
+    try:
+        while futures:
+            rest = prober.deadline - time.monotonic()
+            if rest <= 0:
+                break
+            finished, _ = wait(futures, timeout=rest, return_when=FIRST_COMPLETED)
+            for future in finished:
+                name = futures.pop(future)
+                names[name] = future.result()
+                _queue_cert_names(names[name], target, prober, order, submit)
+        for name in futures.values():
+            names[name] = prober.unfinished(name)
+    finally:
+        # Open calls end by the deadline on their own timeouts; nothing waits for them.
+        pool.shutdown(wait=False, cancel_futures=True)
     not_probed = [{'name': n, 'reason': r} for n, r in sorted(prober.seen.items())
                   if n not in names]
-    return {'tools': prober.tools, 'names': names, 'not_probed': not_probed,
-            'elapsed_s': round(clock() - start, 1)}
+    return {'tools': prober.tools, 'names': {n: names[n] for n in order},
+            'not_probed': not_probed, 'elapsed_s': round(clock() - start, 1)}
+
+
+def _queue_cert_names(result, target, prober, order, submit):
+    """Submits the allowed certificate names of a finished name not seen before."""
+    for tls in result.get('tls', {}).values():
+        for cert in tls.get('names', []) if isinstance(tls, dict) else []:
+            good = valid_name(cert)
+            if good is None:
+                prober.see(cert)
+            elif good not in order:
+                got = _guard(_rule, good, target, prober.resolve)
+                if isinstance(got, str):
+                    submit(good, got)
+                else:
+                    prober.see(good, 'not allowed')
 
 
 def _cert_fields(text):
@@ -373,7 +448,7 @@ def _cert_fields(text):
     return out
 
 
-def tls_info(address, name, *, port=443, run=subprocess.run):
+def tls_info(address, name, *, port=443, run=subprocess.run, timeout=OPENSSL_TIMEOUT):
     """The certificate a server presents for a name.
 
     Args:
@@ -381,6 +456,7 @@ def tls_info(address, name, *, port=443, run=subprocess.run):
         name: The name sent as SNI.
         port: The TLS port.
         run: `subprocess.run` or a stand-in; runs `openssl s_client` then `openssl x509`.
+        timeout: Seconds for each of the two openssl calls.
 
     Returns:
         `{subject, issuer, not_before, not_after, names, sha256}`, or `{error}` naming the
@@ -391,13 +467,13 @@ def tls_info(address, name, *, port=443, run=subprocess.run):
     peer = f'[{address}]:{port}' if ':' in address else f'{address}:{port}'
     try:
         hello = run(['openssl', 's_client', '-connect', peer, '-servername', name],
-                    stdin=subprocess.DEVNULL, capture_output=True, timeout=OPENSSL_TIMEOUT,
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
                     check=False)
         pem = _PEM.search(hello.stdout)
         if pem is None:
             return {'error': 'NoCertificate'}
         cert = run(['openssl', 'x509', *_X509_ARGS], input=pem[0], capture_output=True,
-                   timeout=OPENSSL_TIMEOUT, check=False)
+                   timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         return {'error': type(exc).__name__}
     if cert.returncode != 0:

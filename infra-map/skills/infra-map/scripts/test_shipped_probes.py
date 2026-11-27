@@ -558,6 +558,10 @@ def test_log_readers_are_bounded(shipped, allowed):
     assert LOG_PROBES <= flagged
 
 
+def test_rsyncd_config_has_room_for_a_long_module_list(shipped):
+    assert next(p for p in shipped if p.id == 'svc.rsyncd').limit == 1024
+
+
 def test_only_the_history_probes_print_whole_files(shipped):
     got = {p.id: (p.limit, p.mask) for p in shipped if p.whole}
     assert got == {i: (WHOLE_LIMIT, 'full') for i in WHOLE}
