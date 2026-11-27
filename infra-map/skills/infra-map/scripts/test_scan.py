@@ -193,6 +193,75 @@ def _bundle(path, extra=b''):
     return path
 
 
+TOKEN = 'projects_' + 'access_tokens_v4'  # a file-name shape, not a credential
+
+
+def _gitlab_run(raw, line):
+    """A trufflehog that reports one Gitlab finding of `raw` at `line`, right or not."""
+    def report(argv, folder, files):
+        row = {'DetectorName': 'Gitlab', 'Raw': raw,
+               'SourceMetadata': {'Data': {'Filesystem': {'file': str(folder / files[0]),
+                                                          'line': line}}}}
+        return (json.dumps(row) + '\n').encode()
+    return FakeRun(report)
+
+
+def _paths_bundle(path):
+    """A bundle whose filelist row and t.ok line both hold TOKEN."""
+    row = f'f\trw-r--r--\t0644\t0\t0\t9\t1\t1\t\t\t\t\t/opt/gitlab/x/{TOKEN}.py\t'.encode()
+    streams = {'S0': [_marker('stream', 'S0', 'host'),
+                      _marker('begin', 'deep.filelist', 'named'), b'header', row,
+                      _marker('end', 'deep.filelist', 'ok', '0', '1', '-'),
+                      _marker('begin', 't.ok', 'named'), b'one', f'see {TOKEN}'.encode(),
+                      _marker('end', 't.ok', 'ok', '0', '1', '-'), _marker('done', 'S0')]}
+    bundle.write_bundle(path, streams, NONCE)
+    return path
+
+
+def test_trufflehog_hits_are_placed_where_the_match_is(tmp_path, monkeypatch):
+    # trufflehog 3.90 gives chunk-relative lines on large files: line 1 here is the header.
+    monkeypatch.setattr(scan, 'external_scanner', lambda: 'trufflehog')
+    hits = scan.scan_bundle(_paths_bundle(tmp_path / 'b.txt.gz'), workdir=tmp_path,
+                            run=_gitlab_run(TOKEN, 1))
+    # The filelist row is a path the Gitlab detector is not applied to; t.ok's line 2 is.
+    assert hits == [scan.Hit('t.ok', 'host', 2, 'trufflehog:Gitlab')]
+
+
+def test_a_finding_not_found_in_the_text_keeps_its_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, 'external_scanner', lambda: 'trufflehog')
+    hits = scan.scan_bundle(_paths_bundle(tmp_path / 'b.txt.gz'), workdir=tmp_path,
+                            run=_gitlab_run('decoded-elsewhere', 9))
+    assert hits == [scan.Hit('t.ok', 'host', 2, 'trufflehog:Gitlab')]
+
+
+def test_other_detectors_still_apply_to_filelist_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, 'external_scanner', lambda: 'trufflehog')
+
+    def report(argv, folder, files):
+        row = {'DetectorName': 'AWS', 'Raw': TOKEN,
+               'SourceMetadata': {'Data': {'Filesystem': {'file': str(folder / files[0]),
+                                                          'line': 1}}}}
+        return (json.dumps(row) + '\n').encode()
+    hits = scan.scan_bundle(_paths_bundle(tmp_path / 'b.txt.gz'), workdir=tmp_path,
+                            run=FakeRun(report))
+    assert hits == [scan.Hit('deep.filelist', 'host', 2, 'trufflehog:AWS'),
+                    scan.Hit('t.ok', 'host', 2, 'trufflehog:AWS')]
+
+
+def test_section_scan_places_trufflehog_hits_by_the_match():
+    sections = [sec('a\nb\n', probe='t.a'), sec(f'x\ny\nsee {TOKEN}\n', probe='t.b'),
+                sec(f'/opt/gitlab/{TOKEN}.py\n', probe='deep.filelist', mode='named')]
+
+    def report(argv, folder, files):
+        return b''.join((json.dumps({
+            'DetectorName': 'Gitlab', 'Raw': TOKEN,
+            'SourceMetadata': {'Data': {'Filesystem': {'file': str(folder / f),
+                                                       'line': 1}}}}) + '\n').encode()
+            for f in files[1:])
+    hits = scan.external_hits('trufflehog', sections, run=FakeRun(report))
+    assert hits == [scan.Hit('t.b', 'host', 3, 'trufflehog:Gitlab')]
+
+
 def test_scan_bundle_of_a_clean_bundle(tmp_path):
     assert scan.scan_bundle(_bundle(tmp_path / 'web.txt.gz')) == []
 

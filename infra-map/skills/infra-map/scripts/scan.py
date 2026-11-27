@@ -168,8 +168,24 @@ def _scanner_argv(name, folder, report):
             '--no-color', str(folder)]
 
 
-def _findings(name, proc, report):
-    """(file name, line, rule) per finding; a value is never read into the result."""
+def _match_lines(data, found):
+    """The lines (from 1) of `data` that hold the bytes `found`, in order."""
+    lines, pos, line, at = [], data.find(found) if found else -1, 1, 0
+    while pos >= 0:
+        line += data.count(b'\n', at, pos)
+        at = pos
+        if not lines or lines[-1] != line:
+            lines.append(line)
+        pos = data.find(found, pos + 1)
+    return lines
+
+
+def _findings(name, proc, report, files):
+    """(file name, line, rule) per finding; a value is never kept in the result.
+
+    trufflehog 3.90 numbers lines from the start of a chunk, not of the file, so a finding
+    is placed on every line that holds its match; one not found keeps the reported line.
+    """
     if name == 'gitleaks':
         rows = json.loads(report.read_text(encoding='utf-8') or '[]')
         return [(Path(r['File']).name, int(r['StartLine']), r['RuleID']) for r in rows]
@@ -178,9 +194,24 @@ def _findings(name, proc, report):
         if raw.strip():
             row = json.loads(raw)
             meta = row['SourceMetadata']['Data']['Filesystem']
-            out.append((Path(meta['file']).name, int(meta.get('line', 0)),
-                        row['DetectorName']))
+            file_name = Path(meta['file']).name
+            match = str(row.get('Raw') or '').encode('utf-8', 'surrogateescape')
+            lines = _match_lines(files.get(file_name, b''), match) or [
+                int(meta.get('line', 0))]
+            out.extend((file_name, line, row['DetectorName']) for line in lines)
     return out
+
+
+# External rules not applied to some probes' sections, with the evidence. trufflehog's
+# Gitlab rule pairs the word gitlab with any 20 to 22 character run: on 2026-11-27 all 8
+# of its findings in a deep run were inside file names of filelist paths under a gitlab
+# folder (dictionary words and a version), none a credential. Other rules still apply.
+NOT_APPLIED = {'trufflehog:Gitlab': frozenset({'deep.filelist'})}
+
+
+def _applies(hit):
+    """False for a hit of a rule that is not applied to its probe's sections."""
+    return hit.probe not in NOT_APPLIED.get(hit.rule, ())
 
 
 def _external(name, files, *, workdir=None, run=subprocess.run):
@@ -205,7 +236,7 @@ def _external(name, files, *, workdir=None, run=subprocess.run):
                        timeout=scanner_timeout(size), check=False)
             if proc.returncode != 0:
                 return None
-            return _findings(name, proc, report)
+            return _findings(name, proc, report, files)
         except (subprocess.SubprocessError, ValueError, KeyError, TypeError, OSError):
             return None
     finally:
@@ -237,7 +268,7 @@ def external_hits(name, sections, *, run=subprocess.run, workdir=None):
         sec = sections[int(stem)] if stem.isdigit() and int(stem) < len(sections) else None
         hits.append(Hit(sec.probe if sec else '-', sec.target if sec else '-', line,
                         f'{name}:{rule}'))
-    return hits
+    return [hit for hit in hits if _applies(hit)]
 
 
 def _local_hits(sections):
@@ -352,6 +383,6 @@ def scan_bundle(path, *, workdir=None, run=subprocess.run):
         found = _external(name, {'bundle.txt': data}, workdir=workdir, run=run)
         if found is None:
             return hits + [Hit('-', '-', 0, f'{name}:failed')]
-        hits.extend(Hit(*place.get(line, ('-', '-', line)), f'{name}:{rule}')
-                    for _, line, rule in found)
+        hits.extend(hit for hit in (Hit(*place.get(line, ('-', '-', line)), f'{name}:{rule}')
+                                    for _, line, rule in found) if _applies(hit))
     return hits
