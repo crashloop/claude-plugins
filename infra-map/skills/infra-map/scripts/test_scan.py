@@ -48,6 +48,8 @@ def test_clean_run_output_has_no_hit():
     ('DB_PASSWORD=' + 'PLANTED_7z', 'assignment'),
     ('"api_token": "' + 'PLANTED_5k' + '"', 'assignment'),
     ('client_secret: ' + 'PLANTED_3m', 'assignment'),
+    ('"Args":["--requirepass","' + 'PLANTED_4r' + '"]', 'argument'),
+    ('"Cmd": ["--api-key", "' + 'PLANTED_6t' + '"]', 'argument'),
     (AWS, 'aws-key-id'),
     ('bearer ' + JWT, 'jwt'),
 ])

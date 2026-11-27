@@ -8,8 +8,9 @@
 # Level 0 is nginx.conf, 1 its includes, 2 theirs. Files are read by find -path under /etc
 # and the nginx folders of /usr/local, a link followed one step; comment lines left out.
 echo '## nginx -V'
-nginx -V 2>&1 || true
-build=$(nginx -V 2>&1 | tr ' ' '\n')
+raw=$(nginx -V 2>&1)
+printf '%s\n' "$raw"
+build=$(printf '%s\n' "$raw" | tr ' ' '\n')
 prefix=$(printf '%s\n' "$build" | sed -n 's/^--prefix=//p' | head -n 1)
 conf=$(printf '%s\n' "$build" | sed -n 's/^--conf-path=//p' | head -n 1)
 prefix=${prefix:-/usr/local/nginx}

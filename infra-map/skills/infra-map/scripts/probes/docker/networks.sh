@@ -1,5 +1,5 @@
 # id: docker.networks
-# about: Docker networks, one JSON object per line, then the inspect JSON of each network.
+# about: Docker networks, one JSON object per line, then each network's inspect JSON per line.
 # scope: host
 # root: prefer
 # mask: named
@@ -11,5 +11,5 @@ docker network ls --no-trunc --format '{{json .}}'
 ids=$(docker network ls -q --no-trunc) || exit 1
 echo '## inspect'
 if [ -n "$ids" ]; then
-    docker network inspect -- $ids
+    docker network inspect --format '{{json .}}' -- $ids
 fi

@@ -36,6 +36,10 @@ PATTERNS = (
     ('assignment', re.compile(
         rb'(?i)[A-Za-z0-9_.-]*(?:pass|secret|token)[A-Za-z0-9_.-]*["\']?\s*(?:=|:)\s*["\']?'
         rb'(?!' + _PROT + rb')(?![/~.]/?)[^\s"\',;}]{6,}')),
+    # A JSON argv pair, as docker inspect prints Args and Cmd: "--requirepass","value".
+    ('argument', re.compile(
+        rb'(?i)"--?[A-Za-z0-9_.-]*(?:pass|secret|token|(?<![a-z])key)[A-Za-z0-9_.-]*"\s*,\s*"'
+        rb'(?!' + _PROT + rb')(?![/~.-])[^\s"]{6,}"')),
     ('aws-key-id', re.compile(rb'(?<![A-Z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}(?![A-Z0-9])')),
     ('jwt', re.compile(rb'\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}')),
 )

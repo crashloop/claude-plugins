@@ -38,6 +38,8 @@ BRACED = re.compile(r'#?([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(}|:[-=?+]|[-=?
 BARE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*}')
 LOG_LIMIT = 256
 LSBLK = 'lsblk -dn -o NAME'  # the one command a for loop over disk names may take
+# Words that set a variable when run, as builtins or behind a wrapper such as `command`.
+ASSIGNERS = {'read', 'unset', 'export', 'local', 'readonly', 'getopts', 'typeset', 'declare'}
 
 
 class Word:
@@ -603,9 +605,13 @@ class Parser:
         return self.frames.pop()
 
     def assigned(self, name):
-        """Notes that a variable may change: an open case branch on it no longer guards."""
+        """Notes that a variable may change: an open case branch on it no longer guards.
+
+        None stands for any variable.
+        """
         for frame in self.frames:
-            if frame and 'pats' in frame and frame['var'] == name and frame['open']:
+            if (frame and 'pats' in frame and name in (None, frame['var'])
+                    and frame['open']):
                 frame['tainted'] = True
 
     def settle_branch(self, frame):
@@ -665,12 +671,17 @@ class Parser:
             self.settle_source()
         if cmd and cmd.words:
             first = cmd.words[0].lit
-            if first in ('read', 'unset'):
+            # Any word that can set a variable, after any wrapper, voids the guard of every
+            # name the command holds; an expanded word could be any name.
+            if any(w.lit in ASSIGNERS for w in cmd.words):
                 names = [w.lit for w in cmd.words[1:] if w.lit and not w.lit.startswith('-')]
                 for name in names:
-                    self.assigned(name)
+                    self.assigned(name.split('=', 1)[0])
+                if any(w.has_exp for w in cmd.words[1:]):
+                    self.assigned(None)
                 top = self.frames[-1] if self.frames else None
-                if first == 'read' and top and top.get('loop') == 'while' and top['cond']:
+                if (first == 'read' and not cmd.stdin and top and top.get('loop') == 'while'
+                        and top['cond']):
                     top['binds'].update(names)
             cmd.disk_ok = self.disk_guards(cmd.words[1:])
             for name, value in cmd.assigns:

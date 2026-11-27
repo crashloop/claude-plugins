@@ -5,8 +5,16 @@
 # needs: rabbitmqctl
 # timeout: 30
 
-# rabbitmqctl starts a short-lived Erlang node, which starts epmd and writes a cookie when
-# they are missing: so it runs only when epmd runs and the cookie it will use exists.
+# A wrapper that switches user (su, runuser) opens a PAM session: logind over D-Bus, an
+# auth.log line, directory lookups. Such a wrapper is never run.
+if grep -s -q -E '(^|[^[:alnum:]_.-])(su|runuser)[[:space:]]' /usr/sbin/rabbitmqctl \
+    /usr/bin/rabbitmqctl /sbin/rabbitmqctl /usr/local/sbin/rabbitmqctl \
+    /usr/local/bin/rabbitmqctl; then
+    echo '## rabbitmq skipped: wrapper would open a PAM session'
+    exit 0
+fi
+# The CLI's Erlang node starts epmd and writes a cookie when missing, so both must exist.
+# Accepted: while it runs, the node registers a rabbitmqcli name with epmd and listens.
 if ! command -v pgrep >/dev/null 2>&1; then
     echo '## rabbitmq not queried: no pgrep to see whether epmd runs'
     exit 0
@@ -15,12 +23,7 @@ if ! pgrep -x epmd >/dev/null 2>&1; then
     echo '## rabbitmq not queried: epmd is not running, and rabbitmqctl would start it'
     exit 0
 fi
-# The Debian wrapper runs the CLI as the rabbitmq user, whose home is /var/lib/rabbitmq.
-wrapper=$(readlink -f /usr/sbin/rabbitmqctl 2>/dev/null)
 cookie=${HOME:-/nonexistent}/.erlang.cookie
-if [ "${wrapper##*/}" = rabbitmq-script-wrapper ] && [ "$(id -u)" = 0 ]; then
-    cookie=/var/lib/rabbitmq/.erlang.cookie
-fi
 if [ ! -f "$cookie" ]; then
     echo "## rabbitmq not queried: no $cookie, and rabbitmqctl would create it"
     exit 0

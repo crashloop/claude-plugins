@@ -650,3 +650,29 @@ def test_storage_and_service_options(body, ok):
     LSBLK + 'case "$d" in sda) find /etc -type f -print0 | xargs -0 smartctl -H;; esac\ndone'])
 def test_unguarded_disk_variables_are_refused(body):
     assert problems(body), body
+
+
+# Fix round 1: a wrapper or another builtin that can set the case variable voids the guard.
+@pytest.mark.parametrize('change', [
+    'command read -r d', 'command unset d', 'nice read d', 'command command read d',
+    'builtin read d', 'export d=x', 'local d=x', 'readonly d', 'getopts x d',
+    'typeset d=x', 'declare d=x', ': $((d=1))', 'read -r x "$y"', 'command read -r "$v"',
+    'for d in x; do :; done'])
+def test_disk_guard_refuses_every_way_to_change_the_variable(change):
+    body = LSBLK + f'case "$d" in sda) {change}; smartctl -H "/dev/$d";; esac\ndone'
+    assert problems(body), change
+
+
+@pytest.mark.parametrize('body', [
+    'while command read -r a; do case "$a" in md0) mdadm -D "/dev/$a";; esac\n'
+    'done < /proc/mdstat',
+    'while read -r a < /etc/hosts; do case "$a" in md0) mdadm -D "/dev/$a";; esac\n'
+    'done < /proc/mdstat'])
+def test_read_loop_binds_only_a_plain_read_of_the_loop_input(body):
+    assert problems(body), body
+
+
+@pytest.mark.parametrize('body', ['docker info', 'docker info --format "{{json .}}"',
+                                  'docker system info', 'docker --debug info'])
+def test_docker_info_is_refused(body):
+    assert problems(body), body

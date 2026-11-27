@@ -736,7 +736,6 @@ DOCKER = {
     'ps': Spec('-a -q -s --no-trunc --format:', operands='none'),  # -s: layer sizes
     'inspect': Spec('-f: --format: -s --type:'),
     'version': Spec('--format:', operands='none'),
-    'info': Spec('--format:', operands='none'),
     'images': Spec('-a -q --no-trunc --digests --format:', operands='none'),
     'port': Spec(),
     'top': Spec(),

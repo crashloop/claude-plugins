@@ -1,4 +1,5 @@
 """Tests for the shipped probes: every pack under `probes/`, and the base pack in detail."""
+import dataclasses
 import json
 import re
 import shutil
@@ -236,60 +237,124 @@ def test_docker_info_check_finds_a_call():
 
 
 def fake_docker(tmp_path, inspect):
-    """A `docker` that lists two containers and prints `inspect` for any inspect call."""
+    """A `docker` that lists two containers and networks, prints `inspect` for any inspect
+    call and logs its arguments to `args.txt`."""
     fake = tmp_path / 'bin'
     fake.mkdir()
     out = tmp_path / 'inspect.txt'
     out.write_text(inspect, encoding='utf-8')
     tool = fake / 'docker'
-    tool.write_text('#!/bin/sh\ncase "$1" in\n    ps) echo c1; echo c2 ;;\n'
-                    f'    inspect) cat {out} ;;\nesac\n', encoding='utf-8')
+    tool.write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/args.txt\ncase "$1 $2" in\n'
+                    '    ps*|"network ls") echo c1; echo c2 ;;\n'
+                    f'    inspect*|"network inspect") cat {out} ;;\nesac\n', encoding='utf-8')
     tool.chmod(0o755)
     return f'{fake}:/usr/sbin:/usr/bin:/sbin:/bin'
 
 
-ENV_VALUES = ('PLANTED_env1', 'PLANTED_env2 with spaces', 'PLANTED_env3]', 'PLANTED_env4')
-PRETTY = '''[
-    {
-        "Id": "c1",
-        "Config": {
-            "Hostname": "web",
-            "Env": [
-                "DB_PASSWORD=PLANTED_env1",
-                "NOTE=PLANTED_env2 with spaces",
-                "ODD=PLANTED_env3]"
-            ],
-            "Cmd": ["nginx"]
-        },
-        "Name": "/web"
-    },
-    {
-        "Id": "c2",
-        "Config": {
-            "Env": ["X=PLANTED_env4"],
-            "Labels": {}
-        }
-    },
-    {
-        "Id": "c3",
-        "Config": {
-            "Env": null
-        }
-    }
+ENV_VALUES = ('PLANTED_env1', 'PLANTED_env2 with spaces', 'PLANTED_env3]', 'PLANTED_env4',
+              'PLANTED_env5"', 'PLANTED_env6\\')
+ARG_VALUES = ('PLANTED_arg1', 'PLANTED_cmd1', 'PLANTED_ent1', 'PLANTED_hc1')
+# What `docker inspect --format '{{json .}}'` prints: one compact object per container.
+INSPECT = [
+    {'Id': 'c1', 'Path': 'redis-server', 'Name': '/web',
+     'Args': ['--requirepass', 'PLANTED_arg1', '--port', '6379'],
+     'Config': {'Hostname': 'web', 'Env': ['DB_PASSWORD=PLANTED_env1',
+                                           'NOTE=PLANTED_env2 with spaces', 'ODD=PLANTED_env3]',
+                                           'Q=a"PLANTED_env5"', 'B=PLANTED_env6\\'],
+                'Cmd': ['--password', 'PLANTED_cmd1'],
+                'Entrypoint': ['app', '--token=PLANTED_ent1'],
+                'Healthcheck': {'Test': ['CMD', 'check', '--api-key', 'PLANTED_hc1']}}},
+    {'Id': 'c2', 'Config': {'Env': ['X=PLANTED_env4'], 'Cmd': None}},
+    {'Id': 'c3', 'Config': {'Env': None}},
 ]
-'''
 
 
-@pytest.mark.parametrize('inspect', [PRETTY, ' '.join(PRETTY.split()) + '\n'])
-def test_docker_inspect_drops_env(shipped, tmp_path, inspect):
+def test_docker_inspect_drops_env(shipped, tmp_path):
+    lines = ''.join(json.dumps(c, separators=(',', ':')) + '\n' for c in INSPECT)
     probe = next(p for p in shipped if p.id == 'docker.inspect')
-    code, out = run_body(probe, fake_docker(tmp_path, inspect))
+    code, out = run_body(probe, fake_docker(tmp_path, lines))
     assert code == 0
     assert all(v not in out for v in ENV_VALUES)
-    assert 'PLANTED' not in out
-    if inspect == PRETTY:  # the indented form stays JSON, its other fields kept
-        assert out.count('"Env": null') == 3 and '"Hostname": "web"' in out
-        assert json.loads(out)[0]['Config']['Cmd'] == ['nginx']
+    got = [json.loads(line) for line in out.splitlines()]
+    assert [c['Config']['Env'] for c in got] == [None, None, None]
+    assert got[0]['Args'] == INSPECT[0]['Args'] and got[0]['Config']['Hostname'] == 'web'
+    assert '{{json .}}' in (tmp_path / 'args.txt').read_text()
+    # The arrays stay on one line: the mask hides each value after a credential flag,
+    # and the second check would see one the mask missed.
+    assert all(v in out for v in ARG_VALUES)
+    masked = mask.run_mask(out, salt='test-salt', mode='named')
+    assert 'PLANTED' not in masked and '"--port","6379"' in masked
+    assert 'argument' in {rule for rule, _ in scan.pattern_hits(out.encode())}
+
+
+def test_docker_inspect_drops_a_line_whose_env_it_cannot_remove(shipped, tmp_path):
+    odd = '{"Id":"c1","Config":{"Env": ["X=PLANTED_env1"]}}\n[\n    "Env": [\n'
+    probe = next(p for p in shipped if p.id == 'docker.inspect')
+    code, out = run_body(probe, fake_docker(tmp_path, odd))
+    assert code == 0 and 'PLANTED' not in out and '"Env"' not in out
+
+
+def test_docker_networks_print_one_line_per_network(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'docker.networks')
+    code, _ = run_body(probe, fake_docker(tmp_path, '{"Name":"n1"}\n'))
+    calls = (tmp_path / 'args.txt').read_text().splitlines()
+    assert code == 0
+    assert all('{{json .}}' in c for c in calls if c.startswith('network inspect'))
+    assert any(c.startswith('network inspect') for c in calls)
+
+
+def test_json_argument_pairs_are_masked_in_named_mode():
+    pairs = ['["--requirepass","PLANTED_p1"]', '["-p","x","--password","PLANTED_p2"]',
+             '["--token=PLANTED_p3"]', '["--api-key", "PLANTED_p4"]',
+             '["--password-file","/run/secrets/db"]', '["--secret","--verbose"]']
+    got = mask.run_mask('\n'.join(pairs) + '\n', salt='test-salt', mode='named')
+    assert 'PLANTED' not in got
+    assert '/run/secrets/db' in got and '"--secret","--verbose"' in got
+
+
+def test_imenv_names_with_spaces_and_bare_entries_are_masked():
+    got = mask.run_mask('IMENV web A B=PLANTED_sp1\nIMENV web =PLANTED_sp2\n'
+                        'IMENV web PLANTED_sp3\nIMENV web PATH=/usr/bin\n',
+                        salt='test-salt', mode='named')
+    assert 'PLANTED' not in got and '/usr/bin' not in got
+    assert 'IMENV web A B=SECRET:' in got and 'IMENV web PATH=SECRET:' in got
+
+
+RABBIT_BINS = ('/usr/sbin/rabbitmqctl', '/usr/bin/rabbitmqctl', '/sbin/rabbitmqctl',
+               '/usr/local/sbin/rabbitmqctl', '/usr/local/bin/rabbitmqctl')
+
+
+@pytest.mark.parametrize('wrapper,cookie,want', [
+    ('#!/bin/sh\nsu rabbitmq -s /bin/sh -c "/usr/lib/rabbitmq/bin/rabbitmqctl"\n', True,
+     '## rabbitmq skipped: wrapper would open a PAM session'),
+    ('#!/bin/sh\nexec runuser -u rabbitmq -- /usr/lib/rabbitmq/bin/rabbitmqctl "$@"\n', True,
+     '## rabbitmq skipped: wrapper would open a PAM session'),
+    ('#!/bin/sh\nexec "$ESCRIPT_DIR/rabbitmqctl" "$@"\n', True, 'ran 0 -q version'),
+    ('#!/bin/sh\nexec "$ESCRIPT_DIR/rabbitmqctl" "$@"\n', False, 'rabbitmqctl would create'),
+])
+def test_rabbitmq_runs_only_without_su_and_with_a_cookie(shipped, tmp_path, wrapper, cookie,
+                                                         want):
+    probe = next(p for p in shipped if p.id == 'svc.rabbitmq')
+    body = probe.body
+    assert all(b in body for b in RABBIT_BINS)
+    for num, path in enumerate(RABBIT_BINS):
+        body = body.replace(path, str(tmp_path / f'w{num}'))
+    (tmp_path / 'w0').write_text(wrapper, encoding='utf-8')
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    for name, text in (('id', 'echo 0'), ('pgrep', 'exit 0'),
+                       ('rabbitmqctl', 'echo "ran $ERL_CRASH_DUMP_SECONDS $*"')):
+        (fake / name).write_text(f'#!/bin/sh\n{text}\n', encoding='utf-8')
+        (fake / name).chmod(0o755)
+    if cookie:
+        (tmp_path / '.erlang.cookie').write_text('x', encoding='utf-8')
+    item = dataclasses.replace(probe, body=body)
+    proc = subprocess.run(['dash', '-c', stream.probe_script(item, EXCLUDE)],
+                          env={'PATH': f'{fake}:/usr/bin:/bin', 'HOME': str(tmp_path)},
+                          cwd='/', capture_output=True, timeout=60, check=False)
+    out = proc.stdout.decode()
+    assert proc.returncode == 0 and want in out, out
+    assert ('ran' in out) == want.startswith('ran')
 
 
 def test_docker_env_lines_are_always_masked(shipped, tmp_path):
