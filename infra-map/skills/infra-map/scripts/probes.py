@@ -3,6 +3,7 @@
 A probe file starts with `# key: value` header lines ended by a blank line; the rest is a
 POSIX `sh` body. Every loaded body must pass the read-only lint of `probelint.py`.
 """
+import dataclasses
 import hashlib
 import re
 from dataclasses import dataclass
@@ -42,7 +43,9 @@ class ProbeError(Exception):
 class Probe:
     """One probe: header values, the body text and the file it came from.
 
-    `limit` is the output cap in KB; `sidecar` is an absolute Path or None.
+    `limit` is the output cap in KB; `sidecar` is an absolute Path or None. `sidecar_data`
+    holds the sidecar bytes exactly as `load_probes` hashed them, so the bootstrap embeds
+    what was checked.
     """
     id: str
     about: str
@@ -56,6 +59,7 @@ class Probe:
     sidecar: Path | None
     body: str
     path: Path
+    sidecar_data: bytes | None = None
 
 
 def read_allowed(path):
@@ -111,12 +115,17 @@ def read_sidecars(path):
     return hashes
 
 
-def sidecar_error(sidecar, hashes):
-    """The problem with a sidecar's listed hash, or None when it matches."""
+def sidecar_error(sidecar, hashes, data=None):
+    """The problem with a sidecar's listed hash, or None when it matches.
+
+    `data` is the sidecar's bytes when the caller has read them; else they are read here.
+    """
     want = hashes.get(sidecar.resolve())
     if want is None:
         return f'{sidecar}: sidecar is not listed in sidecars.sha256'
-    if hashlib.sha256(sidecar.read_bytes()).hexdigest() != want:
+    if data is None:
+        data = sidecar.read_bytes()
+    if hashlib.sha256(data).hexdigest() != want:
         return f'{sidecar}: sidecar differs from its listed SHA-256'
     return None
 
@@ -234,9 +243,13 @@ def _load(paths, allowed, sidecars):
         lint = probelint.check(item.body, allowed, cost=item.cost, limit=item.limit,
                                sidecar=item.sidecar is not None)
         errors.extend(f'{path}: line {line + offset}: {msg}' for line, msg in lint)
-        problem = item.sidecar and sidecar_error(item.sidecar, sidecars)
-        if problem:
-            errors.append(problem)
+        if item.sidecar is not None:
+            # One read: these bytes are hashed here and embedded by the bootstrap.
+            data = item.sidecar.read_bytes()
+            problem = sidecar_error(item.sidecar, sidecars, data)
+            if problem:
+                errors.append(problem)
+            item = dataclasses.replace(item, sidecar_data=data)
         found.append(item)
     if errors:
         raise ProbeError(errors)

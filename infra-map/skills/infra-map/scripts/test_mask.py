@@ -5,6 +5,7 @@ Every secret here is fake. Real token shapes carry one `~` that `unmark` removes
 import concurrent.futures
 import os
 import re
+import subprocess
 import time
 
 import pytest
@@ -300,6 +301,38 @@ def test_rule_with_a_stray_group_is_refused():
         mask.rules_text(params=[dict(bad, regex='x', kind='flag')], tokens=[])
     with pytest.raises(ValueError):
         mask.rules_text(params=[dict(bad, regex='(?<s>x)', kind='odd')], tokens=[])
+
+
+def _filter(env, pass_fds=()):
+    full = {'PATH': '/usr/bin:/bin', 'IM_RULES': mask.rules_text(), **env}
+    return subprocess.run(['perl', '-e', mask.mask_source()], input=b'PGPASSWORD=PLANTED_x\n',
+                          env=full, capture_output=True, timeout=60, pass_fds=pass_fds,
+                          check=False)
+
+
+def test_salt_comes_only_on_its_fd():
+    assert _filter({'IM_SALT': SALT}).returncode != 0
+    assert _filter({}).returncode != 0
+    assert _filter({'IM_SALT_FD': '4'}).returncode != 0
+    assert _filter({'IM_SALT_FD': 'x'}).returncode != 0
+    read, write = os.pipe()
+    os.write(write, SALT.encode())
+    os.close(write)
+    try:
+        refused = _filter({'IM_SALT_FD': str(read), 'IM_SALT': SALT}, (read,))
+    finally:
+        os.close(read)
+    assert refused.returncode != 0 and refused.stdout == b''
+    read, write = os.pipe()
+    os.write(write, SALT.encode())
+    os.close(write)
+    try:
+        good = _filter({'IM_SALT_FD': str(read)}, (read,))
+    finally:
+        os.close(read)
+    assert good.returncode == 0
+    fp = mask.fingerprint(SALT, 'PLANTED_x')
+    assert good.stdout == f'PGPASSWORD=SECRET:{fp}\n'.encode()
 
 
 def test_filter_fails_closed():

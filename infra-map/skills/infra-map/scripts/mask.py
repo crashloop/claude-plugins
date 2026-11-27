@@ -201,11 +201,23 @@ def run_bytes(data, *, salt, mode='full', tag=None, nonce='0' * 16, rules=None, 
         raise ValueError(f'bad tag {tag!r}')
     if not NONCE.match(nonce):
         raise ValueError(f'bad nonce {nonce!r}')
-    full_env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'IM_SALT': salt,
-                'IM_RULES': rules_text() if rules is None else rules, 'IM_NONCE': nonce,
-                'IM_TAG': tag or '', 'IM_MODE': mode, **(env or {})}
-    proc = subprocess.run(['perl', '-e', mask_source()], input=data, env=full_env,
-                          capture_output=True, timeout=120, check=False)
+    raw_salt = salt.encode('utf-8', 'surrogateescape')
+    if len(raw_salt) > 4096:
+        raise ValueError('the salt must fit one pipe write (4096 bytes)')
+    # The salt goes on a pipe, as on the target; it is never in the environment.
+    read, write = os.pipe()
+    try:
+        try:
+            os.write(write, raw_salt)
+        finally:
+            os.close(write)
+        full_env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'IM_SALT_FD': str(read),
+                    'IM_RULES': rules_text() if rules is None else rules, 'IM_NONCE': nonce,
+                    'IM_TAG': tag or '', 'IM_MODE': mode, **(env or {})}
+        proc = subprocess.run(['perl', '-e', mask_source()], input=data, env=full_env,
+                              pass_fds=(read,), capture_output=True, timeout=120, check=False)
+    finally:
+        os.close(read)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.decode('utf-8', 'replace').strip()[:300])
     return proc.stdout

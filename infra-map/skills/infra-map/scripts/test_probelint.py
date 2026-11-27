@@ -368,13 +368,29 @@ KERNEL_FILES = [
     "find / -name -xdev -type f -print0 | xargs -0 -r cat --",
 ]
 
+# Task 4 review: a process's environ holds its secrets (the mask filter's, before the salt
+# moved to a pipe). Literal pids, globs and find starts are all refused.
+ENVIRON_FILES = [
+    'cat /proc/*/environ', 'cat /proc/1/environ', 'cat /proc/self/environ',
+    'cat /proc/thread-self/environ', 'cat /proc/[0-9]*/environ', 'cat //proc/./1/environ',
+    'cat proc/1/environ', 'sort /proc/*/environ', 'head -c 100000 /proc/*/environ',
+    "awk '{ print }' /proc/*/environ", 'grep -c x /proc/*/environ', 'cat < /proc/1/environ',
+    'cat /proc/1/task/1/environ', 'cat /proc/*/task/*/environ', 'cat /proc/1/env*',
+    'cat /proc/1/e?viron', 'cat /proc/1/*', 'cat /proc/*/[e]nviron', 'tail -n 1 /proc/1/environ',
+    'find /proc/1 $IM_PRUNE -type f -print0 | xargs -0 -r cat --',
+    "find /proc -name environ -type f -print0 | xargs -0 -r cat --",
+    'find /proc/self -xdev -type f -print0 | xargs -0 -r cat --',
+]
+
 
 @pytest.mark.parametrize('body,reason', [
     ('cat "/etc/$f"', 'expansion'), ("sed -n '1R /dev/watchdog' /etc/x", 'command R'),
     ('smartctl -a /dev/watchdog', 'disk'), ('mdadm --examine /dev/sg0', 'disk'),
     ('cat /proc/kmsg', 'kernel'), ('cat /sys/kernel/debug/x', 'kernel'),
     ('grep -r x /etc', 'option -r'),
-    ('find / $IM_PRUNE -type f -print0 | xargs -0 -r cat --', 'xargs')])
+    ('find / $IM_PRUNE -type f -print0 | xargs -0 -r cat --', 'xargs'),
+    ('cat /proc/*/environ', 'environ'), ('cat /proc/1/environ', 'environ'),
+    ('cat /proc/1/task/2/environ', 'environ')])
 def test_round_5_rules_name_the_reason(body, reason):
     found = problems(body)
     assert len(found) == 1 and reason in found[0], found
@@ -382,7 +398,7 @@ def test_round_5_rules_name_the_reason(body, reason):
 
 @pytest.mark.parametrize(
     'body', SOCKET_SPLITS + DEVICE_PATHS + XARGS_INPUTS + EXPANSIONS + SED_READS + DISKS
-    + KERNEL_FILES)
+    + KERNEL_FILES + ENVIRON_FILES)
 def test_path_rule_refuses(body):
     assert problems(body, sidecar=HERE / 'x.pl'), body
 

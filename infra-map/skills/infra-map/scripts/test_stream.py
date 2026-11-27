@@ -1,5 +1,7 @@
 """Tests for the stream bootstrap: run on the fake target under dash and bash."""
+import dataclasses
 import gzip
+import os
 import hashlib
 import re
 import shutil
@@ -272,12 +274,14 @@ def test_probe_runs_in_root_with_no_stdin_and_no_temp_folder(shell):
             b'end\ndash\n')
 
 
-def _sidecar_probe(tmp_path):
+SIDECAR = b"print \"sidecar ran\\n\";\nprint \"arg $ARGV[0]\\n\";\nprint \"it's here\\n\";\n"
+
+
+def _sidecar_probe(tmp_path, data=SIDECAR):
+    """Loads t.side, whose sidecar holds `data`, listed with its hash."""
     pack = tmp_path / 't'
     pack.mkdir()
-    (pack / 'side.pl').write_text(
-        "print \"sidecar ran\\n\";\nprint \"arg $ARGV[0]\\n\";\nprint \"it's here\\n\";\n",
-        encoding='utf-8')
+    (pack / 'side.pl').write_bytes(data)
     (pack / 'side.sh').write_text(
         '# id: t.side\n# about: Runs its sidecar.\n# scope: both\n# sidecar: side.pl\n\n'
         'perl "$IM_SIDECAR" "$IM_EXCLUDE"\necho "$IM_SIDECAR"\n', encoding='utf-8')
@@ -381,11 +385,34 @@ def test_builder_refuses_unsafe_values(kwargs):
         stream.build_bootstrap(QUICK, **args)
 
 
-def test_builder_refuses_unsafe_sidecar_text(tmp_path):
-    side = _sidecar_probe(tmp_path)[0]
-    (tmp_path / 't' / 'side.pl').write_text('print 1;\0\n', encoding='utf-8')
+@pytest.mark.parametrize('data', [b'print 1;\0\n', b'print "\xff";\n', b'\xef\xbb'])
+def test_builder_refuses_unsafe_sidecar_bytes(tmp_path, data):
+    side = _sidecar_probe(tmp_path, data)[0]
+    assert side.sidecar_data == data
     with pytest.raises(ValueError):
         stream.build_bootstrap([side], nonce=NONCE)
+
+
+def test_builder_needs_the_hashed_sidecar_bytes(tmp_path):
+    side = _sidecar_probe(tmp_path)[0]
+    with pytest.raises(ValueError):
+        stream.build_bootstrap([dataclasses.replace(side, sidecar_data=None)], nonce=NONCE)
+
+
+def test_sidecar_is_embedded_from_the_hashed_read(tmp_path):
+    side = _sidecar_probe(tmp_path)[0]
+    (tmp_path / 't' / 'side.pl').write_bytes(b'print "edited after the hash\\n";\n')
+    boot = stream.build_bootstrap([side], nonce=NONCE)
+    assert 'edited after the hash' not in boot and 'sidecar ran' in boot
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+def test_sidecar_with_cr_bytes_runs_as_hashed(tmp_path, shell):
+    data = b'print "a\rb\\n";\r\nprint "c\\r\\n";\r\n'
+    side = _sidecar_probe(tmp_path, data)
+    got, _, _ = collect(side, shell=shell, containers=['c1'])
+    for target in ('host', 'container:c1'):
+        assert got[target, 't.side'].text == b'a\rb\nc\r\n/dev/fd/3\n', target
 
 
 def test_demux_joins_pieces_and_refuses_unknown_tags():
@@ -408,11 +435,17 @@ def test_records_reads_both_headers():
 def test_filter_writes_whole_records(tmp_path):
     text = b'x' * 20000 + b'\n' + b'short\n' * 3000 + b'y' * 3899 + b'\n'
     out = tmp_path / 'trace'
-    env = {'PATH': '/usr/bin:/bin', 'IM_SALT': 's', 'IM_RULES': mask.rules_text(),
+    read, write = os.pipe()
+    os.write(write, b's')
+    os.close(write)
+    env = {'PATH': '/usr/bin:/bin', 'IM_SALT_FD': str(read), 'IM_RULES': mask.rules_text(),
            'IM_NONCE': NONCE, 'IM_TAG': 'S12', 'IM_MODE': 'full'}
-    proc = subprocess.run(['strace', '-qq', '-e', 'trace=write', '-s', '0', '-o', str(out),
-                           'perl', '-e', mask.mask_source()], input=text,
-                          env=env, capture_output=True, timeout=120, check=True)
+    try:
+        proc = subprocess.run(['strace', '-qq', '-e', 'trace=write', '-s', '0', '-o', str(out),
+                               'perl', '-e', mask.mask_source()], input=text, env=env,
+                              pass_fds=(read,), capture_output=True, timeout=120, check=True)
+    finally:
+        os.close(read)
     sizes = [int(m) for m in re.findall(r'^write\(1, .*\) += (\d+)$', out.read_text(),
                                         re.M)]
     assert sizes and max(sizes) <= 4096
@@ -457,6 +490,7 @@ def test_strace_sees_no_write_but_to_stdout_stderr_and_dev_null(shell, tmp_path)
         name, args = call[1], call[2]
         if name in ('open', 'openat'):
             path = re.search(r'"((?:[^"\\]|\\.)*)"', args)[1]
+            # Ruling exception: `bash -s` itself opens /dev/tty O_RDWR (ENXIO without one).
             if WRITE_FLAGS.search(args) and path not in ('/dev/null', '/dev/tty'):
                 bad.append(line)
         else:
@@ -469,38 +503,55 @@ def test_strace_sees_no_write_but_to_stdout_stderr_and_dev_null(shell, tmp_path)
 STRACE_STR = re.compile(r'"((?:[^"\\]|\\.)*)"(?:\.\.\.)?')
 
 
-def _argv(line):
-    """The argv strings of one strace execve line, parsed string by string."""
-    start = re.match(r'^\d+ +execve\("(?:[^"\\]|\\.)*", \[', line)
-    assert start, line[:200]
-    pos, args = start.end(), []
+def _strings(line, pos):
+    """The strace strings of a `[...]` list starting at `pos`; returns (strings, end)."""
+    out = []
     while line.startswith('"', pos):
         item = STRACE_STR.match(line, pos)
-        args.append(item[1])
+        out.append(item[1])
         pos = item.end() + (2 if line.startswith(', ', item.end()) else 0)
     assert line.startswith(']', pos), line[:200]
-    return args
+    return out, pos + 1
+
+
+def _exec_lists(line):
+    """The argv and environment strings of one strace `-v` execve line."""
+    start = re.match(r'^\d+ +execve\("(?:[^"\\]|\\.)*", \[', line)
+    assert start, line[:200]
+    argv, pos = _strings(line, start.end())
+    assert line.startswith(', [', pos), line[:200]
+    env, _ = _strings(line, pos + 3)
+    return argv, env
 
 
 @pytest.mark.skipif(shutil.which('strace') is None, reason='strace is not installed')
 @pytest.mark.parametrize('shell', SHELLS)
-def test_salt_is_never_in_argv_or_output(shell, tmp_path):
-    chosen = QUICK + _sidecar_probe(tmp_path)
-    boot = build(chosen, nonce=NONCE)
+def test_salt_is_never_in_argv_env_or_output(shell, tmp_path):
+    # Not lint-clean since fix round 1 (environ is refused); it shows what a probe could read.
+    environ = make_probe('t.environ', "cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'"
+                         " | grep -e '^IM_' -e '^FAKE_PRIV=' || true", lint=False)
+    chosen = [p for p in QUICK if p.id in ('t.ok', 't.root')] + [environ]
+    boot = build(chosen + _sidecar_probe(tmp_path), nonce=NONCE)
     sandbox = new_sandbox()
-    raw, text = _strace(boot, sandbox, shell, 'execve', ('-v', '-s', '200000'))
-    salts = set(re.findall(r'"IM_SALT=([0-9a-f]*)"', text))
+    raw, text = _strace(boot, sandbox, shell, 'execve,write', ('-v', '-s', '200000'))
+    salts = set(re.findall(r'write\(\d+, "([0-9a-f]{64})", 64\)', text))
     assert len(salts) == 1
     salt = salts.pop()
-    assert len(salt) == 64
-    execs = [line for line in text.splitlines() if 'execve(' in line]
+    execs = [line for line in text.splitlines() if re.match(r'^\d+ +execve\(', line)]
     assert len(execs) > 20
+    filters = 0
     for line in execs:
-        argv = _argv(line)
-        assert all(salt not in arg for arg in argv), line[:200]
-        if 'IM_SALT=' in line:
-            assert argv[:2] == ['perl', '-e'], line[:200]
+        argv, env = _exec_lists(line)
+        assert all(salt not in item for item in argv + env), line[:200]
+        assert not any(item.startswith('IM_SALT=') for item in env), line[:200]
+        filters += 'IM_SALT_FD=4' in env
+    assert filters >= 3
     data = b'\n'.join(stream.records(raw))
     assert salt.encode() not in raw and salt.encode() not in data
     assert bytes.fromhex(salt) not in data
+    seen = bundle.parse_streams(stream.demux(stream.records(raw)), NONCE)
+    read = [s.text for s in seen if s.probe == 't.environ'][0]
+    found = (b'FAKE_PRIV=' in read, b'IM_MODE=full\n' in read,
+             b'IM_SALT=' in read, salt.encode() in read)
+    assert found == (True, True, False, False)
     assert str(FAKEBIN) in text

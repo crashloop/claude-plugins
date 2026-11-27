@@ -110,7 +110,15 @@ def _run_call(probe, exclude):
     if probe.root not in ('yes', 'prefer', 'no') or not all(COMMAND.match(n)
                                                              for n in probe.needs):
         raise ValueError(f'{probe.id}: bad root or needs')
-    sidecar = '' if probe.sidecar is None else probe.sidecar.read_text(encoding='utf-8')
+    sidecar = ''
+    if probe.sidecar is not None:
+        # The bytes load_probes hashed, decoded strictly: no second read, no newline change.
+        if probe.sidecar_data is None:
+            raise ValueError(f'{probe.id}: sidecar bytes were not loaded with their hash')
+        try:
+            sidecar = probe.sidecar_data.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise ValueError(f'{probe.id}: the sidecar is not UTF-8') from exc
     heavy = 1 if probe.cost == 'heavy' else 0
     return (f'im_run {probe.id} {probe.mask} {probe.root} {int(probe.timeout)} '
             f'{int(probe.limit) * 1024} {heavy} {shq(" ".join(probe.needs))} '
@@ -222,9 +230,12 @@ HOST = r'''
 im_docker() {
     if [ "$im_priv" = sudo ]; then sudo -n docker "$@"; else docker "$@"; fi
 }
+# The salt reaches perl on fd 4 from a pipe (printf is a builtin): never in env or argv.
 im_mask() {
-    IM_SALT=$im_salt IM_RULES=$im_rules IM_NONCE=$im_n IM_TAG=$1 IM_MODE=full \
-        perl -e "$im_mp"
+    { printf '%s' "$im_salt" | {
+        IM_SALT_FD=4 IM_RULES=$im_rules IM_NONCE=$im_n IM_TAG=$1 IM_MODE=full \
+            perl -e "$im_mp" 4<&0 0<&5 5<&-
+    }; } 5<&0
 }
 im_stream() {
     if [ -z "$2" ]; then

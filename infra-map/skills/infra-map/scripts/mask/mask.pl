@@ -2,7 +2,8 @@
 # Runs on the target: Perl 5.26 core modules only, reads only stdin, writes no file.
 #
 # Environment:
-#   IM_SALT       salt of the fingerprints, never printed (required)
+#   IM_SALT_FD    fd that holds the salt of the fingerprints, read once (required); the
+#                 salt itself is never in the environment (IM_SALT there is refused)
 #   IM_RULES      one rule per line: kind TAB id TAB regex with a named capture s (required)
 #   IM_NONCE      16 hex digits; marker lines "@@IM1 <nonce> <verb> <fields>" pass unchanged
 #   IM_TAG        stream tag such as S0; when set, output is in wire format
@@ -26,8 +27,16 @@ use strict;
 binmode STDIN;
 binmode STDOUT;
 
-my $SALT = $ENV{IM_SALT};
-die "mask: IM_SALT is empty\n" unless defined $SALT && length $SALT;
+# The salt arrives on a pipe, so no other process can read it from /proc/<pid>/environ.
+die "mask: IM_SALT must not be in the environment\n" if exists $ENV{IM_SALT};
+my $SALT_FD = defined $ENV{IM_SALT_FD} ? $ENV{IM_SALT_FD} : '';
+die "mask: bad IM_SALT_FD\n" unless $SALT_FD =~ /\A[0-9]{1,4}\z/ && $SALT_FD > 2;
+require IO::Handle;
+my $SALT_IN = IO::Handle->new_from_fd($SALT_FD, 'r') or die "mask: no salt on its fd\n";
+binmode $SALT_IN;
+my $SALT = do { local $/; <$SALT_IN> };
+close $SALT_IN;
+die "mask: the salt is empty\n" unless defined $SALT && length $SALT;
 my $NONCE = defined $ENV{IM_NONCE} ? $ENV{IM_NONCE} : '';
 my $TAG = defined $ENV{IM_TAG} ? $ENV{IM_TAG} : '';
 my $MODE = $ENV{IM_MODE} || 'full';

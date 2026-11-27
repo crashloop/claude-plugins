@@ -109,7 +109,8 @@ def path_rule(text, glob=False, has_exp=False):
     """The one path rule: why a command may not open this path for reading, or None.
 
     The path must hold no expansion, resolve outside /dev (except /dev/null), pass through
-    no /proc root, cwd or fd link, and name no consuming kernel file. Relative paths are
+    no /proc root, cwd or fd link, and name no consuming kernel file and no /proc environ
+    file. Relative paths are
     read as if the working folder were /.
     """
     if has_exp:
@@ -129,6 +130,8 @@ def path_rule(text, glob=False, has_exp=False):
         if (len(parts) == 2 and may(parts[1], CONSUMED, glob)) or (
                 len(parts) > 2 and may(parts[-1], ('mem',), glob)):
             return 'this kernel file must not be read'
+        if len(parts) > 2 and may(parts[-1], ('environ',), glob):
+            return "a /proc environ file holds a process's secrets"
     if (len(parts) > 2 and may(parts[0], ('sys',), glob) and may(parts[1], ('kernel',), glob)
             and may(parts[2], ('debug', 'tracing'), glob)):
         return 'this kernel file must not be read'
