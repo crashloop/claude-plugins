@@ -59,7 +59,8 @@ separated paths), `$IM_PRUNE` (a ready `find` fragment, `-path X -prune -o` per 
 found on the target. A log read must sit in a pipeline with an aggregator (`awk`,
 `sort | uniq -c`, `wc`, `grep -c`, `head`, `tail`) and, in a light probe, a limit of at most
 256 KB. `whole: yes` lifts only that log rule, for a probe that must print whole files: it
-needs a stated `limit` and `mask: full`, and every other rule still applies.
+needs a stated `limit` of at most 65536 KB and `mask: full`, and every other rule still
+applies.
 
 ## Stream protocol 1
 

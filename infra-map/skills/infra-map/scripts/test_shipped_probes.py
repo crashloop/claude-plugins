@@ -112,6 +112,8 @@ LOG_PROBES = {'base.pkg_history', 'base.auth_log', 'deep.web_traffic', 'deep.rsy
 # Probes that print whole files, as the user asked, bounded by this stated limit in KB.
 WHOLE = {'base.histories', 'base.pkg_history', 'base.sessions'}
 WHOLE_LIMIT = 16384
+# A history with made-up secrets in the forms people type, and harmless look-alikes.
+PLANTED = HERE / 'fixtures' / 'histories' / 'planted.history'
 # Tools whose first run can load a kernel module, and the tests that show it is loaded.
 AUTOLOAD = {
     'iptables': ('/proc/net/ip_tables_names', '/sys/module/nf_tables'),
@@ -567,15 +569,20 @@ def test_histories_print_every_line_and_skip_excluded_homes(shipped, tmp_path):
     for user in ('ann', 'um9'):
         (tmp_path / 'home' / user).mkdir(parents=True)
     (tmp_path / 'root').mkdir()
-    lines = [f'ls /srv/{n}' for n in range(500)] + ['mysql -pHunter22', 'echo done']
+    lines = [f'ls /srv/{n}' for n in range(500)] + PLANTED.read_text().splitlines()
     (tmp_path / 'home' / 'ann' / '.bash_history').write_text('\n'.join(lines) + '\n')
     (tmp_path / 'home' / 'um9' / '.bash_history').write_text('ls /excluded-marker\n')
     code, out = run_body(item, '/usr/bin:/bin', [f'{tmp_path}/home/um9'])
     assert code == 0
     got = parts(out)['lines']
     name = f'{tmp_path}/home/ann/.bash_history'
-    assert got == [f'{name}:{line}' for line in lines if 'Hunter' not in line]
+    assert got == [f'{name}:{line}' for line in lines]
     assert 'excluded-marker' not in out and 'um9' not in out
+    masked = parts(mask.run_mask(out, salt='test-salt', mode='full'))['lines']
+    assert len(masked) == len(lines)
+    assert 'Planted' not in '\n'.join(masked)  # every made-up value is masked
+    for kept in ('passwd', 'gcc -pthread -o app app.c', 'git log --oneline', 'echo done'):
+        assert f'{name}:{kept}' in masked, kept
 
 
 def apt_history(tmp_path):

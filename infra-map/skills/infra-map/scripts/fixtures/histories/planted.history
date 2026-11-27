@@ -1,0 +1,12 @@
+ls -la /srv
+passwd
+gcc -pthread -o app app.c
+git log --oneline
+mysql -uroot -pPlantedMysqlPw42 appdb
+sshpass -p PlantedSshPass77 ssh admin@host.example.org
+curl -u admin:PlantedCurlPw55 https://api.example.org/v1/
+curl -H 'Authorization: Bearer PlantedBearerTok8f3a9c2e1d7b' https://api.example.org/
+export API_TOKEN=PlantedExportTok91
+mysql -e "CREATE USER 'app'@'%' IDENTIFIED BY 'PlantedIdentPw63'"
+git clone https://deploy:PlantedUrlPw24@git.example.org/repo.git
+echo done

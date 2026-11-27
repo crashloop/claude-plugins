@@ -75,7 +75,15 @@ BAD_HEADERS = [
     (['id: p.a', 'about: x', 'scope: host', 'whole: yes'], 'whole: needs a stated limit'),
     (['id: p.a', 'about: x', 'scope: host', 'whole: yes', 'limit: 64', 'mask: named'],
      'whole: needs mask full'),
+    (['id: p.a', 'about: x', 'scope: host', 'whole: yes', 'limit: 65537'],
+     'whole: limit at most 65536 KB'),
 ]
+
+
+def test_whole_limit_may_reach_its_cap(tmp_path, allowed):
+    write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host', 'whole: yes',
+                                     f'limit: {probes.WHOLE_MAX_LIMIT}'])
+    assert probes.load_probes([tmp_path], allowed)[0].limit == 65536
 
 
 def test_whole_probe_reads_a_log_in_full_within_its_stated_limit(tmp_path, allowed):

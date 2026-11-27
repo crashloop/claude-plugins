@@ -29,6 +29,7 @@ MAX_TIMEOUT = {'light': 30, 'heavy': 900}
 DEFAULT_TIMEOUT = {'light': 10, 'heavy': 300}
 DEFAULT_LIMIT = {'light': 256, 'heavy': 65536}
 MAX_LIMIT = 1048576
+WHOLE_MAX_LIMIT = 65536  # KB: a whole probe prints files in full, so its cap stays modest
 
 
 class ProbeError(Exception):
@@ -188,6 +189,8 @@ def _values(raw, path, errors):
         bad('whole', 'needs a stated limit')
     elif whole and raw.get('mask', 'full') != 'full':
         bad('whole', 'needs mask full')
+    elif whole and limit is not None and limit > WHOLE_MAX_LIMIT:
+        bad('whole', f'limit at most {WHOLE_MAX_LIMIT} KB')
     return dict(id=raw.get('id'), about=about, scope=raw.get('scope'),
                 root=raw.get('root', 'no'), cost=cost, timeout=timeout,
                 mask=raw.get('mask', 'full'), needs=needs, limit=limit, sidecar=sidecar,
