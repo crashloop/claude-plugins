@@ -133,6 +133,18 @@ def test_sidecars_must_be_listed_with_their_hash(tmp_path, allowed):
     assert err.value.errors == [f'{sidecar}: sidecar differs from its listed SHA-256']
 
 
+def test_expanded_perl_arguments_are_lint_problems(tmp_path, allowed):
+    write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host', 'sidecar: a.pl'],
+                'perl "$IM_SIDECAR" "$1"\nls | xargs perl "$IM_SIDECAR" --\n')
+    (tmp_path / 'p' / 'a.pl').write_text('print;\n', encoding='utf-8')
+    hashes = list_sidecar(tmp_path, 'p/a.pl')
+    with pytest.raises(probes.ProbeError) as err:  # a lint problem, never an IndexError
+        probes.load_probes([tmp_path], allowed, hashes)
+    text = '\n'.join(err.value.errors)
+    assert 'line 6: perl: arguments must be literal or a quoted $IM_ variable' in text
+    assert 'line 7: perl: arguments must be literal or a quoted $IM_ variable' in text
+
+
 def test_sidecar_hash_file_format(tmp_path):
     (tmp_path / 'sidecars.sha256').write_text('abc  x.pl\n', encoding='utf-8')
     with pytest.raises(probes.ProbeError):
