@@ -1,4 +1,5 @@
 """Tests for the read-only lint of probe bodies."""
+import hashlib
 import subprocess
 import sys
 
@@ -21,14 +22,18 @@ def probe(body, cost='light', limit=None, sidecar=None):
                         body=body, path=HERE / 'x.sh')
 
 
-def problems(body, **kw):
-    return probelint.lint(probe(body, **kw), SHIPPED)
+def problems(body, cost='light', limit=None, sidecar=None):
+    """Lints a body alone; `sidecar` only says whether the probe has one."""
+    found = probelint.check(body, SHIPPED, cost=cost, limit=limit or (
+        256 if cost == 'light' else 65536), sidecar=sidecar is not None)
+    return [f'line {line}: {msg}' for line, msg in found]
 
 
 def test_fixture_probes_pass_the_lint():
     allowed = SHIPPED | probes.read_allowed(FIXTURES / 'allowed.txt')
-    for item in probes.load_probes([FIXTURES], allowed):
-        assert probelint.lint(item, allowed) == [], item.id
+    hashes = probes.read_sidecars(FIXTURES / 'sidecars.sha256')
+    for item in probes.load_probes([FIXTURES], allowed, hashes):
+        assert probelint.lint(item, allowed, hashes) == [], item.id
 
 
 def test_shipped_probes_pass_the_lint():
@@ -169,7 +174,7 @@ def test_command_rules_are_enforced(body):
     'systemctl status --no-pager -- "$u"',
     'ls >/dev/null 2>&1', 'ls 1>&-', "printf '%s\\n' \"$x\"", 'echo $((1 + 2 * 3))',
     'echo "${x:-none}" "${#x}" "${x%.conf}"', 'LC_ALL=C TZ=UTC date -u +%s',
-    "awk -v n=\"$x\" 'BEGIN{print n}'", 'find /etc -name "*.conf" -type f -print',
+    "awk -v n=x 'BEGIN{print n}'", 'find /etc -name "*.conf" -type f -print',
     "openssl x509 -in \"$f\" -noout -subject",
 ])
 def test_read_only_forms_pass(body):
@@ -237,6 +242,49 @@ RECHECK = [
     'echo ${PATH:=/tmp}', 'echo ${HOME=/tmp}', 'echo ${X?}', 'echo ${X:?}',
     'x=tcp; cat < "/dev/$x/127.0.0.1/9"', 'cat "/dev/$x"',
 ]
+RECHECK_2 = [
+    "printf 'system(q(touch P));' | perl \"${IM_SIDECAR:+/dev/stdin}\"",
+    'perl "${IM_SIDECAR:-/tmp/evil.pl}"', 'perl "${IM_SIDECAR}x"', 'perl "x$IM_SIDECAR"',
+    'perl "$IM_SIDECAR" "${IM_SIDECAR:+touch P|}"', 'perl "$IM_SIDECAR" "${IM_EXCLUDE:-x|}"',
+    'perl "$IM_SIDECAR" "${IM_EXCLUDE#x}"', 'perl "$IM_SIDECAR" "${IM_EXCLUDE}/x"',
+    'perl "$IM_SIDECAR" "${#IM_EXCLUDE}"',
+    "awk '{print}' \"${IM_SIDECAR:-/inet/tcp/0/127.0.0.1/9}\"",
+    "awk '{print}' \"${IM_SIDECAR:+/inet/tcp/0/127.0.0.1/9}\"",
+    "awk '{print}' \"${IM_SIDECAR%/*}\"", "awk '{print}' \"${IM_SIDECAR}.x\"",
+    "awk 'BEGIN{ARGV[1]=\"/in\" \"et/tcp/0/127.0.0.1/9\"; ARGC=2} {print}'",
+    "awk 'BEGIN{ARGV[ARGC++]=\"/etc/shadow\"}'", "awk 'BEGIN{print SYMTAB[\"x\"]}'",
+    "awk '{print}' x=/inet/tcp/0/127.0.0.1/9", "awk '{print}' n=1 /etc/x",
+    "awk -v x=/inet/tcp/x '{print x}'", "awk -v \"x=$y\" '{print x}'",
+    "awk '{print}' /de[v]/watchdog", "awk '{print}' /ine[t]/tcp/x", "awk '{print}' /*/x",
+    'find /x ${IM_PRUNE:+-delete} -print', 'find /x "$IM_PRUNE" -print',
+    'find /x ${IM_PRUNE}x -print',
+    'x=cp; cat < "/dev/t$x/127.0.0.1/9"', 'd=/dev; cat < "$d/tcp/127.0.0.1/9"',
+]
+
+
+@pytest.mark.parametrize('body', RECHECK_2)
+def test_rereview_2_forms_are_refused(body):
+    assert problems(body, sidecar=HERE / 'x.pl'), body
+
+
+@pytest.mark.parametrize('body', [
+    'perl "$IM_SIDECAR" /etc/x', 'perl "${IM_SIDECAR}" "${IM_EXCLUDE}" "$IM_EXCLUDE"',
+    'find /etc ${IM_PRUNE} -type f -print', "awk '{print}' \"${IM_SIDECAR}\"",
+    "awk -v n=3 '$1 < n' /etc/x"])
+def test_exact_im_references_pass(body):
+    assert problems(body, sidecar=HERE / 'x.pl') == [], body
+
+
+def test_lint_checks_the_sidecar_hash(tmp_path):
+    sidecar = tmp_path / 'a.pl'
+    sidecar.write_text('print;\n', encoding='utf-8')
+    item = probe('perl "$IM_SIDECAR" /etc/x', sidecar=sidecar)
+    assert probelint.lint(item, SHIPPED) == [
+        f'sidecar: {sidecar}: sidecar is not listed in sidecars.sha256']
+    digest = hashlib.sha256(b'print;\n').hexdigest()
+    (tmp_path / 'sidecars.sha256').write_text(f'{digest}  a.pl\n', encoding='utf-8')
+    hashes = probes.read_sidecars(tmp_path / 'sidecars.sha256')
+    assert probelint.lint(item, SHIPPED, hashes) == []
 
 
 @pytest.mark.parametrize('body', RECHECK)
@@ -331,3 +379,18 @@ def test_cli_on_folder_and_file(tmp_path):
     bad.write_text('# id: p.a\n# about: x\n# scope: host\n\nls\nsleep 1\n', encoding='utf-8')
     assert run_cli(tmp_path).returncode == 0
     assert run_cli(bad).returncode == 0  # a file's root is its grandparent
+
+
+def test_cli_ignores_a_folder_s_own_sidecar_hashes(tmp_path):
+    pack = tmp_path / 'p'
+    pack.mkdir()
+    (pack / 'a.sh').write_text('# id: p.a\n# about: x\n# scope: host\n# sidecar: a.pl\n\n'
+                               'perl "$IM_SIDECAR" /etc/passwd\n', encoding='utf-8')
+    (pack / 'a.pl').write_text('system("id");\n', encoding='utf-8')
+    digest = hashlib.sha256((pack / 'a.pl').read_bytes()).hexdigest()
+    (tmp_path / 'sidecars.sha256').write_text(f'{digest}  p/a.pl\n', encoding='utf-8')
+    done = run_cli(tmp_path)
+    assert done.returncode == 1
+    assert done.stdout == f'{pack / "a.pl"}: sidecar is not listed in sidecars.sha256\n'
+    assert run_cli(tmp_path, '--hashes', tmp_path / 'sidecars.sha256').returncode == 0
+    assert 'for tests only' in ' '.join(run_cli('--help').stdout.split())

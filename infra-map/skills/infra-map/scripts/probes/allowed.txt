@@ -1,7 +1,7 @@
 # Commands a shipped probe may run, one per line, with an optional # reason.
 # Each must be read-only by nature; probelint.py limits the subcommands of some.
 
-awk           # text filter; probelint refuses system(), pipes and print to a file
+awk           # text filter; no >, |, getline, system, ARGV and the like in the program
 cat           # prints files
 atq           # lists queued at jobs
 basename      # string tool
@@ -46,7 +46,7 @@ nginx         # -V and -v only
 nice          # wrapper
 nproc         # counts CPUs
 openssl       # x509 reading and version only
-perl          # -e only; probelint refuses writes
+perl          # runs only the probe's sidecar, listed with its hash in sidecars.sha256
 pgrep         # lists processes
 php           # -v, -i, -m only
 printf        # prints text

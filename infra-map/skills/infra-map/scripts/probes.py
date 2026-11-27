@@ -111,7 +111,8 @@ def read_sidecars(path):
     return hashes
 
 
-def _sidecar_error(sidecar, hashes):
+def sidecar_error(sidecar, hashes):
+    """The problem with a sidecar's listed hash, or None when it matches."""
     want = hashes.get(sidecar.resolve())
     if want is None:
         return f'{sidecar}: sidecar is not listed in sidecars.sha256'
@@ -165,6 +166,8 @@ def _values(raw, path, errors):
         name = raw['sidecar']
         if not SIDECAR.match(name):
             bad('sidecar', 'expected a file name in the probe folder')
+        elif (path.parent / name).is_symlink():
+            bad('sidecar', f'"{name}" must be a file, not a symbolic link')
         elif not (path.parent / name).is_file():
             bad('sidecar', f'missing file "{name}"')
         else:
@@ -231,7 +234,7 @@ def _load(paths, allowed, sidecars):
         lint = probelint.check(item.body, allowed, cost=item.cost, limit=item.limit,
                                sidecar=item.sidecar is not None)
         errors.extend(f'{path}: line {line + offset}: {msg}' for line, msg in lint)
-        problem = item.sidecar and _sidecar_error(item.sidecar, sidecars)
+        problem = item.sidecar and sidecar_error(item.sidecar, sidecars)
         if problem:
             errors.append(problem)
         found.append(item)

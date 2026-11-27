@@ -7,6 +7,7 @@ import probes
 
 HERE = probes.Path(__file__).parent
 FIXTURES = HERE / 'fixtures' / 'probes'
+FIXTURE_HASHES = probes.read_sidecars(FIXTURES / 'sidecars.sha256')
 FIXTURE_IDS = ['t.big', 't.container', 't.fail', 't.heavy', 't.needs', 't.ok', 't.root',
                't.secret', 't.slow']
 
@@ -29,12 +30,12 @@ def by_id(items):
 
 
 def test_fixture_probes_load_sorted(allowed):
-    loaded = probes.load_probes([FIXTURES], allowed)
+    loaded = probes.load_probes([FIXTURES], allowed, FIXTURE_HASHES)
     assert [p.id for p in loaded] == FIXTURE_IDS
 
 
 def test_header_is_parsed_with_defaults(allowed):
-    ok = by_id(probes.load_probes([FIXTURES], allowed))['t.ok']
+    ok = by_id(probes.load_probes([FIXTURES], allowed, FIXTURE_HASHES))['t.ok']
     assert (ok.about, ok.scope, ok.root, ok.cost) == ('Prints two lines.', 'both', 'no', 'light')
     assert (ok.timeout, ok.limit, ok.mask, ok.needs, ok.sidecar) == (10, 256, 'full', (), None)
     assert ok.body.splitlines() == ['echo one', 'echo two']
@@ -42,12 +43,12 @@ def test_header_is_parsed_with_defaults(allowed):
 
 
 def test_heavy_defaults(allowed):
-    heavy = by_id(probes.load_probes([FIXTURES], allowed))['t.heavy']
+    heavy = by_id(probes.load_probes([FIXTURES], allowed, FIXTURE_HASHES))['t.heavy']
     assert (heavy.cost, heavy.timeout, heavy.limit) == ('heavy', 300, 65536)
 
 
 def test_other_fixture_headers(allowed):
-    got = by_id(probes.load_probes([FIXTURES], allowed))
+    got = by_id(probes.load_probes([FIXTURES], allowed, FIXTURE_HASHES))
     assert got['t.root'].root == 'yes'
     assert got['t.needs'].needs == ('no-such-tool-xyz',)
     assert got['t.big'].limit == 64
@@ -145,6 +146,16 @@ def test_expanded_perl_arguments_are_lint_problems(tmp_path, allowed):
     assert 'line 7: perl: arguments must be literal or a quoted $IM_ variable' in text
 
 
+def test_symlinked_sidecar_is_refused(tmp_path, allowed):
+    write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host', 'sidecar: a.pl'])
+    (tmp_path / 'p' / 'real.pl').write_text('print;\n', encoding='utf-8')
+    (tmp_path / 'p' / 'a.pl').symlink_to('real.pl')
+    hashes = list_sidecar(tmp_path, 'p/real.pl')
+    with pytest.raises(probes.ProbeError) as err:
+        probes.load_probes([tmp_path], allowed, hashes)
+    assert 'must be a file, not a symbolic link' in err.value.errors[0]
+
+
 def test_sidecar_hash_file_format(tmp_path):
     (tmp_path / 'sidecars.sha256').write_text('abc  x.pl\n', encoding='utf-8')
     with pytest.raises(probes.ProbeError):
@@ -194,7 +205,7 @@ def test_allowed_file_format(tmp_path):
 
 
 def test_select_by_profile_and_only(allowed):
-    loaded = probes.load_probes([FIXTURES], allowed)
+    loaded = probes.load_probes([FIXTURES], allowed, FIXTURE_HASHES)
     quick = probes.select(loaded, profile='quick', only=None)
     assert 't.heavy' not in [p.id for p in quick]
     assert len(quick) == len(loaded) - 1

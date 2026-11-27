@@ -66,6 +66,21 @@ class Spec:
         self.stop = stop
 
 
+def im_ref(w, name=None, quoted=True):
+    """True when a word is exactly one bare `$IM_*` reference and nothing else.
+
+    Only `$IM_X`, `${IM_X}`, `"$IM_X"` and `"${IM_X}"` count: a parameter operator inside
+    the braces, or any other text in the word, makes it an ordinary expansion. `quoted`
+    True requires the quoted forms, False the unquoted ones, None either.
+    """
+    if w.text != '\0' or len(w.vars) != 1 or w.plain_refs != [True]:
+        return False
+    var = w.vars[0]
+    if not var.startswith('IM_') or (name is not None and var != name):
+        return False
+    return quoted is None or quoted != w.unq_exp
+
+
 def dynamic(w):
     """True when a word's value, or its first character, is only known at run time."""
     return w.lit is None or (w.glob and w.first_dyn)
@@ -352,7 +367,8 @@ def sed_script(text):
     return found
 
 
-AWK_WORDS = re.compile(r'\b(getline|system|close|fflush|ENVIRON|PROCINFO)\b|@|/inet|`')
+AWK_WORDS = re.compile(
+    r'\b(getline|system|close|fflush|ENVIRON|PROCINFO|ARGV|ARGC|SYMTAB)\b|@|/inet|`')
 STATEMENTS = Path(__file__).parent / 'probes' / 'mysql-statements.txt'
 
 
@@ -434,7 +450,9 @@ def c_sed(ctx, cmd, name, args):
 
 
 def c_awk(ctx, cmd, name, args):
-    _, ops = scan(ctx, cmd, name, args, Spec('-F: -v:q', operands='free', stop=True))
+    flags, ops = scan(ctx, cmd, name, args, Spec('-F: -v:q', operands='free', stop=True))
+    if any(f == '-v' and (v is None or '/' in v) for f, v in flags):
+        ctx.bad(cmd.line, 'awk: a -v value must be literal and must not hold /')
     if not ops:
         ctx.bad(cmd.line, 'awk: needs a program text')
         return
@@ -445,10 +463,13 @@ def c_awk(ctx, cmd, name, args):
         for msg in awk_program(word.lit):
             ctx.bad(cmd.line, msg)
     for w, _ in ops[1:]:
-        sidecar = w.text == '\0' and w.vars == ['IM_SIDECAR'] and not w.unq_exp
-        if w.has_exp and not sidecar:
+        prefix = re.split(r'[*?[]', w.text)[0] if w.glob else w.text
+        if w.has_exp and not im_ref(w, 'IM_SIDECAR'):
             ctx.bad(cmd.line, 'awk: a file operand must be literal (globs allowed)')
-        elif w.text.startswith(('/inet', '/dev/')):
+        elif re.match(r'[A-Za-z_][A-Za-z0-9_]*=', w.text):
+            ctx.bad(cmd.line, 'awk: name=value operands are not allowed')
+        elif prefix.startswith(('/inet', '/dev/')) or (w.glob and (
+                '/dev/'.startswith(prefix) or '/inet'.startswith(prefix))):
             ctx.bad(cmd.line, 'awk: a file operand must not start with /inet or /dev/')
 
 
@@ -464,7 +485,7 @@ def c_find(ctx, cmd, name, args):
     while i < len(args):
         w = args[i]
         i += 1
-        if w.text == '\0' and w.vars == ['IM_PRUNE'] and w.unq_exp:
+        if im_ref(w, 'IM_PRUNE', quoted=False):
             paths = False
             continue
         t = None if dynamic(w) else w.lit
@@ -483,21 +504,17 @@ def c_find(ctx, cmd, name, args):
             i += 1
 
 
-def im_var(w):
-    """True for a quoted expansion of exactly one `$IM_*` variable."""
-    return w.text == '\0' and len(w.vars) == 1 and w.vars[0].startswith('IM_') and (
-        not w.unq_exp)
 
 
 def c_perl(ctx, cmd, name, args):
     first = args[0] if args else None
-    if not (first and im_var(first) and first.vars == ['IM_SIDECAR']):
+    if not (first and im_ref(first, 'IM_SIDECAR')):
         ctx.bad(cmd.line, 'perl: only perl "$IM_SIDECAR" (the probe\'s sidecar) is allowed')
         return
     if not ctx.sidecar:
         ctx.bad(cmd.line, 'perl: the probe has no sidecar')
     for w in args[1:]:
-        if w.has_exp and not im_var(w):
+        if w.has_exp and not im_ref(w):
             ctx.bad(cmd.line, 'perl: arguments must be literal or a quoted $IM_ variable')
         elif not w.has_exp and (w.glob or '|' in w.text or w.text != w.text.strip()
                                 or w.text[:1] in ('<', '>', '+', '-')):

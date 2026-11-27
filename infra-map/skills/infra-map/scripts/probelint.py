@@ -56,6 +56,7 @@ class Word:
         self.first_dyn = False
         self.sq_only = False
         self.vars = []
+        self.plain_refs = []  # True per expansion that is a bare $NAME or ${NAME}
 
     @property
     def lit(self):
@@ -230,16 +231,17 @@ class Parser:
         w.sq_only = quotes == 1 and not other and not w.has_exp
         if any(dev in w.text for dev in SOCKETS):
             self.bad('/dev/tcp and /dev/udp open sockets')
-        if '/dev/\0' in w.text:
-            self.bad('a /dev/ path must not end in an expansion')
+        if re.search(r'/dev/[^\0]*\0|\0/*(tcp|udp)/', w.text):
+            self.bad('a /dev/ path must not hold an expansion')
         return w
 
-    def expansion(self, w, buf, quoted, var=None):
+    def expansion(self, w, buf, quoted, var=None, plain=False):
         if not ''.join(buf):
             w.first_dyn = True
         buf.append('\0')
         w.has_exp = True
         w.unq_exp = w.unq_exp or not quoted
+        w.plain_refs.append(plain)
         if var:
             w.vars.append(var)
 
@@ -286,17 +288,18 @@ class Parser:
         elif nxt == '{':
             self.i = j + 1
             match = NAME.match(s, self.i)
+            bare = re.compile(r'[A-Za-z_][A-Za-z0-9_]*}').match(s, self.i) is not None
             braced = BRACED.match(s, self.i)
             if not braced:
                 self.bad('only POSIX parameter expansions are allowed')
             elif braced[2] in (':=', '=', ':?', '?') and not self.ctx.var_ok(braced[1]):
                 self.bad(f'${{{braced[1]}{braced[2]}}} may only name a lowercase variable')
             self.read_braced(quoted)
-            self.expansion(w, buf, quoted, match[0] if match else None)
+            self.expansion(w, buf, quoted, match[0] if match else None, bare)
         elif nxt and (nxt.isalpha() or nxt == '_'):
             match = NAME.match(s, j)
             self.i = match.end()
-            self.expansion(w, buf, quoted, match[0])
+            self.expansion(w, buf, quoted, match[0], True)
         elif nxt and nxt in '0123456789@*#?$!-':
             self.i = j + 1
             self.expansion(w, buf, quoted)
@@ -634,29 +637,42 @@ def check(body, allowed, *, cost='light', limit=LOG_LIMIT, sidecar=False):
     return sorted(ctx.problems, key=lambda p: p[0])
 
 
-def lint(probe, allowed):
-    """Lints a probe.
+def lint(probe, allowed, sidecars=None):
+    """Lints a probe, and checks its sidecar against the listed hashes.
 
     Args:
         probe: A `probes.Probe`.
         allowed: Allowed command words.
+        sidecars: Listed sidecar hashes; None reads the shipped `probes/sidecars.sha256`.
 
     Returns:
-        One `line N: message` per problem; empty when the body is read-only.
+        One `line N: message` per body problem, then one `sidecar: message`; empty when the
+        probe is read-only.
     """
-    return [f'line {line}: {msg}' for line, msg in
-            check(probe.body, allowed, cost=probe.cost, limit=probe.limit,
-                  sidecar=probe.sidecar is not None)]
+    import probes  # pylint: disable=import-outside-toplevel
+    found = [f'line {line}: {msg}' for line, msg in
+             check(probe.body, allowed, cost=probe.cost, limit=probe.limit,
+                   sidecar=probe.sidecar is not None)]
+    if probe.sidecar is not None:
+        if sidecars is None:
+            sidecars = probes.read_sidecars(probes.DEFAULT_SIDECARS)
+        problem = probes.sidecar_error(probe.sidecar, sidecars)
+        if problem:
+            found.append(f'sidecar: {problem}')
+    return found
 
 
 def main(argv=None):
     """Command line entry point; returns the exit status."""
+    import argparse  # pylint: disable=import-outside-toplevel
     import probes  # pylint: disable=import-outside-toplevel
-    argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
-        print('usage: probelint.py FILE_OR_FOLDER')
-        return 2
-    target = Path(argv[0])
+    parser = argparse.ArgumentParser(prog='probelint.py')
+    parser.add_argument('target', metavar='FILE_OR_FOLDER')
+    parser.add_argument('--hashes', metavar='FILE',
+                        help='for tests only: read sidecar hashes from FILE instead of the '
+                             'shipped probes/sidecars.sha256')
+    args = parser.parse_args(argv)
+    target = Path(args.target)
     if target.is_dir():
         root, files = target, probes.probe_files(target)
     elif target.is_file():
@@ -669,10 +685,8 @@ def main(argv=None):
         allowed = probes.read_allowed(probes.DEFAULT_ALLOWED)
         if own.is_file():
             allowed |= probes.read_allowed(own)  # a folder's list adds to the shipped one
-        sidecars = probes.read_sidecars(probes.DEFAULT_SIDECARS)
-        if (root / 'sidecars.sha256').is_file():
-            sidecars.update(probes.read_sidecars(root / 'sidecars.sha256'))
-        probes.load_files(files, allowed, sidecars)
+        sidecars = probes.read_sidecars(args.hashes or probes.DEFAULT_SIDECARS)
+        probes.load_files(files, allowed, sidecars)  # a folder's own hashes never count
     except probes.ProbeError as exc:
         print('\n'.join(exc.errors))
         return 1
