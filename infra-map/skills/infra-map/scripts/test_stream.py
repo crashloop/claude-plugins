@@ -12,7 +12,7 @@ import mask
 import probelint
 import probes
 import stream
-from conftest import FAKEBIN, HERE, fake_env, new_sandbox, run_fake
+from conftest import FAKEBIN, HERE, check_fake_path, fake_env, new_sandbox, run_fake
 
 FIX = HERE / 'fixtures' / 'probes'
 ALLOWED = probes.read_allowed(probes.DEFAULT_ALLOWED) | probes.read_allowed(FIX / 'allowed.txt')
@@ -38,10 +38,15 @@ def make_probe(pid, body, *, lint=True, **fields):
     return probes.Probe(**values)
 
 
+def build(probe_list, **kwargs):
+    """A bootstrap for the fake target: its commands come first on PATH."""
+    return stream.build_bootstrap(probe_list, path_prefix=str(FAKEBIN), **kwargs)
+
+
 def collect(probe_list, *, shell='dash', exclude=(), blackout=(), max_streams=4, **fake):
     """Builds, runs and parses one bootstrap; returns (sections by key, streams, records)."""
-    boot = stream.build_bootstrap(probe_list, nonce=NONCE, exclude=list(exclude),
-                                  blackout=list(blackout), max_streams=max_streams)
+    boot = build(probe_list, nonce=NONCE, exclude=list(exclude), blackout=list(blackout),
+                 max_streams=max_streams)
     raw, _ = run_fake(boot, shell=shell, **fake)
     records = stream.records(raw)
     streams = stream.demux(records)
@@ -73,7 +78,7 @@ def test_all_fixture_probes_report(shell):
 
 @pytest.mark.parametrize('shell', SHELLS)
 def test_secret_is_masked_on_the_target_side(shell):
-    boot = stream.build_bootstrap([p for p in QUICK if p.id == 't.secret'], nonce=NONCE)
+    boot = build([p for p in QUICK if p.id == 't.secret'], nonce=NONCE)
     raw, _ = run_fake(boot, shell=shell)
     assert b'PLANTED_ONE_1x9' not in raw
     plain = b'\n'.join(stream.records(raw))
@@ -296,7 +301,7 @@ def test_sidecar_reaches_perl_through_fd_3(tmp_path, shell, priv):
 @pytest.mark.parametrize('shell', SHELLS)
 def test_nothing_is_written(shell, tmp_path):
     chosen = QUICK + _sidecar_probe(tmp_path)
-    boot = stream.build_bootstrap(chosen, nonce=NONCE, exclude=['/srv/x'])
+    boot = build(chosen, nonce=NONCE, exclude=['/srv/x'])
     for priv in ('root', 'sudo', 'none'):
         _, sandbox = run_fake(boot, shell=shell, priv=priv, containers=['c1', 'c2'],
                               no_shell=['c2'])
@@ -324,6 +329,30 @@ def test_bootstrap_passes_shell_syntax_check(shell, tmp_path):
         proc = subprocess.run([shell, '-n'], input=inner.encode(), capture_output=True,
                               timeout=60, check=False)
         assert (proc.returncode, proc.stderr) == (0, b''), (len(light), len(heavy))
+
+
+def _target_path(script, login_path):
+    """The PATH each `PATH=` line of a script sets, evaluated by dash from a login PATH."""
+    lines = [line.strip() for line in script.splitlines() if line.strip().startswith('PATH=')]
+    assert lines
+    found = set()
+    for line in lines:
+        proc = subprocess.run(['dash', '-c', line + '\nprintf %s "$PATH"'], capture_output=True,
+                              text=True, env={'PATH': login_path}, timeout=30, check=True)
+        found.add(proc.stdout)
+    return found
+
+
+def test_standard_folders_come_before_the_login_path():
+    login = '/home/u/bin:/usr/bin:/opt/x'
+    for script in (stream.build_bootstrap(QUICK, nonce=NONCE),
+                   stream._container_script(QUICK, [], [], NONCE)):
+        assert _target_path(script, login) == {f'{stream.SYSTEM_PATH}:{login}'}
+    boot = stream.build_bootstrap(QUICK, nonce=NONCE, path_prefix='/fake/bin')
+    assert _target_path(boot, login) == {f'/fake/bin:{stream.SYSTEM_PATH}:{login}'}
+    for bad in ('', 'rel/bin', '/a:b', "/a'b", '/a\nb', '/a b'):
+        with pytest.raises(ValueError):
+            stream.build_bootstrap(QUICK, nonce=NONCE, path_prefix=bad)
 
 
 @pytest.mark.parametrize('text', ['', 'a', "it's", "''", 'a<<b', '<<<', "x'<<'y", '\n\t $`"\\',
@@ -396,6 +425,7 @@ def test_filter_writes_whole_records(tmp_path):
 
 
 def _strace(boot, sandbox, shell, trace, extra=()):
+    check_fake_path(boot)
     out = sandbox / 'trace'
     env = fake_env(sandbox, priv='sudo', containers=['c1', 'c2'], no_shell=['c2'])
     proc = subprocess.run(['strace', '-f', '-qq', '-o', str(out), '-e', f'trace={trace}',
@@ -412,7 +442,7 @@ def _strace(boot, sandbox, shell, trace, extra=()):
 @pytest.mark.parametrize('shell', SHELLS)
 def test_strace_sees_no_write_but_to_stdout_stderr_and_dev_null(shell, tmp_path):
     chosen = DEEP + _sidecar_probe(tmp_path)
-    boot = stream.build_bootstrap(chosen, nonce=NONCE, exclude=['/srv/x'])
+    boot = build(chosen, nonce=NONCE, exclude=['/srv/x'])
     sandbox = new_sandbox()
     calls = ('openat,open,creat,mkdir,mkdirat,unlink,unlinkat,rename,renameat,renameat2,'
              'truncate,link,linkat,symlink,symlinkat')
@@ -456,7 +486,7 @@ def _argv(line):
 @pytest.mark.parametrize('shell', SHELLS)
 def test_salt_is_never_in_argv_or_output(shell, tmp_path):
     chosen = QUICK + _sidecar_probe(tmp_path)
-    boot = stream.build_bootstrap(chosen, nonce=NONCE)
+    boot = build(chosen, nonce=NONCE)
     sandbox = new_sandbox()
     raw, text = _strace(boot, sandbox, shell, 'execve', ('-v', '-s', '200000'))
     salts = set(re.findall(r'"IM_SALT=([0-9a-f]*)"', text))

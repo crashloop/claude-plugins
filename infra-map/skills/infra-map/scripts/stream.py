@@ -196,7 +196,23 @@ im_run() {
 }
 '''
 
-ENV_SETUP = f'''    PATH="$PATH:{SYSTEM_PATH}"
+PREFIX = re.compile(r'^/[A-Za-z0-9_./-]+\Z')
+
+
+def env_setup(path_prefix=None):
+    """The opening lines of both scripts: PATH, locale and umask.
+
+    The standard folders come before the login's own PATH, so a writable folder early in
+    that PATH cannot pick the `perl`, `timeout` or `head` that runs. `path_prefix` (tests
+    only, for the fake target) goes before them.
+
+    Raises:
+        ValueError: `path_prefix` is not one plain absolute folder.
+    """
+    if path_prefix is not None and not PREFIX.match(path_prefix):
+        raise ValueError('path_prefix: expected one absolute folder')
+    folders = SYSTEM_PATH if path_prefix is None else f'{path_prefix}:{SYSTEM_PATH}'
+    return f'''    PATH="{folders}:$PATH"
     LC_ALL=C
     export PATH LC_ALL
     umask 077'''
@@ -346,15 +362,16 @@ def _indent(lines, depth, empty=':'):
     return '\n'.join(' ' * depth + line for line in lines) if lines else ' ' * depth + empty
 
 
-def _container_script(light, heavy, exclude, nonce):
+def _container_script(light, heavy, exclude, nonce, path_prefix=None):
     cases = [f'{p.id}) {_run_call(p, exclude)} ;;' for p in heavy]
     return LIB + _fill(CMAIN, {
-        'env': ENV_SETUP, 'nonce': nonce,
+        'env': env_setup(path_prefix), 'nonce': nonce,
         'light': _indent([_run_call(p, exclude) for p in light], 12),
         'heavy': _indent(cases, 16, empty='')})
 
 
-def build_bootstrap(probes, *, nonce, exclude=(), blackout=(), max_streams=4):
+def build_bootstrap(probes, *, nonce, exclude=(), blackout=(), max_streams=4,
+                    path_prefix=None):
     """Builds the script for one host.
 
     Args:
@@ -363,13 +380,17 @@ def build_bootstrap(probes, *, nonce, exclude=(), blackout=(), max_streams=4):
         exclude: Normalised absolute paths no probe may read or walk.
         blackout: `HH:MM-HH:MM` ranges of the host clock in which heavy probes are skipped.
         max_streams: How many light streams run at once, the host stream included.
+        path_prefix: Tests only: a folder put before the standard folders on PATH, so the
+            fake target's commands win. The collector never sets it.
 
     Returns:
         The script text. It holds no `<<`, so no here-document.
 
     Raises:
-        ValueError: A bad nonce, exclude path, blackout range, probe field or stream count.
+        ValueError: A bad nonce, exclude path, blackout range, probe field, stream count or
+            path prefix.
     """
+    env = env_setup(path_prefix)
     if not isinstance(nonce, str) or not NONCE.match(nonce):
         raise ValueError('nonce: expected 16 hex digits')
     if not isinstance(max_streams, int) or isinstance(max_streams, bool) or max_streams < 1:
@@ -386,14 +407,15 @@ def build_bootstrap(probes, *, nonce, exclude=(), blackout=(), max_streams=4):
                   for p in on_host if p.cost == 'heavy']
     cont_heavy = [f'im_cheavy "$1" "$2" {p.id} {p.mask}' for p in inside if p.cost == 'heavy']
     cscript = _container_script([p for p in inside if p.cost == 'light'],
-                                [p for p in inside if p.cost == 'heavy'], exclude, nonce)
+                                [p for p in inside if p.cost == 'heavy'], exclude, nonce,
+                                path_prefix)
     funcs = '\n'.join([
         'im_black() {', _blackout_test(blackout), '}',
         'im_host_light() {', _indent(host_light, 4), '}',
         'im_host_heavy() {', _indent(host_heavy, 4), '}',
         'im_cont_heavy() {', _indent(cont_heavy, 4), '}'])
     main = _fill(MAIN, {
-        'env': ENV_SETUP, 'nonce': nonce, 'max_streams': str(max_streams),
+        'env': env, 'nonce': nonce, 'max_streams': str(max_streams),
         'salt_glob': '?' * 64, 'has_c': '1' if inside else '0',
         'mask': shq(mask.mask_source()), 'rules': shq(mask.rules_text()),
         'cscript': shq(cscript)})

@@ -29,6 +29,15 @@ def fake_env(sandbox, *, priv='root', containers=(), no_shell=(), docker=True):
             'FAKE_DOCKER': '1' if docker else '0'}
 
 
+def check_fake_path(bootstrap):
+    """Refuses a bootstrap not built with the fake folder first on PATH.
+
+    Without it the real `id`, `sudo` and `docker` of this workstation would run.
+    """
+    if f'PATH="{FAKEBIN}:' not in bootstrap:
+        raise AssertionError('build the bootstrap with path_prefix=str(FAKEBIN)')
+
+
 def new_sandbox():
     """An empty folder holding empty `home` and `tmp`, removed after the test."""
     sandbox = Path(tempfile.mkdtemp(prefix='im-fake-'))
@@ -54,6 +63,7 @@ def run_fake(bootstrap, *, shell='dash', priv='root', containers=(), no_shell=()
         (stdout bytes, sandbox folder). The sandbox holds the run's HOME (`home`, also the
         working folder) and TMPDIR (`tmp`); it is removed after the test.
     """
+    check_fake_path(bootstrap)
     sandbox = new_sandbox()
     env = fake_env(sandbox, priv=priv, containers=containers, no_shell=no_shell,
                    docker=docker)

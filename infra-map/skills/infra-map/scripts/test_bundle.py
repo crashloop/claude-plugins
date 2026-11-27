@@ -7,7 +7,7 @@ import pytest
 import bundle
 import stream
 from conftest import run_fake
-from test_stream import NONCE, QUICK, SHELLS, collect, marker
+from test_stream import NONCE, QUICK, SHELLS, build, collect, marker
 
 
 def _streams():
@@ -72,7 +72,7 @@ def test_bundle_round_trip_of_a_real_run(shell, tmp_path):
 
 @pytest.mark.parametrize('shell', SHELLS)
 def test_coverage_counts(shell):
-    boot = stream.build_bootstrap(QUICK, nonce=NONCE)
+    boot = build(QUICK, nonce=NONCE)
     raw, _ = run_fake(boot, shell=shell, priv='none', containers=['c1', 'c2'],
                       no_shell=['c2'])
     sections = bundle.parse_streams(stream.demux(stream.records(raw)), NONCE)
