@@ -8,6 +8,7 @@ import ssl
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -76,14 +77,16 @@ class FakeRun:
 def stubs(monkeypatch):
     """Replaces the TLS, HTTP and port probes; records (address, name) of each call."""
     seen = {'tls': [], 'http': [], 'ports': [], 'cert_names': [WWW], 'location': None,
-            'raise': {}}
+            'raise': {}, 'slow': set()}
 
     def tls(address, name, *, run, timeout=None):
         seen['tls'].append((address, name))
         return {'subject': f'CN={name}', 'names': list(seen['cert_names'])}
 
-    def web(address, name, scheme, timeout=None):
+    def web(address, name, scheme, timeout=None, until=None):
         seen['http'].append((address, name, scheme))
+        if address in seen['slow']:
+            time.sleep(3)
         if name in seen['raise']:
             raise seen['raise'][name]
         return {'status': 301 if seen['location'] else 200, 'location': seen['location']}
@@ -302,9 +305,10 @@ SLOW = 'slow.mine.test'
 class HangingRun(FakeRun):
     """A FakeRun whose dig hangs for the whole timeout on the names in `hang`."""
 
-    def __init__(self, answers, hang=(), delay=0.0):
+    def __init__(self, answers, hang=(), delay=0.0, hang_s=4):
         super().__init__(answers)
         self.hang, self.delay, self.lock = set(hang), delay, threading.Lock()
+        self.hang_s = hang_s
         self.active = self.most = 0
 
     def __call__(self, argv, **kwargs):
@@ -313,7 +317,7 @@ class HangingRun(FakeRun):
             self.most = max(self.most, self.active)
         try:
             if argv[0] == 'dig' and '-q' in argv and argv[argv.index('-q') + 1] in self.hang:
-                time.sleep(4)  # hangs past any timeout it was given
+                time.sleep(self.hang_s)  # by default, past any timeout it was given
                 raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
             time.sleep(self.delay)
             return super().__call__(argv, **kwargs)
@@ -327,12 +331,73 @@ def test_the_deadline_holds_and_finished_names_keep_their_results(stubs):
     target['hosts'][0]['names'].append(SLOW)
     start = time.monotonic()
     got = outside.probe_target(target, run=HangingRun(zone(), hang={SLOW}), deadline=1.5)
-    assert time.monotonic() - start < 2.5
+    assert time.monotonic() - start < 1.5 + outside.GRACE_S + 0.5
     assert 'timeout' not in got['names'][WWW]
     assert got['names'][WWW]['dns']['records']['A']['resolver']
     assert got['names'][WWW]['http']
     assert 'dns' in got['names'][SLOW]['timeout']
     json.dumps(got)  # outside.json is always written
+
+
+def test_a_cut_name_keeps_the_parts_of_its_finished_addresses(stubs):
+    answers = zone()
+    answers[(RESOLVER, WWW, 'A')] = [rec(WWW, 'A', '192.0.2.10'), rec(WWW, 'A', '192.0.2.11')]
+    stubs['slow'] = {'192.0.2.11'}
+    got = outside.probe_target(make_target(), run=FakeRun(answers), deadline=1.0)
+    entry = got['names'][WWW]
+    assert entry['timeout'] == ['tls', 'http', 'ports']
+    assert set(entry['http']['192.0.2.10']) == {'http', 'https'}
+    assert entry['tls']['192.0.2.10'] and entry['ports']['192.0.2.10']
+    assert '192.0.2.11' not in entry['http']
+
+
+def test_a_certificate_name_lookup_cut_short_reads_timeout(stubs):
+    stubs['cert_names'] = [WWW, 'cdn.other.test']
+    run = HangingRun(zone(), hang={'cdn.other.test'}, hang_s=0.05)
+    got = outside.probe_target(make_target(), run=run)
+    assert unprobed(got)['cdn.other.test'] == 'timeout'
+
+
+TRICKLE = r'''
+import json, socket, subprocess, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+import outside
+srv = socket.create_server(('127.0.0.1', 0))
+def drip(conn):
+    conn.recv(4096)
+    try:
+        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n')
+        while True:  # one byte at a time, well inside any per-read timeout
+            conn.sendall(b'x')
+            time.sleep(0.2)
+    except OSError:
+        pass
+def serve():
+    while True:
+        threading.Thread(target=drip, args=(srv.accept()[0],), daemon=True).start()
+threading.Thread(target=serve, daemon=True).start()
+outside.HTTP_PORTS = {'http': srv.getsockname()[1]}
+def run(argv, **kwargs):
+    out = b''
+    if argv[0] == 'dig' and argv[-1] == 'A' and 'www.mine.test' in argv:
+        out = b'www.mine.test. 60 IN A 127.0.0.1\n'
+    return subprocess.CompletedProcess(argv, 0, out, b'')
+target = {'schema': 1, 'id': 'demo', 'outside': {'ports': []},
+          'hosts': [{'id': 'web', 'names': ['www.mine.test'], 'addresses': ['192.0.2.10']}]}
+start = time.monotonic()
+got = outside.probe_target(target, run=run, deadline=2.0)
+print(json.dumps([time.monotonic() - start, got['names']['www.mine.test']]))
+'''
+
+
+def test_a_trickling_server_cannot_hold_the_run_or_the_process():
+    here = str(Path(outside.__file__).parent)
+    proc = subprocess.run(['python3', '-I', '-c', TRICKLE, here],
+                          capture_output=True, timeout=20, check=False)
+    assert proc.returncode == 0, proc.stderr.decode(errors='replace')[-500:]
+    took, entry = json.loads(proc.stdout)
+    assert took < 3.0
+    assert entry['http']['127.0.0.1']['http'] == {'error': 'Timeout'}
 
 
 def test_names_are_probed_in_parallel_with_a_small_pool(stubs):

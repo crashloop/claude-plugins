@@ -11,10 +11,10 @@ import ipaddress
 import re
 import socket
 import ssl
+import queue
 import subprocess
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.parse import urlsplit  # parsing a Location only; no request goes through urllib
 
 RECORD_TYPES = ('A', 'AAAA', 'CNAME', 'MX', 'NS', 'TXT', 'CAA')
@@ -29,7 +29,10 @@ OPENSSL_TIMEOUT = 20
 TOOL_TIMEOUT = 10
 DEADLINE_S = 90  # the whole run; parts still open then read `Timeout`
 MAX_WORKERS = 8  # names probed at once
+GRACE_S = 1.0  # after the deadline, for calls cut there to report
+HTTP_WALL_S = 60  # one GET, start to end, however the peer trickles
 PARTS = ('dns', 'tls', 'http', 'ports')
+TIMEOUTS = {'Timeout', 'TimeoutExpired'}  # error classes that mean a call ran out of time
 MAX_BODY = 10 * 1024 * 1024
 TITLE_MAX = 200
 _TITLE = re.compile(rb'<title[^>]*>(.*?)</title', re.I | re.S)
@@ -224,8 +227,11 @@ class _Prober:
             return {'error': f'DigExit{proc.returncode}'}
         return _answers(proc.stdout)
 
-    def resolve(self, name):
-        """The A then AAAA addresses of a name, from the public resolver."""
+    def resolve(self, name, errors=None):
+        """The A then AAAA addresses of a name, from the public resolver.
+
+        `errors`, when given, receives the error class of each query that failed.
+        """
         out, name = [], valid_name(name)
         if name is None:
             return out
@@ -233,6 +239,8 @@ class _Prober:
             got = self.dig(self.resolver, name, rtype)
             if isinstance(got, list):
                 out += [d for _, t, d in map(_split, got) if t == rtype and _ip(d)]
+            elif errors is not None:
+                errors.append(got.get('error'))
         return out
 
     def zone(self, name):
@@ -300,10 +308,14 @@ class _Prober:
         resolved address of a `listed` or `domain` name, and only to the listed addresses
         of an `address` name. Each address left out is in `skipped`, reason `not listed`.
         """
-        done = self.partial.setdefault(name, {})
+        done = self.partial.setdefault(name, {'complete': set()})
         dns = done['dns'] = _guard(self.dns, name)
+        done['complete'] = {'dns'}
         tls, web, ports, skipped = {}, {}, {}, []
         for address in _addresses(dns):
+            # Copies after each address: a name cut at the deadline keeps what it finished.
+            done.update(tls=dict(tls), http=dict(web), ports=dict(ports),
+                        skipped=list(skipped))
             mine = _ip(address) in self.listed
             parts = [] if mine or rule != 'address' else ['tls', 'http']
             if not parts:
@@ -311,7 +323,8 @@ class _Prober:
                     tls[address] = _guard(self._timed, tls_info, OPENSSL_TIMEOUT, address,
                                           name, run=self.run)
                 web[address] = {scheme: _guard(self._timed, http_info, HTTP_TIMEOUT, address,
-                                               name, scheme) for scheme in HTTP_PORTS}
+                                               name, scheme, until=self.deadline)
+                                for scheme in HTTP_PORTS}
                 for result in web[address].values():
                     self._see_location(result)
             if mine:  # an address shared by names: once, its ports one after another
@@ -322,7 +335,7 @@ class _Prober:
                 parts.append('ports')
             if parts:
                 skipped.append({'address': address, 'parts': parts, 'reason': 'not listed'})
-        done.update(tls=tls, http=web, ports=ports, skipped=skipped)
+        done.update(tls=tls, http=web, ports=ports, skipped=skipped, complete=set(PARTS))
         return {'dns': dns, 'tls': tls, 'http': web, 'ports': ports, 'skipped': skipped}
 
     def _timed(self, part, cap, *args, **kwargs):
@@ -332,8 +345,9 @@ class _Prober:
     def unfinished(self, name):
         """A name the deadline cut: its finished parts, and the others under `timeout`."""
         done = dict(self.partial.get(name, {}))
+        complete = done.pop('complete', set())
         entry = {'dns': {}, 'tls': {}, 'http': {}, 'ports': {}, 'skipped': [], **done}
-        entry['timeout'] = [p for p in PARTS if p not in done]
+        entry['timeout'] = [p for p in PARTS if p not in complete]
         return entry
 
     def _see_location(self, result):
@@ -379,12 +393,20 @@ def probe_target(target, *, run=subprocess.run, now=None, deadline=DEADLINE_S):
     clock = now or time.monotonic
     start = clock()
     prober = _Prober(target, run, deadline=time.monotonic() + deadline)
-    order, futures, names = [], {}, {}
-    pool = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+    order, names, tasks, results = [], {}, queue.Queue(), queue.Queue()
+
+    def work():
+        while (item := tasks.get()) is not None:
+            if time.monotonic() < prober.deadline:  # a name queued past it is never begun
+                results.put((item[0], _guard(prober.probe_name, *item)))
+
+    # Daemon workers: a call still open after the deadline cannot hold the process at exit.
+    for _ in range(MAX_WORKERS):
+        threading.Thread(target=work, daemon=True).start()
 
     def submit(name, rule):
         order.append(name)
-        futures[pool.submit(_guard, prober.probe_name, name, rule)] = name
+        tasks.put((name, rule))
 
     for name in (n for h in target.get('hosts', []) for n in h.get('names', [])):
         if valid_name(name) is None:
@@ -392,20 +414,20 @@ def probe_target(target, *, run=subprocess.run, now=None, deadline=DEADLINE_S):
         elif valid_name(name) not in order:
             submit(valid_name(name), 'listed')
     try:
-        while futures:
-            rest = prober.deadline - time.monotonic()
-            if rest <= 0:
+        while len(names) < len(order):
+            try:  # calls cut at the deadline get GRACE_S to report
+                name, result = results.get(
+                    timeout=max(0.0, prober.deadline + GRACE_S - time.monotonic()))
+            except queue.Empty:
                 break
-            finished, _ = wait(futures, timeout=rest, return_when=FIRST_COMPLETED)
-            for future in finished:
-                name = futures.pop(future)
-                names[name] = future.result()
-                _queue_cert_names(names[name], target, prober, order, submit)
-        for name in futures.values():
-            names[name] = prober.unfinished(name)
+            names[name] = result
+            _queue_cert_names(result, target, prober, order, submit)
+        for name in order:
+            if name not in names:
+                names[name] = prober.unfinished(name)
     finally:
-        # Open calls end by the deadline on their own timeouts; nothing waits for them.
-        pool.shutdown(wait=False, cancel_futures=True)
+        for _ in range(MAX_WORKERS):
+            tasks.put(None)
     not_probed = [{'name': n, 'reason': r} for n, r in sorted(prober.seen.items())
                   if n not in names]
     return {'tools': prober.tools, 'names': {n: names[n] for n in order},
@@ -413,16 +435,22 @@ def probe_target(target, *, run=subprocess.run, now=None, deadline=DEADLINE_S):
 
 
 def _queue_cert_names(result, target, prober, order, submit):
-    """Submits the allowed certificate names of a finished name not seen before."""
+    """Submits the allowed certificate names of a finished name not seen before.
+
+    A name whose lookup timed out is noted as `timeout`, not as `not allowed`.
+    """
     for tls in result.get('tls', {}).values():
         for cert in tls.get('names', []) if isinstance(tls, dict) else []:
             good = valid_name(cert)
             if good is None:
                 prober.see(cert)
             elif good not in order:
-                got = _guard(_rule, good, target, prober.resolve)
+                errors = []
+                got = _guard(_rule, good, target, lambda n: prober.resolve(n, errors))
                 if isinstance(got, str):
                     submit(good, got)
+                elif any(e in TIMEOUTS for e in errors):
+                    prober.see(good, 'timeout')
                 else:
                     prober.see(good, 'not allowed')
 
@@ -514,7 +542,7 @@ def _cookie(header):
             'httponly': 'httponly' in attrs, 'samesite': attrs.get('samesite')}
 
 
-def http_info(address, name, scheme, *, port=None, timeout=HTTP_TIMEOUT):
+def http_info(address, name, scheme, *, port=None, timeout=HTTP_TIMEOUT, until=None):
     """One GET of `/` for a name at an address.
 
     Args:
@@ -523,6 +551,9 @@ def http_info(address, name, scheme, *, port=None, timeout=HTTP_TIMEOUT):
         scheme: `http` or `https`.
         port: The port; None takes the scheme's.
         timeout: Seconds for the connect and for each read.
+        until: A `time.monotonic()` value the whole call must end by; the call also ends
+            `HTTP_WALL_S` after it starts. At either, the socket is shut and the result is
+            `{error: Timeout}`.
 
     Returns:
         `{status, location, location_error, server, title, body_bytes, body_sha256,
@@ -534,6 +565,14 @@ def http_info(address, name, scheme, *, port=None, timeout=HTTP_TIMEOUT):
     port = port or HTTP_PORTS[scheme]
     conn = (_SNIConnection(address, port, name, timeout) if scheme == 'https'
             else http.client.HTTPConnection(address, port, timeout=timeout))
+    # The timeout is per socket operation, so a peer that trickles bytes would outlast it:
+    # a timer shuts the socket at the wall end, and the blocked read fails at once.
+    end = time.monotonic() + HTTP_WALL_S
+    end = end if until is None else min(end, until)
+    cut = threading.Event()
+    timer = threading.Timer(max(0.0, end - time.monotonic()), _shut, (conn, cut))
+    timer.daemon = True
+    timer.start()
     try:
         conn.request('GET', '/', headers={'Host': name, 'User-Agent': USER_AGENT,
                                           'Accept': '*/*', 'Connection': 'close'})
@@ -541,9 +580,12 @@ def http_info(address, name, scheme, *, port=None, timeout=HTTP_TIMEOUT):
         body = resp.read(MAX_BODY)
         capped = len(body) == MAX_BODY and bool(resp.read(1))
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        return {'error': type(exc).__name__}
+        return {'error': 'Timeout' if cut.is_set() else type(exc).__name__}
     finally:
+        timer.cancel()
         conn.close()
+    if cut.is_set():  # the read ended at the shut socket, so the body is incomplete
+        return {'error': 'Timeout'}
     title = _TITLE.search(body)
     try:
         location, location_error = _location(resp.getheader('Location')), None
@@ -556,6 +598,17 @@ def http_info(address, name, scheme, *, port=None, timeout=HTTP_TIMEOUT):
             'body_bytes': len(body), 'body_sha256': hashlib.sha256(body).hexdigest(),
             'body_capped': capped, 'hsts': resp.getheader('Strict-Transport-Security'),
             'cookies': [_cookie(c) for c in resp.headers.get_all('Set-Cookie') or []]}
+
+
+def _shut(conn, cut):
+    """Ends an HTTP call at its wall end: marks it cut and shuts its socket both ways."""
+    cut.set()
+    sock = conn.sock
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def port_state(address, port, timeout=CONNECT_TIMEOUT):
