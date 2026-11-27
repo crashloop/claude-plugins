@@ -279,7 +279,7 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
     Args:
         target_dir: The folder holding `target.json`; the run goes to `runs/<stamp>`.
         profile: `quick` or `deep`; None takes the target file's, else `quick`.
-        only: One probe id to run alone.
+        only: One probe id to run alone; it skips the outside probes.
         host: One host id to collect alone.
         outside: Run the outside probes (`net/outside.json`) over the names of every host,
             or of the one named by `host`.
@@ -320,6 +320,8 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
             'supplied': supplied, 'quarantined': True, 'quarantine_reason': 'pending'}
     # Refused by read_run until a clean scan removes it, so a crash leaves it refused too.
     _write_private(run / 'QUARANTINED', 'pending: the second check has not passed\n')
+    # `only` runs that one probe and nothing else: no public name is contacted.
+    outside = outside and only is None
     outside_doc = (doc if host is None else {**doc, 'hosts': hosts}) if outside else None
     try:
         return _run(run, meta, doc, hosts, chosen, transport or default_transport,
@@ -402,9 +404,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog='collect.py')
     parser.add_argument('target_dir')
     parser.add_argument('--profile', choices=('quick', 'deep'))
-    parser.add_argument('--only')
+    parser.add_argument('--only', metavar='ID',
+                        help='run this one probe alone; skips the outside probes')
     parser.add_argument('--host')
-    parser.add_argument('--no-outside', action='store_true')
+    parser.add_argument('--no-outside', action='store_true',
+                        help='skip the outside probes (DNS, TLS, HTTP, ports of public names)')
     parser.add_argument('--dry-run', action='store_true')
     try:
         args = parser.parse_args(argv)

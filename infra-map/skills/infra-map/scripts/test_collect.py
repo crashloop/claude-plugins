@@ -526,6 +526,17 @@ def test_collect_writes_outside_json(tmp_path, outside_calls, capsys):
     assert not (run_dir(folders[2]) / 'net' / 'outside.json').exists()
 
 
+def test_only_skips_the_outside_probes(tmp_path, outside_calls, capsys):
+    target = make_target(tmp_path, hosts=[{'id': 'web', 'ssh': 'web-alias',
+                                           'names': ['www.demo.test']}])
+    assert collect.collect(target, only='t.ok', transport=fake()) == 0
+    assert outside_calls['docs'] == []
+    assert not (run_dir(target) / 'net' / 'outside.json').exists()
+    assert 'outside:' not in capsys.readouterr().out
+    assert collect.main(['--help']) == 0
+    assert 'skips the outside probes' in ' '.join(capsys.readouterr().out.split())
+
+
 def test_outside_json_passes_the_second_check(tmp_path, outside_calls, capsys):
     outside_calls['reply'] = {**OUTSIDE, 'names': {'www.demo.test': {'dns': {'records': {
         'TXT': {'resolver': [f'www.demo.test TXT "password={LEAK}"'], 'nameserver': [],
