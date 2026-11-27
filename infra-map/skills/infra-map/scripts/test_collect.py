@@ -29,7 +29,8 @@ HOST_KEYS = {'id', 'reachable', 'elapsed_s', 'privilege', 'gzip'}
 LEAK = 'PLANTED_LEAK_77'
 OUTSIDE = {'tools': {'dig': True, 'openssl': True},
            'names': {'www.demo.test': {'dns': {}, 'tls': {}, 'http': {}, 'ports': {}}},
-           'not_probed': ['cdn.supplier.test'], 'elapsed_s': 0.1}
+           'not_probed': [{'name': 'cdn.supplier.test', 'reason': 'not allowed'}],
+           'elapsed_s': 0.1}
 
 
 @pytest.fixture(autouse=True)
@@ -535,6 +536,18 @@ def test_only_skips_the_outside_probes(tmp_path, outside_calls, capsys):
     assert 'outside:' not in capsys.readouterr().out
     assert collect.main(['--help']) == 0
     assert 'skips the outside probes' in ' '.join(capsys.readouterr().out.split())
+
+
+def test_a_failing_outside_probe_does_not_quarantine(tmp_path, monkeypatch):
+    def broken(doc, **kwargs):
+        raise ValueError('Port could not be cast to integer value')
+    monkeypatch.setattr(outside, 'probe_target', broken)
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake()) == 0
+    run = run_dir(target)
+    assert not (run / 'QUARANTINED').exists()
+    assert load(run / 'net' / 'outside.json')['error'] == 'ValueError'
+    assert sorted(bundle.read_run(run)) == ['web']
 
 
 def test_outside_json_passes_the_second_check(tmp_path, outside_calls, capsys):

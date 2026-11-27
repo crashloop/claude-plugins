@@ -350,7 +350,11 @@ def _outside(run, doc):
     Returns:
         (`outside`, hit) pairs; a hit names the file's line, never a value.
     """
-    result = outside_probes.probe_target(doc)
+    try:
+        result = outside_probes.probe_target(doc)
+    except Exception as exc:  # noqa: BLE001 (the outside probes must not fail the host run)
+        result = {'error': type(exc).__name__, 'tools': {}, 'names': {}, 'not_probed': [],
+                  'elapsed_s': None}
     text = json.dumps(result, indent=2) + '\n'
     _write_private(run / 'net' / 'outside.json', text)
     print(f'outside: {len(result["names"])} names probed, '

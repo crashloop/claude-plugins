@@ -33,6 +33,26 @@ _X509_ARGS = ('-noout', '-subject', '-issuer', '-startdate', '-enddate', '-finge
               '-sha256', '-ext', 'subjectAltName')
 
 
+_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
+SHOWN_MAX = 100  # an invalid name is kept in not_probed cut to this length
+
+
+def valid_name(name):
+    """A host name lower-cased, its trailing dot dropped, or None when it is not one.
+
+    Valid: ASCII letter-digit-hyphen labels of 1 to 63 characters, no label starting or
+    ending with `-`, at most 253 characters (punycode `xn--` labels pass). Anything else,
+    such as `@x`, `-f/x`, `+tcp`, `*.x`, spaces or control characters, is refused.
+    """
+    if not isinstance(name, str) or not name.isascii():
+        return None
+    name = name.lower()
+    name = name[:-1] if name.endswith('.') else name
+    if not name or len(name) > 253:
+        return None
+    return name if all(_LABEL.match(label) for label in name.split('.')) else None
+
+
 def _norm(name):
     return name.strip().lower().rstrip('.')
 
@@ -44,6 +64,23 @@ def _ip(value):
         return None
 
 
+def _listed_addresses(target):
+    return {_ip(a) for h in target.get('hosts', []) for a in h.get('addresses', [])} - {None}
+
+
+def _rule(name, target, resolve):
+    """Why a valid name is the target's own: `listed`, `domain`, `address`; else None."""
+    if name in {valid_name(n) for h in target.get('hosts', []) for n in h.get('names', [])}:
+        return 'listed'
+    domains = {valid_name(d) for d in target.get('domains', [])} - {None}
+    if any(name == d or name.endswith('.' + d) for d in domains):
+        return 'domain'
+    listed = _listed_addresses(target)
+    if listed and any(_ip(a) in listed for a in resolve(name)):
+        return 'address'
+    return None
+
+
 def allowed(name, target, resolve):
     """Whether a name is the target's own, and so may be probed.
 
@@ -53,19 +90,19 @@ def allowed(name, target, resolve):
         resolve: `resolve(name) -> [address]`, through the public resolver only.
 
     Returns:
-        True when the name is listed under a host, is one of `domains` or under one, or
-        resolves to an address listed under a host. A wildcard name is never allowed.
+        True when the name is a valid host name (see `valid_name`) and is listed under a
+        host, is one of `domains` or under one, or resolves to an address listed under a host.
     """
-    name = _norm(name)
-    if not name or '*' in name:
-        return False
-    hosts = target.get('hosts', [])
-    if name in {_norm(n) for h in hosts for n in h.get('names', [])}:
-        return True
-    if any(name == d or name.endswith('.' + d) for d in map(_norm, target.get('domains', []))):
-        return True
-    listed = {_ip(a) for h in hosts for a in h.get('addresses', [])} - {None}
-    return bool(listed) and any(_ip(a) in listed for a in resolve(name))
+    name = valid_name(name)
+    return name is not None and _rule(name, target, resolve) is not None
+
+
+def _guard(part, *args, **kwargs):
+    """Runs one probe part; any error becomes `{error: class}` so the run goes on."""
+    try:
+        return part(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 (one part's failure must not end the run)
+        return {'error': type(exc).__name__}
 
 
 def _answers(stdout):
@@ -99,9 +136,19 @@ class _Prober:
         self.run = run
         self.resolver = out.get('resolver', DEFAULT_RESOLVER)
         self.ports = list(out.get('ports', DEFAULT_PORTS))
+        self.listed = _listed_addresses(doc)
+        self.domains = {valid_name(d) for d in doc.get('domains', [])} - {None}
         self.tools = {'dig': self._has(['dig', '-v']),
                       'openssl': self._has(['openssl', 'version'])}
-        self.cache, self.zones, self.port_states, self.seen = {}, {}, {}, set()
+        self.cache, self.zones, self.port_states, self.seen = {}, {}, {}, {}
+
+    def see(self, name, reason='not a probe target'):
+        """Notes a name that is not probed; an invalid one is kept cut, with reason `invalid`."""
+        good = valid_name(name)
+        if good is None:
+            self.seen.setdefault(str(name)[:SHOWN_MAX], 'invalid')
+        else:
+            self.seen.setdefault(good, reason)
 
     def _has(self, argv):
         try:
@@ -121,7 +168,11 @@ class _Prober:
     def _dig(self, server, name, rtype):
         if not self.tools['dig']:
             return {'error': 'FileNotFoundError'}
-        argv = ['dig', '+noall', '+answer', '+time=5', '+tries=1', f'@{server}', name, rtype]
+        if _ip(server) is None or valid_name(name) != name or rtype not in RECORD_TYPES:
+            return {'error': 'InvalidQuery'}
+        # `-q` and `-t` keep the name from ever parsing as an option or a server.
+        argv = ['dig', '+noall', '+answer', '+time=5', '+tries=1', f'@{server}', '-q', name,
+                '-t', rtype]
         try:
             proc = self.run(argv, capture_output=True, timeout=DIG_TIMEOUT, check=False,
                             stdin=subprocess.DEVNULL)
@@ -136,21 +187,28 @@ class _Prober:
 
     def resolve(self, name):
         """The A then AAAA addresses of a name, from the public resolver."""
-        out = []
+        out, name = [], valid_name(name)
+        if name is None:
+            return out
         for rtype in ('A', 'AAAA'):
-            got = self.dig(self.resolver, _norm(name), rtype)
+            got = self.dig(self.resolver, name, rtype)
             if isinstance(got, list):
                 out += [d for _, t, d in map(_split, got) if t == rtype and _ip(d)]
         return out
 
     def zone(self, name):
-        """`{name, server, address}` of the closest enclosing zone, or None."""
+        """`{name, server, address}` of the closest enclosing zone, or None.
+
+        The walk stops at the `domains` entry holding the name, so no parent registry zone
+        is asked; a name under no entry walks up to its last two labels.
+        """
         labels = name.split('.')
+        floor = next((d for d in self.domains if name == d or name.endswith('.' + d)), None)
         for i in range(len(labels) - 1):
             zone = '.'.join(labels[i:])
             if zone not in self.zones:
                 self.zones[zone] = self._zone(zone)
-            if self.zones[zone] is not None:
+            if self.zones[zone] is not None or zone == floor:
                 return self.zones[zone]
         return None
 
@@ -158,8 +216,10 @@ class _Prober:
         got = self.dig(self.resolver, zone, 'NS')
         if not isinstance(got, list):
             return None
-        servers = sorted(_norm(d) for o, t, d in map(_split, got) if o == zone and t == 'NS')
-        self.seen.update(servers)
+        found = [d for o, t, d in map(_split, got) if o == zone and t == 'NS']
+        for data in found:
+            self.see(data)
+        servers = sorted({valid_name(d) for d in found} - {None})
         for server in servers:
             addresses = self.resolve(server)
             if addresses:
@@ -184,32 +244,53 @@ class _Prober:
                               'agree': _agree(name, mine, theirs)}
             for answers in (mine, theirs):
                 self._see(answers)
+        # dig went missing mid-name: its partial answers are dropped, as for a missing dig.
         return {'zone': zone, 'records': records} if self.tools['dig'] else {}
 
     def _see(self, answers):
         for _, rtype, data in map(_split, answers if isinstance(answers, list) else []):
             if rtype in ('CNAME', 'NS'):
-                self.seen.add(_norm(data))
+                self.see(data)
             elif rtype == 'MX' and len(data.split()) == 2:
-                self.seen.add(_norm(data.split()[1]))
+                self.see(data.split()[1])
 
-    def probe_name(self, name):
-        """`{dns, tls, http, ports}` of one allowed name."""
-        dns = self.dns(name)
-        tls, web, ports = {}, {}, {}
+    def probe_name(self, name, rule):
+        """`{dns, tls, http, ports, skipped}` of one allowed name; each part fails alone.
+
+        Ports are probed only at addresses listed under a host. TLS and HTTP go to every
+        resolved address of a `listed` or `domain` name, and only to the listed addresses
+        of an `address` name. Each address left out is in `skipped`, reason `not listed`.
+        """
+        dns = _guard(self.dns, name)
+        tls, web, ports, skipped = {}, {}, {}, []
         for address in _addresses(dns):
-            if self.tools['openssl']:
-                tls[address] = tls_info(address, name, run=self.run)
-            web[address] = {scheme: http_info(address, name, scheme) for scheme in HTTP_PORTS}
-            for result in web[address].values():
-                host = urlsplit(result.get('location') or '').hostname
-                if host:
-                    self.seen.add(_norm(host))
-            if address not in self.port_states:  # an address shared by names is probed once
-                self.port_states[address] = {str(p): port_state(address, p)
-                                             for p in self.ports}
-            ports[address] = self.port_states[address]
-        return {'dns': dns, 'tls': tls, 'http': web, 'ports': ports}
+            mine = _ip(address) in self.listed
+            parts = [] if mine or rule != 'address' else ['tls', 'http']
+            if not parts:
+                if self.tools['openssl']:
+                    tls[address] = _guard(tls_info, address, name, run=self.run)
+                web[address] = {scheme: _guard(http_info, address, name, scheme)
+                                for scheme in HTTP_PORTS}
+                for result in web[address].values():
+                    self._see_location(result)
+            if mine:
+                if address not in self.port_states:  # an address shared by names: once
+                    self.port_states[address] = {str(p): _guard(port_state, address, p)
+                                                 for p in self.ports}
+                ports[address] = self.port_states[address]
+            else:
+                parts.append('ports')
+            if parts:
+                skipped.append({'address': address, 'parts': parts, 'reason': 'not listed'})
+        return {'dns': dns, 'tls': tls, 'http': web, 'ports': ports, 'skipped': skipped}
+
+    def _see_location(self, result):
+        try:
+            host = urlsplit(result.get('location') or '').hostname
+        except ValueError:
+            return
+        if host:
+            self.see(host)
 
 
 def _addresses(dns):
@@ -227,8 +308,10 @@ def probe_target(target, *, run=subprocess.run, now=None):
     """Probes every name of the target from outside.
 
     Names probed: every `hosts[].names` entry, then certificate names that pass `allowed`.
-    Every other name seen (CNAME, MX and NS targets, redirect hosts, foreign certificate
-    names) goes to `not_probed` and is never contacted.
+    Every other name seen goes to `not_probed` and is never contacted, with a reason:
+    `invalid` (not a host name, see `valid_name`), `not allowed` (a foreign certificate
+    name) or `not a probe target` (CNAME, MX and NS targets, redirect hosts). One name's
+    failure is recorded as `{error: class}` and the others are still probed.
 
     Args:
         target: The parsed target file.
@@ -236,28 +319,36 @@ def probe_target(target, *, run=subprocess.run, now=None):
         now: A clock in seconds for `elapsed_s`; None uses `time.monotonic`.
 
     Returns:
-        `{tools: {dig, openssl}, names: {name: {dns, tls, http, ports}}, not_probed: [name],
-        elapsed_s}`.
+        `{tools: {dig, openssl}, names: {name: {dns, tls, http, ports, skipped}},
+        not_probed: [{name, reason}], elapsed_s}`.
     """
     clock = now or time.monotonic
     start = clock()
     prober = _Prober(target, run)
-    queue = list(dict.fromkeys(_norm(n) for h in target.get('hosts', [])
-                               for n in h.get('names', [])))
+    queue = []
+    for name in (n for h in target.get('hosts', []) for n in h.get('names', [])):
+        if valid_name(name) is None:
+            prober.see(name)
+        elif (valid_name(name), 'listed') not in queue:
+            queue.append((valid_name(name), 'listed'))
     names = {}
     while queue:
-        name = queue.pop(0)
-        names[name] = prober.probe_name(name)
-        for tls in names[name]['tls'].values():
-            for cert in tls.get('names', []):
-                if cert in names or cert in queue:
-                    continue
-                if allowed(cert, target, prober.resolve):
-                    queue.append(cert)
-                else:
-                    prober.seen.add(cert)
-    return {'tools': prober.tools, 'names': names,
-            'not_probed': sorted(prober.seen - set(names)),
+        name, rule = queue.pop(0)
+        names[name] = _guard(prober.probe_name, name, rule)
+        for tls in names[name].get('tls', {}).values():
+            for cert in tls.get('names', []) if isinstance(tls, dict) else []:
+                good = valid_name(cert)
+                if good is None:
+                    prober.see(cert)
+                elif good not in names and all(good != n for n, _ in queue):
+                    got = _guard(_rule, good, target, prober.resolve)
+                    if isinstance(got, str):
+                        queue.append((good, got))
+                    else:
+                        prober.see(good, 'not allowed')
+    not_probed = [{'name': n, 'reason': r} for n, r in sorted(prober.seen.items())
+                  if n not in names]
+    return {'tools': prober.tools, 'names': names, 'not_probed': not_probed,
             'elapsed_s': round(clock() - start, 1)}
 
 
@@ -295,6 +386,8 @@ def tls_info(address, name, *, port=443, run=subprocess.run):
         `{subject, issuer, not_before, not_after, names, sha256}`, or `{error}` naming the
         error class.
     """
+    if _ip(address) is None or valid_name(name) != name:
+        return {'error': 'InvalidName'}
     peer = f'[{address}]:{port}' if ':' in address else f'{address}:{port}'
     try:
         hello = run(['openssl', 's_client', '-connect', peer, '-servername', name],
@@ -356,10 +449,12 @@ def http_info(address, name, scheme, *, port=None, timeout=HTTP_TIMEOUT):
         timeout: Seconds for the connect and for each read.
 
     Returns:
-        `{status, location, server, title, body_bytes, body_sha256, body_capped, hsts,
-        cookies: [{name, secure, httponly, samesite}]}`, or `{error}` naming the error
-        class. No cookie value and no body is kept.
+        `{status, location, location_error, server, title, body_bytes, body_sha256,
+        body_capped, hsts, cookies: [{name, secure, httponly, samesite}]}`, or `{error}`
+        naming the error class. No cookie value and no body is kept.
     """
+    if _ip(address) is None or valid_name(name) != name:
+        return {'error': 'InvalidName'}
     port = port or HTTP_PORTS[scheme]
     conn = (_SNIConnection(address, port, name, timeout) if scheme == 'https'
             else http.client.HTTPConnection(address, port, timeout=timeout))
@@ -369,12 +464,16 @@ def http_info(address, name, scheme, *, port=None, timeout=HTTP_TIMEOUT):
         resp = conn.getresponse()
         body = resp.read(MAX_BODY)
         capped = len(body) == MAX_BODY and bool(resp.read(1))
-    except (OSError, http.client.HTTPException) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         return {'error': type(exc).__name__}
     finally:
         conn.close()
     title = _TITLE.search(body)
-    return {'status': resp.status, 'location': _location(resp.getheader('Location')),
+    try:
+        location, location_error = _location(resp.getheader('Location')), None
+    except ValueError as exc:  # a bad port or bracket: the rest of the answer is kept
+        location, location_error = None, type(exc).__name__
+    return {'status': resp.status, 'location': location, 'location_error': location_error,
             'server': resp.getheader('Server'),
             'title': ' '.join(title[1].decode('utf-8', 'replace').split())[:TITLE_MAX]
             if title else None,

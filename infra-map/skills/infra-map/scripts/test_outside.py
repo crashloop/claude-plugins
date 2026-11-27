@@ -21,8 +21,13 @@ WWW = 'www.mine.test'
 
 
 def make_target(**extra):
-    return {'schema': 1, 'id': 'demo', 'hosts': [{'id': 'web', 'names': [WWW]}],
+    return {'schema': 1, 'id': 'demo',
+            'hosts': [{'id': 'web', 'names': [WWW], 'addresses': ['192.0.2.10']}],
             'domains': ['mine.test'], **extra}
+
+
+def unprobed(got):
+    return {item['name']: item['reason'] for item in got['not_probed']}
 
 
 def rec(owner, rtype, data, ttl=300):
@@ -58,7 +63,8 @@ class FakeRun:
         if argv[0] != 'dig' or argv[1:] == ['-v']:
             return subprocess.CompletedProcess(argv, 0, b'', b'version')
         server = next(a[1:] for a in argv if a.startswith('@'))
-        lines = self.answers.get((server, argv[-2], argv[-1]), [])
+        name, rtype = argv[-3 if '-q' in argv else -2], argv[-1]  # -q form checked below
+        lines = self.answers.get((server, name, rtype), [])
         return subprocess.CompletedProcess(argv, 0, ''.join(f'{x}\n' for x in lines).encode(),
                                            b'')
 
@@ -69,7 +75,8 @@ class FakeRun:
 @pytest.fixture
 def stubs(monkeypatch):
     """Replaces the TLS, HTTP and port probes; records (address, name) of each call."""
-    seen = {'tls': [], 'http': [], 'ports': [], 'cert_names': [WWW], 'location': None}
+    seen = {'tls': [], 'http': [], 'ports': [], 'cert_names': [WWW], 'location': None,
+            'raise': {}}
 
     def tls(address, name, *, run):
         seen['tls'].append((address, name))
@@ -77,6 +84,8 @@ def stubs(monkeypatch):
 
     def web(address, name, scheme):
         seen['http'].append((address, name, scheme))
+        if name in seen['raise']:
+            raise seen['raise'][name]
         return {'status': 301 if seen['location'] else 200, 'location': seen['location']}
 
     def port(address, number):
@@ -132,6 +141,9 @@ def test_dns_disagreement_is_reported(stubs):
     assert a['agree'] is False and a['nameserver'] == [f'{WWW} A 192.0.2.11']
     assert {addr for addr, _ in stubs['tls']} == {'192.0.2.10', '192.0.2.11'}
     assert set(got['names'][WWW]['http']) == {'192.0.2.10', '192.0.2.11'}
+    assert {addr for addr, _ in stubs['ports']} == {'192.0.2.10'}
+    assert got['names'][WWW]['skipped'] == [{'address': '192.0.2.11', 'parts': ['ports'],
+                                             'reason': 'not listed'}]
 
 
 def test_foreign_certificate_names_are_not_probed(stubs):
@@ -145,9 +157,11 @@ def test_foreign_certificate_names_are_not_probed(stubs):
     doc = make_target(hosts=[{'id': 'web', 'names': [WWW], 'addresses': ['192.0.2.10']}])
     got = outside.probe_target(doc, run=run)
     assert sorted(got['names']) == ['api.mine.test', WWW]
-    assert {'cdn.supplier.test', '*.mine.test', 'login.supplier.test', 'mail.supplier.test',
-            'ns1.mine.test'} <= set(got['not_probed'])
-    assert not set(got['not_probed']) & set(got['names'])
+    assert {'cdn.supplier.test': 'not allowed', '*.mine.test': 'invalid',
+            'login.supplier.test': 'not a probe target',
+            'mail.supplier.test': 'not a probe target',
+            'ns1.mine.test': 'not a probe target'}.items() <= unprobed(got).items()
+    assert not set(unprobed(got)) & set(got['names'])
     probed = {name for _, name in stubs['tls']} | {name for _, name, _ in stubs['http']}
     assert probed == {WWW, 'api.mine.test'}
     assert '198.51.100.1' not in {addr for addr, _ in stubs['ports']}
@@ -160,7 +174,7 @@ def test_missing_tools_degrade(stubs):
     run = FakeRun(zone(), missing=('dig', 'openssl'))
     got = outside.probe_target(make_target(), run=run)
     assert got['tools'] == {'dig': False, 'openssl': False}
-    assert got['names'][WWW] == {'dns': {}, 'tls': {}, 'http': {}, 'ports': {}}
+    assert got['names'][WWW] == {'dns': {}, 'tls': {}, 'http': {}, 'ports': {}, 'skipped': []}
     assert isinstance(got['elapsed_s'], float)
     run = FakeRun(zone(), missing=('openssl',))
     got = outside.probe_target(make_target(), run=run)
@@ -168,6 +182,107 @@ def test_missing_tools_degrade(stubs):
     assert got['names'][WWW]['tls'] == {} and stubs['tls'] == []
     assert got['names'][WWW]['http']['192.0.2.10']['http']['status'] == 200
     assert all(c[0] != 'openssl' or c[1:] == ['version'] for c in run.calls)
+
+
+def test_valid_names():
+    assert outside.valid_name('WWW.Mine.Test.') == 'www.mine.test'
+    assert outside.valid_name('xn--bcher-kva.mine.test') == 'xn--bcher-kva.mine.test'
+    assert outside.valid_name('a' * 63 + '.test') == 'a' * 63 + '.test'
+    for bad in ('@evil.test', '-f/etc/passwd', '+tcp', '-x.mine.test', 'x-.mine.test',
+                'a b.mine.test', 'bad\x00.mine.test', 'a\n.mine.test', '*.mine.test',
+                'a..mine.test', '', '.', 'a' * 64 + '.test', ('a' * 60 + '.') * 5 + 'test',
+                'bücher.test', 'K.test', ' www.mine.test', 'a_b.mine.test', None):
+        assert outside.valid_name(bad) is None, repr(bad)
+
+
+HOSTILE = ['@evil.test', '-f/etc/passwd', '+tcp', '-b192.0.2.99', 'bad\x00.mine.test',
+           'a b.mine.test', '-x.mine.test', 'x' * 64 + '.mine.test']
+
+
+def test_hostile_certificate_names_never_reach_a_command(stubs):
+    stubs['cert_names'] = [WWW, *HOSTILE]
+    run = FakeRun(zone())
+    got = outside.probe_target(make_target(), run=run)
+    assert list(got['names']) == [WWW]
+    for bad in HOSTILE:
+        assert unprobed(got)[bad[:outside.SHOWN_MAX]] == 'invalid'
+    words = [a for c in run.calls for a in c] + [n for _, n in stubs['tls']]
+    words += [n for _, n, _ in stubs['http']]
+    assert not {a for a in words if any(bad in a for bad in HOSTILE)}
+    for call in run.digs():
+        assert call[-4] == '-q' and call[-2] == '-t'
+        assert [a for a in call if a.startswith('@')] == [call[5]]
+
+
+def test_hostile_host_name_in_the_target_is_not_probed(stubs):
+    doc = make_target(hosts=[{'id': 'web', 'names': [WWW, '@evil.test'],
+                              'addresses': ['192.0.2.10']}])
+    got = outside.probe_target(doc, run=FakeRun(zone()))
+    assert list(got['names']) == [WWW] and unprobed(got)['@evil.test'] == 'invalid'
+
+
+def test_address_rule_name_is_contacted_only_at_listed_addresses(stubs):
+    answers = zone()
+    answers[(RESOLVER, 'other.test', 'A')] = [rec('other.test', 'A', '192.0.2.10'),
+                                              rec('other.test', 'A', '198.51.100.7')]
+    stubs['cert_names'] = [WWW, 'other.test']
+    got = outside.probe_target(make_target(), run=FakeRun(answers))
+    assert 'other.test' in got['names']
+    other = got['names']['other.test']
+    contacted = {a for a, n in stubs['tls'] if n == 'other.test'}
+    contacted |= {a for a, n, _ in stubs['http'] if n == 'other.test'}
+    assert contacted == {'192.0.2.10'}
+    assert set(other['http']) == {'192.0.2.10'} and set(other['ports']) == {'192.0.2.10'}
+    assert other['skipped'] == [{'address': '198.51.100.7', 'parts': ['tls', 'http', 'ports'],
+                                 'reason': 'not listed'}]
+    assert '198.51.100.7' not in {a for a, _ in stubs['ports']}
+
+
+def test_cname_chain_address_gets_no_port_connect(stubs):
+    answers = zone()
+    answers[(RESOLVER, WWW, 'A')] = [rec(WWW, 'CNAME', 'cdn.supplier.test.'),
+                                     rec('cdn.supplier.test', 'A', '198.51.100.9')]
+    answers[(AUTH, WWW, 'A')] = [rec(WWW, 'CNAME', 'cdn.supplier.test.')]
+    doc = make_target(hosts=[{'id': 'web', 'names': [WWW], 'addresses': ['192.0.2.99']}])
+    got = outside.probe_target(doc, run=FakeRun(answers))
+    entry = got['names'][WWW]
+    assert '198.51.100.9' in entry['http'] and entry['ports'] == {}
+    assert entry['skipped'] == [{'address': '198.51.100.9', 'parts': ['ports'],
+                                 'reason': 'not listed'}]
+    assert unprobed(got)['cdn.supplier.test'] == 'not a probe target'
+    assert not stubs['ports']
+
+
+def test_one_failing_name_leaves_the_others_probed(stubs, monkeypatch):
+    answers = zone()
+    answers[(RESOLVER, 'api.mine.test', 'A')] = [rec('api.mine.test', 'A', '192.0.2.10')]
+    stubs['cert_names'] = [WWW, 'api.mine.test']
+    stubs['raise'] = {'api.mine.test': ValueError('bad header')}
+    got = outside.probe_target(make_target(), run=FakeRun(answers))
+    assert got['names'][WWW]['http']['192.0.2.10']['http']['status'] == 200
+    assert got['names']['api.mine.test']['http']['192.0.2.10']['http'] == {
+        'error': 'ValueError'}
+    real = outside._Prober.dns
+
+    def broken(self, name):
+        if name == WWW:
+            raise RuntimeError('parse')
+        return real(self, name)
+    monkeypatch.setattr(outside._Prober, 'dns', broken)
+    doc = make_target(hosts=[{'id': 'web', 'names': [WWW, 'api.mine.test'],
+                              'addresses': ['192.0.2.10']}])
+    got = outside.probe_target(doc, run=FakeRun(answers))
+    assert got['names'][WWW]['dns'] == {'error': 'RuntimeError'}
+    assert got['names']['api.mine.test']['dns']['records']['A']['resolver']
+
+
+def test_zone_walk_stops_at_the_domain(stubs):
+    doc = make_target(hosts=[{'id': 'web', 'names': ['www.shop.co.test']}],
+                      domains=['shop.co.test'])
+    run = FakeRun({})
+    outside.probe_target(doc, run=run)
+    asked = [c[-3] for c in run.digs() if c[-1] == 'NS']
+    assert 'shop.co.test' in asked and 'co.test' not in asked
 
 
 def test_a_clean_result_passes_the_second_check(stubs, monkeypatch):
@@ -342,6 +457,21 @@ def test_http_refused_records_the_error():
         port = probe.getsockname()[1]
     assert outside.http_info('127.0.0.1', 'local.test', 'http', port=port) == {
         'error': 'ConnectionRefusedError'}
+
+
+@pytest.mark.parametrize('location', ['http://h:abc/', 'http://[bad/'])
+def test_bad_location_is_recorded_not_raised(location):
+    with web_server((301, [('Location', location)], b'', 0)) as srv:
+        got = outside.http_info('127.0.0.1', 'local.test', 'http',
+                                port=srv.server_address[1])
+    assert got['status'] == 301 and got['location'] is None
+    assert got['location_error'] == 'ValueError'
+
+
+def test_bad_name_is_refused_before_any_contact():
+    assert outside.http_info('127.0.0.1', 'a\r\nb.test', 'http', port=9) == {
+        'error': 'InvalidName'}
+    assert outside.tls_info('127.0.0.1', '-servername', run=None) == {'error': 'InvalidName'}
 
 
 def test_ports_states(monkeypatch):
