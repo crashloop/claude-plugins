@@ -290,11 +290,12 @@ def _local_hits(sections):
     return hits
 
 
-def scan_sections(sections):
+def scan_sections(sections, *, workdir=None):
     """Runs the four checks over sections of one host.
 
     Args:
         sections: `bundle.Section` values.
+        workdir: The folder for the external scanner's temp copy; None uses the system's.
 
     Returns:
         The hits in section order, then the external scanner's; empty when clean.
@@ -305,7 +306,7 @@ def scan_sections(sections):
     hits = [hit for _, hit in _local_hits(sections)]
     name = external_scanner()
     if name is not None:
-        hits.extend(external_hits(name, sections))
+        hits.extend(external_hits(name, sections, workdir=workdir))
     return hits
 
 

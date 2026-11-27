@@ -15,6 +15,7 @@ import pytest
 import bundle
 import collect
 import mask
+import outside
 import scan
 import stream
 from conftest import FAKEBIN, run_fake
@@ -26,12 +27,28 @@ RUN_KEYS = {'schema', 'stamp', 'target', 'profile', 'only', 'hosts', 'elapsed_s'
             'scanner', 'supplied', 'quarantined', 'quarantine_reason'}
 HOST_KEYS = {'id', 'reachable', 'elapsed_s', 'privilege', 'gzip'}
 LEAK = 'PLANTED_LEAK_77'
+OUTSIDE = {'tools': {'dig': True, 'openssl': True},
+           'names': {'www.demo.test': {'dns': {}, 'tls': {}, 'http': {}, 'ports': {}}},
+           'not_probed': ['cdn.supplier.test'], 'elapsed_s': 0.1}
 
 
 @pytest.fixture(autouse=True)
 def _fixture_probes(monkeypatch):
     monkeypatch.setattr(collect, 'available_probes', lambda: list(FAST))
     monkeypatch.setattr(scan, 'external_scanner', lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def outside_calls(monkeypatch):
+    """Replaces the outside probes: nothing is contacted. `docs` records each call's target;
+    `reply` is what the next call returns."""
+    state = {'docs': [], 'reply': OUTSIDE}
+
+    def probe(doc, **kwargs):
+        state['docs'].append(doc)
+        return json.loads(json.dumps(state['reply']))
+    monkeypatch.setattr(outside, 'probe_target', probe)
+    return state
 
 
 def make_target(folder, hosts=None, **extra):
@@ -487,3 +504,38 @@ def test_entry_points_run_under_isolated_mode(tmp_path, script):
     proc = subprocess.run(['python3', '-I', str(collect.HERE / script), '--help'],
                           cwd=tmp_path, capture_output=True, timeout=30, check=False)
     assert proc.returncode == 0, proc.stderr.decode(errors='replace')[-500:]
+
+
+def test_collect_writes_outside_json(tmp_path, outside_calls, capsys):
+    hosts = [{'id': 'web', 'ssh': 'web-alias', 'names': ['www.demo.test']},
+             {'id': 'cdn', 'names': ['cdn.demo.test']}]
+    folders = [tmp_path / name for name in ('all', 'one', 'none')]
+    for folder in folders:
+        folder.mkdir()
+        make_target(folder, hosts=hosts)
+    assert collect.collect(folders[0], transport=fake()) == 0
+    path = run_dir(folders[0]) / 'net' / 'outside.json'
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and load(path) == OUTSIDE
+    assert [h['id'] for h in outside_calls['docs'][0]['hosts']] == ['web', 'cdn']
+    assert 'outside: 1 names probed, 1 not probed' in capsys.readouterr().out
+    assert collect.collect(folders[1], host='web', transport=fake()) == 0
+    assert [h['id'] for h in outside_calls['docs'][1]['hosts']] == ['web']
+    assert collect.collect(folders[2], outside=False, transport=fake()) == 0
+    assert collect.collect(folders[2], dry_run=True, transport=fake()) == 0
+    assert len(outside_calls['docs']) == 2
+    assert not (run_dir(folders[2]) / 'net' / 'outside.json').exists()
+
+
+def test_outside_json_passes_the_second_check(tmp_path, outside_calls, capsys):
+    outside_calls['reply'] = {**OUTSIDE, 'names': {'www.demo.test': {'dns': {'records': {
+        'TXT': {'resolver': [f'www.demo.test TXT "password={LEAK}"'], 'nameserver': [],
+                'agree': False}}}}}}
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake()) == 3
+    run = run_dir(target)
+    text = (run / 'QUARANTINED').read_text(encoding='utf-8')
+    assert 'outside: outside net line ' in text and LEAK not in text
+    assert load(run / 'run.json')['quarantined'] is True
+    assert LEAK not in capsys.readouterr().out
+    with pytest.raises(bundle.Quarantined):
+        bundle.read_run(run)

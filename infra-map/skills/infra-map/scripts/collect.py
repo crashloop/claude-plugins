@@ -25,6 +25,7 @@ sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 
 import bundle  # noqa: E402
 import mask  # noqa: E402
+import outside as outside_probes  # noqa: E402
 import probes  # noqa: E402
 import scan  # noqa: E402
 import stream  # noqa: E402
@@ -280,7 +281,8 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
         profile: `quick` or `deep`; None takes the target file's, else `quick`.
         only: One probe id to run alone.
         host: One host id to collect alone.
-        outside: Run the outside probes; this collector does not have them yet.
+        outside: Run the outside probes (`net/outside.json`) over the names of every host,
+            or of the one named by `host`.
         dry_run: Print each host's bootstrap and contact nothing.
         transport: `transport(host, script) -> Iterator[bytes]`, raising OSError when the
             host cannot be reached; None runs `ssh` or `sh` (see `transport_command`).
@@ -288,7 +290,6 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
     Returns:
         The exit code: 0, 2, 3 or 4 (see the module docstring).
     """
-    del outside  # accepted for the CLI; the outside probes come later
     folder = Path(target_dir)
     try:
         doc = target.load_target(folder / 'target.json')
@@ -319,8 +320,10 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
             'supplied': supplied, 'quarantined': True, 'quarantine_reason': 'pending'}
     # Refused by read_run until a clean scan removes it, so a crash leaves it refused too.
     _write_private(run / 'QUARANTINED', 'pending: the second check has not passed\n')
+    outside_doc = (doc if host is None else {**doc, 'hosts': hosts}) if outside else None
     try:
-        return _run(run, meta, doc, hosts, chosen, transport or default_transport)
+        return _run(run, meta, doc, hosts, chosen, transport or default_transport,
+                    outside_doc)
     except Exception as exc:  # fail closed: any error after the marker quarantines the run
         return _fail_closed(run, meta, exc)
 
@@ -339,7 +342,23 @@ def _fail_closed(run, meta, exc):
     return EXIT_QUARANTINED
 
 
-def _run(run, meta, doc, hosts, chosen, transport):
+def _outside(run, doc):
+    """Runs the outside probes, writes `net/outside.json` and scans it as one section.
+
+    Returns:
+        (`outside`, hit) pairs; a hit names the file's line, never a value.
+    """
+    result = outside_probes.probe_target(doc)
+    text = json.dumps(result, indent=2) + '\n'
+    _write_private(run / 'net' / 'outside.json', text)
+    print(f'outside: {len(result["names"])} names probed, '
+          f'{len(result["not_probed"])} not probed')
+    # `named`: hashes, fingerprints and DKIM keys are public, not random-token hits.
+    section = bundle.Section('outside', 'net', 'named', 'ok', '-', None, None, text.encode())
+    return [('outside', hit) for hit in scan.scan_sections([section], workdir=run)]
+
+
+def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
     start, nonce = time.monotonic(), secrets.token_hex(8)
     with ThreadPoolExecutor(max_workers=max(1, min(MAX_HOSTS, len(hosts)))) as pool:
         results = list(pool.map(
@@ -358,6 +377,8 @@ def _run(run, meta, doc, hosts, chosen, transport):
     meta['scanner'] = scan.external_scanner()
     hits = [(res['id'], hit) for res in results if res['reachable']
             for hit in scan.scan_bundle(run / 'bundle' / f'{res["id"]}.txt.gz', workdir=run)]
+    if outside_doc is not None:
+        hits += _outside(run, outside_doc)
     meta['elapsed_s'] = round(time.monotonic() - start, 1)
     meta['quarantined'], meta['quarantine_reason'] = bool(hits), 'hits' if hits else None
     if hits:

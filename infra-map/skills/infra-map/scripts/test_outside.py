@@ -1,0 +1,360 @@
+"""Tests for the outside probes. No network: a fake `run` answers dig; servers on 127.0.0.1."""
+import contextlib
+import hashlib
+import http.server
+import json
+import socket
+import ssl
+import subprocess
+import threading
+import time
+
+import pytest
+
+import bundle
+import outside
+import scan
+
+RESOLVER = '1.1.1.1'
+AUTH = '192.0.2.53'
+WWW = 'www.mine.test'
+
+
+def make_target(**extra):
+    return {'schema': 1, 'id': 'demo', 'hosts': [{'id': 'web', 'names': [WWW]}],
+            'domains': ['mine.test'], **extra}
+
+
+def rec(owner, rtype, data, ttl=300):
+    return f'{owner}. {ttl} IN {rtype} {data}'
+
+
+def zone(auth_a='192.0.2.10'):
+    """Answers keyed by (server, name, type) for one zone with an authoritative server."""
+    return {
+        (RESOLVER, 'mine.test', 'NS'): [rec('mine.test', 'NS', 'ns1.mine.test.')],
+        (RESOLVER, 'ns1.mine.test', 'A'): [rec('ns1.mine.test', 'A', AUTH)],
+        (RESOLVER, WWW, 'A'): [rec(WWW, 'A', '192.0.2.10', 120)],
+        (AUTH, WWW, 'A'): [rec(WWW, 'A', auth_a, 3600)],
+        (RESOLVER, WWW, 'MX'): [rec(WWW, 'MX', '10 mail.supplier.test.')],
+        (AUTH, WWW, 'MX'): [rec(WWW, 'MX', '10 mail.supplier.test.')],
+        (RESOLVER, WWW, 'TXT'): [rec(WWW, 'TXT', '"v=spf1 -all"')],
+        (AUTH, WWW, 'TXT'): [rec(WWW, 'TXT', '"v=spf1 -all"')],
+    }
+
+
+class FakeRun:
+    """Stands in for subprocess.run: answers dig from a table and records every call."""
+
+    def __init__(self, answers, *, missing=()):
+        self.answers, self.missing, self.calls = answers, set(missing), []
+
+    def __call__(self, argv, **kwargs):
+        assert isinstance(argv, list) and not kwargs.get('shell')
+        assert kwargs.get('timeout'), 'every call needs a timeout'
+        self.calls.append(list(argv))
+        if argv[0] in self.missing:
+            raise FileNotFoundError(argv[0])
+        if argv[0] != 'dig' or argv[1:] == ['-v']:
+            return subprocess.CompletedProcess(argv, 0, b'', b'version')
+        server = next(a[1:] for a in argv if a.startswith('@'))
+        lines = self.answers.get((server, argv[-2], argv[-1]), [])
+        return subprocess.CompletedProcess(argv, 0, ''.join(f'{x}\n' for x in lines).encode(),
+                                           b'')
+
+    def digs(self):
+        return [c for c in self.calls if c[0] == 'dig' and c[1:] != ['-v']]
+
+
+@pytest.fixture
+def stubs(monkeypatch):
+    """Replaces the TLS, HTTP and port probes; records (address, name) of each call."""
+    seen = {'tls': [], 'http': [], 'ports': [], 'cert_names': [WWW], 'location': None}
+
+    def tls(address, name, *, run):
+        seen['tls'].append((address, name))
+        return {'subject': f'CN={name}', 'names': list(seen['cert_names'])}
+
+    def web(address, name, scheme):
+        seen['http'].append((address, name, scheme))
+        return {'status': 301 if seen['location'] else 200, 'location': seen['location']}
+
+    def port(address, number):
+        seen['ports'].append((address, number))
+        return 'open'
+    monkeypatch.setattr(outside, 'tls_info', tls)
+    monkeypatch.setattr(outside, 'http_info', web)
+    monkeypatch.setattr(outside, 'port_state', port)
+    return seen
+
+
+def test_allowed_rules():
+    doc = {'hosts': [{'id': 'a', 'names': ['app.listed.test'], 'addresses': ['192.0.2.10']}],
+           'domains': ['mine.test']}
+    table = {'other.test': ['192.0.2.10'], 'cdn.supplier.test': ['198.51.100.1']}
+
+    def resolve(name):
+        return table.get(name, [])
+    for name in ('app.listed.test', 'APP.listed.test.', 'mine.test', 'deep.sub.mine.test',
+                 'other.test'):
+        assert outside.allowed(name, doc, resolve), name
+    for name in ('cdn.supplier.test', 'notmine.test', 'listed.test', '*.mine.test'):
+        assert not outside.allowed(name, doc, resolve), name
+
+
+def test_dns_uses_only_the_given_resolvers(stubs):
+    run = FakeRun(zone())
+    got = outside.probe_target(make_target(), run=run)
+    digs = run.digs()
+    assert digs and all(sum(a.startswith('@') for a in c) == 1 for c in digs)
+    assert {a for c in digs for a in c if a.startswith('@')} == {f'@{RESOLVER}', f'@{AUTH}'}
+    dns = got['names'][WWW]['dns']
+    assert dns['zone'] == {'name': 'mine.test', 'server': 'ns1.mine.test', 'address': AUTH}
+    assert set(dns['records']) == set(outside.RECORD_TYPES)
+    assert dns['records']['A'] == {'resolver': [f'{WWW} A 192.0.2.10'],
+                                   'nameserver': [f'{WWW} A 192.0.2.10'], 'agree': True}
+    assert dns['records']['CAA'] == {'resolver': [], 'nameserver': [], 'agree': True}
+    assert got['tools'] == {'dig': True, 'openssl': True}
+    assert got['names'][WWW]['ports'] == {'192.0.2.10': {'22': 'open', '80': 'open',
+                                                         '443': 'open'}}
+    custom = FakeRun({(k[0].replace(RESOLVER, '9.9.9.9'), *k[1:]): v
+                      for k, v in zone().items()})
+    outside.probe_target(make_target(outside={'resolver': '9.9.9.9', 'ports': [8443]}),
+                         run=custom)
+    assert {a for c in custom.digs() for a in c if a.startswith('@')} == {'@9.9.9.9',
+                                                                          f'@{AUTH}'}
+    assert stubs['ports'][-1] == ('192.0.2.10', 8443)
+
+
+def test_dns_disagreement_is_reported(stubs):
+    got = outside.probe_target(make_target(), run=FakeRun(zone(auth_a='192.0.2.11')))
+    a = got['names'][WWW]['dns']['records']['A']
+    assert a['agree'] is False and a['nameserver'] == [f'{WWW} A 192.0.2.11']
+    assert {addr for addr, _ in stubs['tls']} == {'192.0.2.10', '192.0.2.11'}
+    assert set(got['names'][WWW]['http']) == {'192.0.2.10', '192.0.2.11'}
+
+
+def test_foreign_certificate_names_are_not_probed(stubs):
+    answers = zone()
+    answers[(RESOLVER, 'api.mine.test', 'A')] = [rec('api.mine.test', 'A', '192.0.2.20')]
+    answers[(RESOLVER, 'cdn.supplier.test', 'A')] = [rec('cdn.supplier.test', 'A',
+                                                         '198.51.100.1')]
+    stubs['cert_names'] = [WWW, 'api.mine.test', 'cdn.supplier.test', '*.mine.test']
+    stubs['location'] = 'https://login.supplier.test/start'
+    run = FakeRun(answers)
+    doc = make_target(hosts=[{'id': 'web', 'names': [WWW], 'addresses': ['192.0.2.10']}])
+    got = outside.probe_target(doc, run=run)
+    assert sorted(got['names']) == ['api.mine.test', WWW]
+    assert {'cdn.supplier.test', '*.mine.test', 'login.supplier.test', 'mail.supplier.test',
+            'ns1.mine.test'} <= set(got['not_probed'])
+    assert not set(got['not_probed']) & set(got['names'])
+    probed = {name for _, name in stubs['tls']} | {name for _, name, _ in stubs['http']}
+    assert probed == {WWW, 'api.mine.test'}
+    assert '198.51.100.1' not in {addr for addr, _ in stubs['ports']}
+    foreign = [c for c in run.digs() if any('supplier' in a for a in c)]
+    assert foreign and all(f'@{RESOLVER}' in c and c[-1] in ('A', 'AAAA') for c in foreign)
+    assert got['names'][WWW]['http']['192.0.2.10']['https']['location'].endswith('/start')
+
+
+def test_missing_tools_degrade(stubs):
+    run = FakeRun(zone(), missing=('dig', 'openssl'))
+    got = outside.probe_target(make_target(), run=run)
+    assert got['tools'] == {'dig': False, 'openssl': False}
+    assert got['names'][WWW] == {'dns': {}, 'tls': {}, 'http': {}, 'ports': {}}
+    assert isinstance(got['elapsed_s'], float)
+    run = FakeRun(zone(), missing=('openssl',))
+    got = outside.probe_target(make_target(), run=run)
+    assert got['tools'] == {'dig': True, 'openssl': False}
+    assert got['names'][WWW]['tls'] == {} and stubs['tls'] == []
+    assert got['names'][WWW]['http']['192.0.2.10']['http']['status'] == 200
+    assert all(c[0] != 'openssl' or c[1:] == ['version'] for c in run.calls)
+
+
+def test_a_clean_result_passes_the_second_check(stubs, monkeypatch):
+    # The keys of outside.json must not read as credential labels to the mask (e.g. "auth").
+    monkeypatch.setattr(scan, 'external_scanner', lambda: None)
+    doc = make_target(hosts=[{'id': 'web', 'names': [WWW, 'lone.other.test']}])
+    got = outside.probe_target(doc, run=FakeRun(zone()))
+    assert got['names']['lone.other.test']['dns']['zone'] is None
+    text = (json.dumps(got, indent=2) + '\n').encode()
+    section = bundle.Section('outside', 'net', 'named', 'ok', '-', None, None, text)
+    assert scan.scan_sections([section]) == []
+
+
+def test_elapsed_uses_the_given_clock(stubs):
+    ticks = iter([10.0, 12.5])
+    got = outside.probe_target(make_target(), run=FakeRun(zone()), now=lambda: next(ticks))
+    assert got['elapsed_s'] == 2.5
+
+
+# Local servers: a self-signed certificate made in tmp_path, never committed.
+
+def make_cert(tmp_path):
+    key, cert = tmp_path / 'key.pem', tmp_path / 'cert.pem'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout',
+                    str(key), '-out', str(cert), '-days', '2', '-subj', '/CN=local.test',
+                    '-addext', 'subjectAltName=DNS:local.test,DNS:foreign.example'],
+                   check=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    return key, cert
+
+
+def server_context(tmp_path, sni):
+    key, cert = make_cert(tmp_path)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    ctx.sni_callback = lambda sock, name, _: sni.append(name)
+    return ctx, cert
+
+
+@contextlib.contextmanager
+def tls_listener(ctx):
+    """A TLS server on 127.0.0.1 for one client: a handshake, then wait for the client to go."""
+    srv = socket.create_server(('127.0.0.1', 0))
+    srv.settimeout(10)
+
+    def serve():
+        with contextlib.suppress(OSError):
+            conn, _ = srv.accept()
+            with ctx.wrap_socket(conn, server_side=True) as s:
+                s.settimeout(10)
+                while s.recv(1024):
+                    pass
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    try:
+        yield srv.getsockname()[1]
+    finally:
+        srv.close()
+        worker.join(5)
+
+
+def test_tls_fields_from_a_local_server(tmp_path):
+    sni, kwargs = [], []
+    ctx, cert = server_context(tmp_path, sni)
+
+    def spy(argv, **kw):
+        kwargs.append((argv[:2], kw))
+        return subprocess.run(argv, **kw)
+    with tls_listener(ctx) as port:
+        got = outside.tls_info('127.0.0.1', 'local.test', port=port, run=spy)
+    der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding='ascii'))
+    digest = hashlib.sha256(der).hexdigest().upper()
+    assert got['sha256'] == ':'.join(digest[i:i + 2] for i in range(0, 64, 2))
+    assert 'local.test' in got['subject'] and 'local.test' in got['issuer']
+    assert got['not_before'].endswith('GMT') and got['not_after'].endswith('GMT')
+    assert got['names'] == ['foreign.example', 'local.test']
+    assert sni == ['local.test']
+    s_client = next(kw for head, kw in kwargs if head == ['openssl', 's_client'])
+    assert s_client['stdin'] == subprocess.DEVNULL and s_client['timeout']
+
+
+def test_tls_unreachable_records_the_error(tmp_path):
+    with socket.create_server(('127.0.0.1', 0)) as probe:
+        port = probe.getsockname()[1]
+    got = outside.tls_info('127.0.0.1', 'local.test', port=port)
+    assert set(got) == {'error'} and got['error']
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    """Serves `/` from the server's `reply` (status, headers, body, delay); logs requests."""
+
+    def do_GET(self):  # noqa: N802 (http.server API)
+        self.server.seen.append((self.command, self.path, self.headers.get('Host'),
+                                 self.headers.get('User-Agent'), self.headers.get('Cookie')))
+        status, headers, body, delay = self.server.reply
+        time.sleep(delay)
+        self.send_response(status)
+        for key, value in headers:
+            self.send_header(key, value)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@contextlib.contextmanager
+def web_server(reply, ctx=None):
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    srv.reply, srv.seen = reply, []
+    if ctx is not None:
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    worker = threading.Thread(target=srv.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield srv
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        worker.join(5)
+
+
+PAGE = b'<html><head><title>\n  Hello   local\n</title></head><body>hi</body></html>'
+COOKIES = [('Set-Cookie', 'sid=COOKIE_VALUE_42; Path=/; Secure; HttpOnly; SameSite=Lax'),
+           ('Set-Cookie', 'pref=dark')]
+
+
+def test_http_fields_from_a_local_server(tmp_path):
+    with web_server((200, COOKIES, PAGE, 0)) as srv:
+        got = outside.http_info('127.0.0.1', 'local.test', 'http',
+                                port=srv.server_address[1])
+        assert srv.seen == [('GET', '/', 'local.test', outside.USER_AGENT, None)]
+    assert got['status'] == 200 and got['title'] == 'Hello local'
+    assert got['body_bytes'] == len(PAGE)
+    assert got['body_sha256'] == hashlib.sha256(PAGE).hexdigest()
+    assert got['server'].startswith('BaseHTTP') and got['location'] is None
+    assert got['cookies'] == [
+        {'name': 'sid', 'secure': True, 'httponly': True, 'samesite': 'Lax'},
+        {'name': 'pref', 'secure': False, 'httponly': False, 'samesite': None}]
+    assert 'COOKIE_VALUE_42' not in json.dumps(got) and 'hi</body>' not in json.dumps(got)
+    long_title = b'<title>' + b'x' * 500 + b'</title>'
+    redirect = [('Location', 'https://login.supplier.test/start')]
+    with web_server((301, redirect, long_title, 0)) as srv:
+        got = outside.http_info('127.0.0.1', 'local.test', 'http',
+                                port=srv.server_address[1])
+        assert len(srv.seen) == 1, 'a redirect is recorded, never followed'
+    assert got['status'] == 301 and got['location'] == 'https://login.supplier.test/start'
+    assert len(got['title']) == 200
+    sni = []
+    ctx, _ = server_context(tmp_path, sni)
+    hsts = [('Strict-Transport-Security', 'max-age=63072000')]
+    with web_server((200, hsts, PAGE, 0), ctx) as srv:
+        got = outside.http_info('127.0.0.1', 'local.test', 'https',
+                                port=srv.server_address[1])
+        assert srv.seen[0][2] == 'local.test'
+    assert got['status'] == 200 and got['hsts'] == 'max-age=63072000'
+    assert sni == ['local.test']
+
+
+def test_slow_server_is_not_called_dead_early():
+    with web_server((200, [], PAGE, 3)) as srv:
+        start = time.monotonic()
+        got = outside.http_info('127.0.0.1', 'local.test', 'http',
+                                port=srv.server_address[1])
+    assert time.monotonic() - start >= 3
+    assert got['status'] == 200 and 'error' not in got
+    assert outside.HTTP_TIMEOUT == 35
+
+
+def test_http_refused_records_the_error():
+    with socket.create_server(('127.0.0.1', 0)) as probe:
+        port = probe.getsockname()[1]
+    assert outside.http_info('127.0.0.1', 'local.test', 'http', port=port) == {
+        'error': 'ConnectionRefusedError'}
+
+
+def test_ports_states(monkeypatch):
+    with socket.create_server(('127.0.0.1', 0)) as srv:
+        assert outside.port_state('127.0.0.1', srv.getsockname()[1]) == 'open'
+    with socket.create_server(('127.0.0.1', 0)) as probe:
+        closed = probe.getsockname()[1]
+    assert outside.port_state('127.0.0.1', closed) == 'closed'
+    timeouts = []
+
+    def silent(address, timeout):
+        timeouts.append(timeout)
+        raise TimeoutError('timed out')
+    monkeypatch.setattr(outside.socket, 'create_connection', silent)
+    assert outside.port_state('192.0.2.1', 22) == 'filtered'
+    assert timeouts == [5]
