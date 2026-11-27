@@ -5,6 +5,7 @@ custom check (`CHECKS`). An option not on the list is refused, and so is any abb
 long option. A long option whose value is optional takes it only as `--name=VALUE`. Checks get
 the command's argument words (`probelint.Word`) and report through `ctx.bad(line, message)`.
 """
+import fnmatch
 import re
 from pathlib import Path
 
@@ -58,8 +59,10 @@ class Spec:
     follow `--`), `literal`, `none` or `free`. `stop` ends option parsing at the first operand.
     """
 
-    def __init__(self, flags='', operands='any', most=None, numeric=False, stop=False):
+    def __init__(self, flags='', operands='any', most=None, numeric=False, stop=False,
+                 files=()):
         self.flags = parse_flags(flags)
+        self.files = files  # options whose value is a file the command opens
         self.operands = operands
         self.most = most
         self.numeric = numeric
@@ -79,6 +82,55 @@ def im_ref(w, name=None, quoted=True):
     if not var.startswith('IM_') or (name is not None and var != name):
         return False
     return quoted is None or quoted != w.unq_exp
+
+
+LINKS = ('root', 'cwd', 'fd')  # /proc links that lead out of /proc
+SPECIAL = ('dev', 'proc', 'sys')
+
+
+def path_rule(text, glob=False, has_exp=False, unquoted=False):
+    """The one path rule: why a command may not open this path for reading, or None.
+
+    A literal or glob path must not resolve under /dev (except /dev/null) nor pass through
+    a /proc root, cwd or fd link. A path with an expansion (NUL in `text`) must be quoted
+    and start with a literal folder outside /dev, /proc and /sys. Relative paths are read
+    as if the working folder were /.
+    """
+    if text.startswith('~') or '{' in text:
+        return 'a path must not start with ~ or hold { (the shell could expand it)'
+    parts = [p for p in text.split('/') if p not in ('', '.')]
+    if '..' in parts:
+        return 'a path must not hold a .. segment'
+    if has_exp:
+        cut = re.search(r'[\0*?[]' if glob else r'\0', text).start()
+        head = text[:text.rfind('/', 0, cut) + 1]
+        first = [p for p in head.split('/') if p not in ('', '.')][:1]
+        if unquoted or not head.startswith('/') or not first or first[0] in SPECIAL:
+            return ('an expansion in a path must be quoted and follow a literal folder '
+                    'outside /dev, /proc and /sys')
+        return None
+
+    def may(part, *names):
+        if not glob:
+            return part in names
+        return any(fnmatch.fnmatchcase(n, part.replace('[^', '[!')) for n in names)
+
+    if parts and may(parts[0], 'dev') and (glob or parts != ['dev', 'null']):
+        return 'a path under /dev opens a device (only /dev/null is allowed)'
+    if parts and may(parts[0], 'proc') and any(may(p, *LINKS) for p in parts[2:-1]):
+        return 'a path through a /proc root, cwd or fd link leaves /proc'
+    return None
+
+
+def path_problem(w):
+    """Applies `path_rule` to a word; `"$IM_SIDECAR"` and find-fed xargs input pass."""
+    if w.fed is not None:
+        return None if w.fed else ('xargs input must come straight from a find with a '
+                                   'literal start path that ends in -type f -print0, read '
+                                   'with xargs -0')
+    if im_ref(w, 'IM_SIDECAR'):
+        return None
+    return path_rule(w.text, w.glob, w.has_exp, w.unq_exp)
 
 
 def dynamic(w):
@@ -160,6 +212,10 @@ def scan(ctx, cmd, name, args, spec):
                 bad(f'the value of {flag} must be literal')
             elif isinstance(arity, frozenset) and val not in arity:
                 bad(f'{flag} {val} is not allowed')
+            elif flag in spec.files:
+                problem = path_rule(val) if word is None else path_problem(word)
+                if problem:
+                    bad(f'{flag}: {problem}')
             flags.append((flag, val))
             break
     if spec.operands == 'none' and ops:
@@ -205,7 +261,7 @@ SPECS = {
     'hostname': Spec('-f -s -d -i -I -A -a', operands='none'),
     'id': Spec('-u -g -G -n -r', most=1),
     'iptables-save': Spec('-t:', operands='none'),
-    'last': Spec('-n: -F -w -x -i -f:q', numeric=True),
+    'last': Spec('-n: -F -w -x -i -f:q', numeric=True, files=('-f',)),
     'lastlog': Spec('-b: -t: -u:', operands='none'),
     'ls': Spec('-l -a -A -d -h -n -i -R -t -r -S -1 -L'),
     'lsblk': Spec('-n -l -J -b -d -f -p -r -a -o:'),
@@ -242,6 +298,9 @@ REFUSED = {'eval', 'exec', 'source', 'export', 'readonly', 'local', 'declare', '
 SOURCEABLE = {'/etc/os-release', '/usr/lib/os-release', '/etc/lsb-release'}
 WRAPPERS = {'nice': Spec('-n:', stop=True), 'ionice': Spec('-c: -n: -t', stop=True),
             'xargs': Spec('-0 -r -n: -P:', stop=True)}
+# Commands that open every operand as a file (grep: every operand after the pattern).
+READS = {'cat', 'column', 'comm', 'cut', 'grep', 'head', 'readlink', 'sha256sum', 'sort',
+         'stat', 'tail', 'uniq', 'wc', 'zcat'}
 
 
 def unwrap(ctx, cmd, name, args):
@@ -251,12 +310,17 @@ def unwrap(ctx, cmd, name, args):
             scan(ctx, cmd, name, args[1:], Spec(operands='literal'))
             return None  # a lookup runs nothing
         return list(args)
-    _, ops = scan(ctx, cmd, name, args, WRAPPERS[name])
+    flags, ops = scan(ctx, cmd, name, args, WRAPPERS[name])
+    if name == 'xargs':  # every nested xargs needs -0
+        cmd.xargs0 = cmd.xargs0 is not False and given(flags, '-0')
     return [w for w, _ in ops]
 
 
 def check(ctx, cmd, name, args):
-    """Applies the rules of one command (rules 3 and 4 and the option allow-lists)."""
+    """Applies the rules of one command, then the path rule to the files it opens.
+
+    A custom check returns the words the command opens as files, or None.
+    """
     if name in FREE:
         return
     if name in SPECS:
@@ -264,12 +328,18 @@ def check(ctx, cmd, name, args):
         extra = POST.get(name)
         if extra:
             extra(ctx, cmd, flags, ops)
-        return
-    custom = CHECKS.get(name)
-    if custom is None:
-        ctx.bad(cmd.line, f'{name}: no rule for this command')
+        files = [w for w, _ in ops] if name in READS else []
+        if name == 'grep' and not given(flags, '-e') and files and files[0].fed is None:
+            files = files[1:]
+    elif name in CHECKS:
+        files = CHECKS[name](ctx, cmd, name, args) or []
     else:
-        custom(ctx, cmd, name, args)
+        ctx.bad(cmd.line, f'{name}: no rule for this command')
+        return
+    for w in files:
+        problem = path_problem(w)
+        if problem:
+            ctx.bad(cmd.line, f'{name}: {problem}')
 
 
 def covered(name):
@@ -438,7 +508,7 @@ def c_sed(ctx, cmd, name, args):
     if not scripts:
         if not ops:
             ctx.bad(cmd.line, 'sed: needs a script')
-            return
+            return None
         word = ops.pop(0)[0]
         scripts = [None if dynamic(word) else word.lit]
     for script in scripts:
@@ -447,6 +517,7 @@ def c_sed(ctx, cmd, name, args):
         else:
             for msg in sed_script(script):
                 ctx.bad(cmd.line, msg)
+    return [w for w, _ in ops]
 
 
 def c_awk(ctx, cmd, name, args):
@@ -455,7 +526,7 @@ def c_awk(ctx, cmd, name, args):
         ctx.bad(cmd.line, 'awk: a -v value must be literal and must not hold /')
     if not ops:
         ctx.bad(cmd.line, 'awk: needs a program text')
-        return
+        return None
     word = ops[0][0]
     if not word.sq_only:
         ctx.bad(cmd.line, 'awk: the program must be one single-quoted word')
@@ -464,13 +535,11 @@ def c_awk(ctx, cmd, name, args):
             ctx.bad(cmd.line, msg)
     for w, _ in ops[1:]:
         prefix = re.split(r'[*?[]', w.text)[0] if w.glob else w.text
-        if w.has_exp and not im_ref(w, 'IM_SIDECAR'):
-            ctx.bad(cmd.line, 'awk: a file operand must be literal (globs allowed)')
-        elif re.match(r'[A-Za-z_][A-Za-z0-9_]*=', w.text):
+        if re.match(r'[A-Za-z_][A-Za-z0-9_]*=', w.text):
             ctx.bad(cmd.line, 'awk: name=value operands are not allowed')
-        elif prefix.startswith(('/inet', '/dev/')) or (w.glob and (
-                '/dev/'.startswith(prefix) or '/inet'.startswith(prefix))):
-            ctx.bad(cmd.line, 'awk: a file operand must not start with /inet or /dev/')
+        elif prefix.startswith('/inet') or (w.glob and '/inet'.startswith(prefix)):
+            ctx.bad(cmd.line, 'awk: a file operand must not start with /inet')
+    return [w for w, _ in ops[1:]]
 
 
 FIND_TESTS = parse_flags(
@@ -480,20 +549,38 @@ FIND_TESTS = parse_flags(
     '-regex:q -links: -empty -readable -writable -executable -samefile:q -inum: -lname:q')
 
 
+def find_feeds(starts, expr):
+    """True when a find prints only regular files under safe start paths, NUL-ended.
+
+    `-type f` must sit in the last branch (after any `-o`), with one final `-print0`.
+    Option values in `expr` are 1-tuples, so a value never reads as a test or an action.
+    """
+    last = max((i for i, t in enumerate(expr) if t in ('-o', '-or')), default=-1)
+    tail = expr[last + 1:]
+    actions = [t for t in expr if t in ('-print', '-print0', '-printf', '-ls')]
+    return bool(starts and all(not w.has_exp and path_problem(w) is None for w in starts)
+                and not {'(', ')', '!', '-not'} & set(expr)
+                and actions == ['-print0'] and expr[-1] == '-print0'
+                and ('-type', ('f',)) in zip(tail, tail[1:]))
+
+
 def c_find(ctx, cmd, name, args):
-    i, paths = 0, True
+    i, paths, starts, expr = 0, True, [], []
     while i < len(args):
         w = args[i]
         i += 1
         if im_ref(w, 'IM_PRUNE', quoted=False):
             paths = False
+            expr.append('-o')  # the fragment ends in -o
             continue
         t = None if dynamic(w) else w.lit
         if paths and (t is None or not (t.startswith('-') or t in ('!', '(', ')'))):
             if not operand_ok(w, False):
                 ctx.bad(cmd.line, 'find: an expanded path could become an expression')
+            starts.append(w)
             continue
         paths = False
+        expr.append(t)
         arity = FIND_TESTS.get(t, MISSING) if t is not None else MISSING
         if arity is MISSING:
             ctx.bad(cmd.line, f'find: {show(w)} is not allowed')
@@ -501,16 +588,16 @@ def c_find(ctx, cmd, name, args):
         if arity is not None:
             if i >= len(args) or (dynamic(args[i]) and (arity != QVAL or args[i].unq_exp)):
                 ctx.bad(cmd.line, f'find: {t} needs a literal value')
+            expr.append((args[i].lit if i < len(args) else None,))
             i += 1
-
-
+    cmd.feeds = find_feeds(starts, expr)
 
 
 def c_perl(ctx, cmd, name, args):
     first = args[0] if args else None
     if not (first and im_ref(first, 'IM_SIDECAR')):
         ctx.bad(cmd.line, 'perl: only perl "$IM_SIDECAR" (the probe\'s sidecar) is allowed')
-        return
+        return None
     if not ctx.sidecar:
         ctx.bad(cmd.line, 'perl: the probe has no sidecar')
     for w in args[1:]:
@@ -520,6 +607,7 @@ def c_perl(ctx, cmd, name, args):
                                 or w.text[:1] in ('<', '>', '+', '-')):
             ctx.bad(cmd.line, 'perl: an argument must not hold |, a glob or surrounding '
                     'spaces, nor start with <, >, + or -')
+    return [w for w in args[1:] if not w.has_exp]
 
 
 def verb(ctx, cmd, name, ops, verbs, required=True):
@@ -696,11 +784,14 @@ def c_openssl(ctx, cmd, name, args):
         elif arity is not None:
             if i >= len(args) or (dynamic(args[i]) and (arity != QVAL or args[i].unq_exp)):
                 ctx.bad(cmd.line, f'openssl x509: {t} needs a literal value')
+            elif t == '-in' and path_problem(args[i]):
+                ctx.bad(cmd.line, f'openssl x509: -in: {path_problem(args[i])}')
             i += 1
 
 
 def c_ssh_keygen(ctx, cmd, name, args):
-    flags, _ = scan(ctx, cmd, name, args, Spec('-l -f:q -E:sha256|md5', operands='none'))
+    flags, _ = scan(ctx, cmd, name, args,
+                    Spec('-l -f:q -E:sha256|md5', operands='none', files=('-f',)))
     if not given(flags, '-l'):
         ctx.bad(cmd.line, 'ssh-keygen: only -l')
 

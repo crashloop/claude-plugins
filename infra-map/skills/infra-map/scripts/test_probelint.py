@@ -156,9 +156,10 @@ def test_command_rules_are_enforced(body):
     'dmesg -T -l err,warn', 'timedatectl', 'timedatectl status', 'timedatectl show',
     'date -u +%s', 'hostname -f', 'hostname', 'sort -t: -k3n /etc/passwd',
     'sort | uniq -c', 'uniq -c', 'swapon --show', 'swapon -s', 'supervisorctl status',
-    'lastlog -b 90', 'ionice -c3 nice -n 19 du -sh /srv', 'xargs -0 -r stat -c %s --',
+    'lastlog -b 90', 'ionice -c3 nice -n 19 du -sh /srv',
+    'find /srv -type f -print0 | xargs -0 -r stat -c %s --',
     'command -v docker >/dev/null', 'LC_ALL=C sort /etc/group', 'x=$(hostname -f); echo "$x"',
-    'for f in /etc/*.conf; do stat -c %n -- "$f"; done', 'if [ -r /etc/x ]; then cat /etc/x; fi',
+    'for f in a b; do stat -c %n -- "/etc/$f.conf"; done', 'if [ -r /etc/x ]; then cat /etc/x; fi',
     'case "$a" in x|y) echo x;; (z) echo z;; *) :;; esac', '. /etc/os-release',
     'while read -r l; do echo "$l"; done < /etc/hosts', "echo '$(rm -f /x)'",
     'echo "a\\$(rm)"', "grep -c x /var/log/syslog", 'tail -n 20 /var/log/syslog',
@@ -175,7 +176,7 @@ def test_command_rules_are_enforced(body):
     'ls >/dev/null 2>&1', 'ls 1>&-', "printf '%s\\n' \"$x\"", 'echo $((1 + 2 * 3))',
     'echo "${x:-none}" "${#x}" "${x%.conf}"', 'LC_ALL=C TZ=UTC date -u +%s',
     "awk -v n=x 'BEGIN{print n}'", 'find /etc -name "*.conf" -type f -print',
-    "openssl x509 -in \"$f\" -noout -subject",
+    "openssl x509 -in \"/etc/ssl/$f\" -noout -subject",
 ])
 def test_read_only_forms_pass(body):
     assert problems(body) == [], body
@@ -260,6 +261,101 @@ RECHECK_2 = [
     'find /x ${IM_PRUNE}x -print',
     'x=cp; cat < "/dev/t$x/127.0.0.1/9"', 'd=/dev; cat < "$d/tcp/127.0.0.1/9"',
 ]
+SOCKET_SPLITS = [
+    'd=/dev/t; cat < "${d}cp/127.0.0.1/9"', 'd=/dev/tc; cat < "${d}p/127.0.0.1/9"',
+    'd=/de; cat < "${d}v/tcp/127.0.0.1/9"', 'a=/de; b=v/t; c=cp/127.0.0.1/9; cat < "$a$b$c"',
+    'a=/de; b=v/t; c=cp/127.0.0.1/9; cat < $a$b$c',
+]
+DEVICE_PATHS = [
+    "awk '{print}' //de[v]/x", "awk '{print}' /proc/self/root/dev/zero",
+    'cat //dev/watchdog', 'cat /proc/self/root/dev/watchdog', 'head -c1 /dev/./watchdog',
+    'awk 1 /proc/1/fd/0', "awk '1' /proc/1/fd/0", 'cat "/$x"', 'cat < "$f"',
+    'find / -type c | xargs cat', 'find / -type c -print0 | xargs -0 cat --',
+    'cat /dev/watchdog', 'cat < /dev/watchdog', 'cat /dev', 'cat /etc/../dev/watchdog',
+    'cat dev/watchdog', 'cat /de*/watchdog', 'cat /[!x]ev/watchdog', 'cat /[^x]ev/watchdog',
+    'cat /proc/*/root/etc/x', 'cat /proc/self/cwd/x', 'cat /p*/self/f?/0',
+    'cat /proc/self/task/1/root/dev/watchdog', 'cat /{dev,etc}/watchdog', 'cat ~sys/watchdog',
+    'cat "$d/x"', 'cat "/proc/$p/root"', 'cat "/proc/$p/status"', 'cat "/sys/$x"',
+    'cat "/de$x"', 'cat "/etc$x"', 'cat /etc/$f', 'cat -- "$f"', 'cat -- $f',
+    'cat "/./$x"', 'cat "/etc/../$x"', 'cat "/etc/$f/../../dev/watchdog"', 'cat /e*/"$x"',
+    'stat -c %n -- "$f"', 'for f in /etc/*.conf; do stat -c %n -- "$f"; done',
+    'grep -c x "$f"', 'grep -e x "$f"', 'sed -n p "$f"', 'sed -n -e p /dev/watchdog',
+    'sort "/dev/$x"', 'wc -l /dev/watchdog', 'tail -n 1 /dev/watchdog', 'zcat -f /dev/sda',
+    'sha256sum /dev/sda', 'readlink /proc/1/root/x', 'uniq /dev/watchdog',
+    'cut -c1 /dev/watchdog', 'comm /etc/x /dev/watchdog', 'column -t /dev/watchdog',
+    'last -f /dev/watchdog', 'last -f "$f"', 'ssh-keygen -l -f /dev/watchdog',
+    'openssl x509 -in /dev/watchdog -noout', 'openssl x509 -in "$f" -noout',
+    'perl "$IM_SIDECAR" /dev/watchdog', 'perl "$IM_SIDECAR" /proc/1/root/x',
+    'while read -r l; do :; done < "/etc/$f"', 'cat < /de[v]/watchdog',
+    'cat < /proc/self/root/dev/watchdog', 'wc -l < //dev/watchdog',
+]
+XARGS_INPUTS = [
+    'xargs -0 -r stat -c %s --', 'ls /etc | xargs -r cat --', 'echo /dev/watchdog | xargs cat --',
+    "find /etc -type f -name '*.conf' $IM_PRUNE -print | xargs -r cat --",
+    'find /etc -type f -print | xargs -r cat --', 'find /etc -type f -print0 | xargs -r cat --',
+    'find /etc -type f -print | xargs -0 -r cat --', 'find /etc -print0 | xargs -0 cat --',
+    'find /etc -type f $IM_PRUNE -print0 | xargs -0 cat --',
+    'find /etc -type f -o -print0 | xargs -0 cat --',
+    'find /etc ! -type f -print0 | xargs -0 cat --',
+    'find /etc -not -type f -print0 | xargs -0 cat --',
+    "find /etc '(' -type f -o -type c ')' -print0 | xargs -0 cat --",
+    'find /etc -print0 -o -type f -print0 | xargs -0 cat --',
+    'find /etc -type f | xargs -0 cat --', 'find /etc -type l -print0 | xargs -0 cat --',
+    "find /etc -type f -printf '/dev/watchdog\\0' | xargs -0 cat --",
+    'find /dev -type f -print0 | xargs -0 cat --', 'find "$d" -type f -print0 | xargs -0 cat --',
+    'find /proc/1/root/dev -type f -print0 | xargs -0 cat --',
+    'find -type f -print0 | xargs -0 cat --',
+    'find /etc -type f -print0 | sed p | xargs -0 cat --',
+    'find /etc -type f -print0 | xargs -0 cat -- < /etc/list',
+    'find /etc -type f -print0 | { xargs -0 cat --; } < /etc/list',
+    'find /etc -type f -print0 2>&1 | xargs -0 cat --',
+    'find /etc -type f -print0; echo /dev/watchdog | xargs -0 cat --',
+    'echo x /dev/watchdog | xargs grep -c --', 'echo x /dev/watchdog | xargs -0 grep -c --',
+    'find /etc -type f -print0 | xargs xargs -0 cat --',
+    'find /etc -type f -print0 | xargs -0 xargs cat --',
+    'find "/etc/$d" -type f -print0 | xargs -0 cat --',
+    'find /etc -type f -print0 | (xargs -0 cat --) < /etc/list',
+    'find /etc -type f -name -print0 | xargs -0 cat --',
+]
+
+
+@pytest.mark.parametrize('body', SOCKET_SPLITS + DEVICE_PATHS + XARGS_INPUTS)
+def test_path_rule_refuses(body):
+    assert problems(body, sidecar=HERE / 'x.pl'), body
+
+
+@pytest.mark.parametrize('body,reason', [
+    ('cat //dev/watchdog', '/dev'), ('cat /proc/self/root/dev/watchdog', '/proc'),
+    ('head -c1 /dev/./watchdog', '/dev'), ("awk '1' /proc/1/fd/0", '/proc'),
+    ('cat "/$x"', 'expansion'), ('cat < "$f"', 'redirect <'),
+    ('d=/de; cat < "${d}v/tcp/127.0.0.1/9"', 'redirect <'),
+    ('find / -type c -print0 | xargs -0 cat --', 'xargs'),
+    ('find /etc -type f -print | xargs -r cat --', 'xargs'),
+    ('cat /{dev,etc}/watchdog', '{'), ('cat /etc/../dev/watchdog', '..')])
+def test_path_rule_names_the_reason(body, reason):
+    found = problems(body)
+    assert len(found) == 1 and reason in found[0], found
+
+
+@pytest.mark.parametrize('body', [
+    'cat /etc/os-release', 'grep -c x "/var/log/$f"', 'ls 2>/dev/null', 'cat /etc/x 2>/dev/null',
+    "find /etc $IM_PRUNE -type f -name '*.conf' -print0 | xargs -0 -r cat --",
+    'find /etc /srv -xdev -type f -print0 2>/dev/null | xargs -0 -r sha256sum --',
+    'find /etc -type f -print0 | nice xargs -0 -n 50 wc -c --',
+    'find /etc -type f -print0 | xargs -0 grep -c x --',
+    'find /etc -type c -o -type f -print0 | xargs -0 cat --',
+    'find /etc -type f -print0 | xargs -0 sed -n p --',
+    'find /etc -type f -print0 | xargs -0 grep -c --',
+    "find /etc -type f $IM_PRUNE -print", 'find / -type c -print',
+    'cat /dev/null', 'cat < /dev/null', "awk '{print}' //dev/null", 'cat "/etc/$f"',
+    'grep /dev/sda /proc/mounts', 'grep -e "$p" /etc/fstab', 'cat /proc/net/tcp',
+    'cat /proc/1/status', 'readlink /proc/1/exe', 'readlink /proc/1/root', 'cat /etc/*.conf',
+    'sed -n p "/etc/$d/x.conf"', "awk '{print}' \"/etc/$f\"", 'echo x | tr -d /dev/',
+    'stat -c %n -- "/etc/$f"', 'cat -- "$IM_SIDECAR"', 'last -n 5 -f "/var/log/$f" | head',
+    'ssh-keygen -l -f /etc/ssh/x.pub', 'wc -l < /etc/passwd', 'ls -l /dev/disk/by-id',
+    'smartctl -a /dev/sda', 'echo /dev/tcp/x', '[ -c /dev/watchdog ]'])
+def test_path_rule_passes(body):
+    assert problems(body, sidecar=HERE / 'x.pl') == [], body
 
 
 @pytest.mark.parametrize('body', RECHECK_2)

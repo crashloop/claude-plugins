@@ -3,5 +3,5 @@
 # scope: host
 
 echo 'mysql -uroot -pPLANTED_ONE_1x9'
-head -c 1048576 /dev/zero | tr '\0' x
+yes x | head -c 2097152 | tr -d '\n'
 echo

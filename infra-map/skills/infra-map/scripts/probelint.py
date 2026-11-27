@@ -35,7 +35,7 @@ WRAPPERS = set(probecmds.WRAPPERS) | {'command'}
 VAR = re.compile(r'[a-z_][a-z0-9_]*')
 ARITH = re.compile(r'[0-9\s+*/%()<>=!&|^~?:-]*')
 BRACED = re.compile(r'#?([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(}|:[-=?+]|[-=?+]|##?|%%?)')
-SOCKETS = ('/dev/tcp', '/dev/udp')
+BARE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*}')
 LOG_LIMIT = 256
 
 
@@ -57,6 +57,7 @@ class Word:
         self.sq_only = False
         self.vars = []
         self.plain_refs = []  # True per expansion that is a bare $NAME or ${NAME}
+        self.fed = None  # xargs input only: True when a find of regular files feeds it
 
     @property
     def lit(self):
@@ -73,10 +74,11 @@ class Word:
         return not self.has_exp and self.plain == len(self.text)
 
 
-def dynamic_word(line):
+def dynamic_word(line, fed):
     """A word standing for arguments supplied at run time, as `xargs` appends them."""
     word = Word(line)
     word.text, word.has_exp, word.unq_exp, word.first_dyn = '\0', True, True, True
+    word.fed = fed
     return word
 
 
@@ -94,6 +96,11 @@ class Cmd:
         self.name = None
         self.uniq_c = False
         self.assigns = []
+        self.depth = 0  # compound commands open around it
+        self.stdin = False  # has an input redirect
+        self.merged = False  # has a >& duplication, such as 2>&1
+        self.xargs0 = None  # under xargs: True when each one has -0
+        self.feeds = False  # a find that prints only regular files, NUL-ended
 
 
 class Context:
@@ -229,10 +236,6 @@ class Parser:
                     w.plain += 1
         w.text = ''.join(buf)
         w.sq_only = quotes == 1 and not other and not w.has_exp
-        if any(dev in w.text for dev in SOCKETS):
-            self.bad('/dev/tcp and /dev/udp open sockets')
-        if re.search(r'/dev/[^\0]*\0|\0/*(tcp|udp)/', w.text):
-            self.bad('a /dev/ path must not hold an expansion')
         return w
 
     def expansion(self, w, buf, quoted, var=None, plain=False):
@@ -288,7 +291,7 @@ class Parser:
         elif nxt == '{':
             self.i = j + 1
             match = NAME.match(s, self.i)
-            bare = re.compile(r'[A-Za-z_][A-Za-z0-9_]*}').match(s, self.i) is not None
+            bare = BARE.match(s, self.i) is not None
             braced = BRACED.match(s, self.i)
             if not braced:
                 self.bad('only POSIX parameter expansions are allowed')
@@ -418,8 +421,8 @@ class Parser:
         if self.mode == 'pattern_sep':
             self.mode = 'start'
         elif self.stack and self.stack[-1] == 'paren':
-            self.stack.pop()
             self.end_command()
+            self.stack.pop()
             self.mode = 'after'
         elif self.sub and not self.stack:
             self.end_pipeline()
@@ -445,13 +448,21 @@ class Parser:
         if op in ('>', '>>', '>|'):
             if lit != '/dev/null':
                 self.bad(f'redirect to a file: {op}{show(target)}', line)
-        elif op in ('>&', '<&'):
+            return
+        self.cmd.stdin = self.cmd.stdin or op != '>&'
+        if op in ('>&', '<&'):
+            self.cmd.merged = self.cmd.merged or lit != '-'
             if lit is None or not (lit.isdigit() or lit == '-'):
                 self.bad(f'redirect {op} must name a file descriptor', line)
         elif op == '<>':
             self.bad('redirect <> opens a file for writing', line)
-        elif self.ctx.is_log(target):
-            self.cmd.reads_log = self.cmd.mentions_log = True
+        else:
+            problem = ('the target must be one literal word' if target.has_exp or target.glob
+                       else probecmds.path_problem(target))
+            if problem:
+                self.bad(f'redirect < {show(target)}: {problem}', line)
+            if self.ctx.is_log(target):
+                self.cmd.reads_log = self.cmd.mentions_log = True
 
     def on_word(self, w, line):
         mode, text = self.mode, w.text
@@ -560,6 +571,7 @@ class Parser:
             for name, _ in cmd.assigns:
                 self.check_name(name, cmd.line)
         if cmd and (cmd.words or cmd.redirs):
+            cmd.depth = len(self.stack)
             if cmd.words:
                 self.check_words(cmd, cmd.words, False)
             self.pipe.append(cmd)
@@ -584,6 +596,12 @@ class Parser:
                          '(awk, sort | uniq -c, wc, grep -c, head, tail)')
 
     # Command rules
+
+    def fed(self, cmd):
+        """True when `xargs -0` reads straight from a find that prints only regular files."""
+        prev = self.pipe[-1] if self.pipe else None
+        return bool(prev and prev.feeds and not prev.merged and prev.depth == cmd.depth
+                    and cmd.xargs0 and not cmd.stdin)
 
     def check_words(self, cmd, words, dyn_tail):
         """Applies rules 1, 3 and 4 to a command; `dyn_tail` adds xargs arguments."""
@@ -615,7 +633,7 @@ class Parser:
             name == 'grep' and has_flag(args, 'c', '--count'))
         cmd.uniq_c = name == 'uniq' and has_flag(args, 'c', '--count')
         if dyn_tail:
-            args.append(dynamic_word(cmd.line))
+            args.append(dynamic_word(cmd.line, self.fed(cmd)))
         probecmds.check(self.ctx, cmd, name, args)
 
 
