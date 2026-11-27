@@ -1,6 +1,8 @@
 """Tests for the shipped probes: every pack under `probes/`, and the base pack in detail."""
 import dataclasses
+import gzip
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -88,7 +90,24 @@ CONFIGS = HERE / 'fixtures' / 'configs'
 KEEP = {'nginx.conf': 'listen 443 ssl;', 'php-fpm-pool.conf': 'pm.max_children = 12',
         'my.cnf': 'user = backup', 'openvpn-server.conf': 'client-to-client',
         'rsyncd.conf': 'read only = yes', 'supervisord.conf': 'autorestart=true'}
-LOG_PROBES = {'base.pkg_history', 'base.auth_log'}
+# id: (scope, root, timeout, limit KB, mask), as the plan's table for the deep pack sets them.
+DEEP = {
+    'deep.filelist': ('both', 'yes', 900, 1048576, 'named'),
+    'deep.du': ('both', 'yes', 600, 1024, 'full'),
+    'deep.suid': ('both', 'yes', 600, 1024, 'full'),
+    'deep.caps': ('host', 'yes', 600, 256, 'full'),
+    'deep.pkg_verify': ('both', 'yes', 900, 4096, 'full'),
+    'deep.web_traffic': ('both', 'prefer', 600, 4096, 'full'),
+    'deep.rsync_traffic': ('both', 'prefer', 300, 1024, 'full'),
+    'deep.web_php': ('both', 'prefer', 600, 4096, 'full'),
+    'deep.web_hash': ('both', 'yes', 900, 65536, 'named'),
+    'deep.cpu_sample': ('host', 'no', 30, 256, 'full'),
+}
+FILELIST = SHIPPED / 'deep' / 'filelist.pl'
+# The original filelist.pl lives outside the plugin; a test compares against it when set.
+ORIGINAL_FILELIST = os.environ.get('IM_ORIGINAL_FILELIST', '')
+ACCESS_LOG = HERE / 'fixtures' / 'logs' / 'access-combined.log'
+LOG_PROBES = {'base.pkg_history', 'base.auth_log', 'deep.web_traffic', 'deep.rsync_traffic'}
 # Tools whose first run can load a kernel module, and the tests that show it is loaded.
 AUTOLOAD = {
     'iptables': ('/proc/net/ip_tables_names', '/sys/module/nf_tables'),
@@ -531,3 +550,112 @@ def test_log_readers_are_bounded(shipped, allowed):
                    item.body, allowed, cost='light', limit=4 * probelint.LOG_LIMIT,
                    sidecar=item.sidecar is not None))}
     assert LOG_PROBES <= flagged
+
+
+def test_deep_pack_is_complete(shipped):
+    got = {p.id: (p.scope, p.root, p.timeout, p.limit, p.mask) for p in shipped
+           if p.id.startswith('deep.')}
+    assert got == DEEP
+    filelist = next(p for p in shipped if p.id == 'deep.filelist')
+    assert filelist.sidecar == FILELIST
+
+
+def test_deep_probes_are_heavy(shipped):
+    deep = [p for p in shipped if p.id.startswith('deep.')]
+    assert deep and all(p.cost == 'heavy' for p in deep)
+
+
+def file_tree(root):
+    """Builds a small tree: a kept folder, a pruned one, a look-alike sibling and a link."""
+    for rel in ('keep/a.txt', 'keep/sub/b.txt', 'skip/c.txt', 'skip/deep/d.txt',
+                'skipper/e.txt', 'odd\tname.txt'):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel, encoding='utf-8')
+    (root / 'keep' / 'link').symlink_to('../skip')
+
+
+def filelist_rows(script, root, *extra):
+    """Runs a filelist.pl on `root`; returns its rows, the access time column blanked.
+
+    Each walk reads the folders, which can move their access times.
+    """
+    cmd = ['perl', str(script), str(root), 'ext2,ext3,ext4,xfs,btrfs,tmpfs', *extra]
+    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr.decode(errors='replace')
+    rows = [row.split('\t') for row in proc.stdout.decode().splitlines()]
+    return ['\t'.join(r[:13] + [''] + r[14:]) if len(r) == 16 else '\t'.join(r)
+            for r in rows]
+
+
+def test_filelist_prunes_excluded_paths(tmp_path):
+    file_tree(tmp_path)
+    skip = tmp_path / 'skip'
+    rows = filelist_rows(FILELIST, tmp_path, f'/nowhere\n{skip}/\n')
+    paths = [row.split('\t')[14] for row in rows[1:-1]]
+    assert not [p for p in paths if p == str(skip) or p.startswith(f'{skip}/')]
+    assert f'{tmp_path}/skipper/e.txt' in paths and f'{tmp_path}/keep/sub/b.txt' in paths
+    # The link is listed, never followed into the pruned folder.
+    assert f'{tmp_path}/keep/link' in paths
+    assert rows[-1] == f'# END entries={len(paths)} errors=0'
+
+
+@pytest.mark.skipif(not Path(ORIGINAL_FILELIST).is_file() or not ORIGINAL_FILELIST,
+                    reason='set IM_ORIGINAL_FILELIST to the original filelist.pl')
+def test_filelist_matches_the_original(tmp_path):
+    file_tree(tmp_path)
+    ours = filelist_rows(FILELIST, tmp_path)
+    assert ours == filelist_rows(Path(ORIGINAL_FILELIST), tmp_path)
+    assert ours == filelist_rows(FILELIST, tmp_path, '')
+
+
+def test_du_walks_each_start_and_sums_two_levels(shipped, tmp_path):
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    (fake / 'find').write_text(
+        '#!/bin/sh\ncase "$*" in *-maxdepth*) exit 0 ;; esac\n'
+        r"printf 'd\t4\t\nd\t4\ta\nf\t8\ta/x\nd\t4\ta/b\nf\t16\ta/b/c/y\nf\t2\ttop\n'" '\n',
+        encoding='utf-8')
+    (fake / 'find').chmod(0o755)
+    probe = next(p for p in shipped if p.id == 'deep.du')
+    code, out = run_body(probe, f'{fake}:/usr/bin:/bin')
+    assert code == 0
+    assert parts(out)['start /'] == ['38\t.', '32\ta', '20\ta/b']
+
+
+def awk_program(body):
+    """The one single-quoted program of the awk that a log pipeline feeds."""
+    found = re.findall(r"LC_ALL=C awk '([^']*)'", body)
+    assert len(found) == 1
+    return found[0]
+
+
+def test_web_traffic_awk_on_a_sample_log(shipped, tmp_path):
+    lines = ACCESS_LOG.read_text(encoding='utf-8').splitlines(keepends=True)
+    assert len(lines) == 30
+    (tmp_path / 'access.log').write_text(''.join(lines[15:]), encoding='utf-8')
+    with gzip.open(tmp_path / 'access.log.2.gz', 'wt', encoding='utf-8') as out:
+        out.write(''.join(lines[:15]))
+    probe = next(p for p in shipped if p.id == 'deep.web_traffic')
+    unzip = subprocess.run(['zcat', '-f', 'access.log.2.gz', 'access.log'], cwd=tmp_path,
+                           capture_output=True, timeout=30, check=True)
+    proc = subprocess.run(['awk', awk_program(probe.body)], input=unzip.stdout,
+                          env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'},
+                          capture_output=True, timeout=30, check=True)
+    out = proc.stdout.decode()
+    rows = out.splitlines()
+    assert 'total 30 7150' in rows and 'unparsed 0' in rows
+    assert sorted(r for r in rows if r.startswith('day ')) == [
+        'day 2026-11-10 12 2800 3', 'day 2026-11-11 10 2650 2', 'day 2026-11-12 8 1700 4']
+    assert sorted(r for r in rows if r.startswith('hour ')) == [
+        'hour 2026-11-10 08 6 1400', 'hour 2026-11-10 09 6 1400',
+        'hour 2026-11-11 13 10 2650', 'hour 2026-11-12 23 8 1700']
+    assert sorted(r for r in rows if r.startswith('status ')) == [
+        'status 200 20', 'status 301 3', 'status 404 5', 'status 500 2']
+    segments = [r for r in rows if r.startswith('segment ')]
+    # Ties go by name: ".env" sorts before "/", the segment of the bare root path.
+    assert segments[:5] == ['segment 01 15 1650 api', 'segment 02 5 5000 static',
+                            'segment 03 3 300 index.html', 'segment 04 1 50 .env',
+                            'segment 05 1 0 /']
+    assert len(segments) == 10
+    assert not re.search(r'192\.0\.2|198\.51\.100|203\.0\.113|Mozilla|id=3', out)
