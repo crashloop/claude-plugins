@@ -48,8 +48,14 @@ def _is_ip(v):
     return isinstance(v, str)
 
 
-def _is_abs(v):
-    return isinstance(v, str) and v.startswith('/') and '\0' not in v and '\n' not in v
+# A normalised absolute path: no empty, `.` or `..` segment, no shell, glob or control
+# character. The bootstrap embeds these in `$IM_PRUNE` and `$IM_EXCLUDE` (no `|` either).
+EXCLUDE = re.compile(r'^(/[^/\s\x00-\x1f\x7f\'"$*?\[\]\\`|]+)+\Z')
+
+
+def _is_exclude(v):
+    return (isinstance(v, str) and EXCLUDE.match(v) is not None
+            and not any(part in ('.', '..') for part in v.split('/')))
 
 
 def _check_list(value, path, check, errors, want):
@@ -169,7 +175,8 @@ def validate(doc):
     if 'profile' in doc and doc['profile'] not in ('quick', 'deep'):
         errors.append('profile: expected "quick" or "deep"')
     if 'exclude' in doc:
-        _check_list(doc['exclude'], 'exclude', _is_abs, errors, 'an absolute path')
+        _check_list(doc['exclude'], 'exclude', _is_exclude, errors,
+                    'a normalised absolute path with no shell or glob character')
     if 'heavy_blackout' in doc:
         _check_list(doc['heavy_blackout'], 'heavy_blackout',
                     lambda v: isinstance(v, str) and BLACKOUT.match(v), errors,
@@ -190,6 +197,15 @@ def _reject_constant(name):
     raise ValueError(f'non-finite number {name}')
 
 
+def _unique_keys(pairs):
+    doc = {}
+    for key, value in pairs:
+        if key in doc:
+            raise ValueError(f'duplicate key "{key}"')
+        doc[key] = value
+    return doc
+
+
 def load_target(path):
     """Reads and validates a target file.
 
@@ -204,7 +220,7 @@ def load_target(path):
     """
     try:
         text = Path(path).read_text(encoding='utf-8')
-        doc = json.loads(text, parse_constant=_reject_constant)
+        doc = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique_keys)
     except (OSError, ValueError) as exc:
         raise TargetError([f'(file): {exc}']) from exc
     errors = validate(doc)

@@ -55,6 +55,41 @@ def test_bad_values_are_named():
         assert sum(e.startswith(path + ':') for e in errors) == 1, (path, errors)
 
 
+@pytest.mark.parametrize('path', [
+    '/', '/home/', '/home//x', '/home/./x', '/home/../x', '/home/x/..', '/home/x/.',
+    '/home/x y', '/home/\tx', '/home/x\n', "/home/'x", '/home/"x', '/home/$x', '/home/*',
+    '/home/x?', '/home/[x]', '/home/x]', '/home/\\x', '/home/`x`', '/home/x|y', '/home/\x7f',
+    'home/x', '', '//x',
+])
+def test_exclude_paths_must_be_normalised_and_plain(path):
+    doc = minimal()
+    doc['exclude'] = ['/srv/ok', path]
+    errors = target.validate(doc)
+    assert [e.split(':')[0] for e in errors] == ['exclude[1]'], errors
+
+
+@pytest.mark.parametrize('path', ['/home/um', '/srv/a.b/c-d_e', '/var/lib/x@y+z', '/a'])
+def test_plain_exclude_paths_pass(path):
+    doc = minimal()
+    doc['exclude'] = [path]
+    assert target.validate(doc) == []
+
+
+@pytest.mark.parametrize('text', [
+    '{"schema": 1, "id": "lab", "hosts": [{"id": "web"}], "exclude": ["/a"], "exclude": []}',
+    '{"schema": 1, "id": "lab", "id": "lab", "hosts": [{"id": "web"}]}',
+    '{"schema": 1, "id": "lab", "hosts": [{"id": "web", "ssh": "a", "ssh": "b"}]}',
+    '{"schema": 1, "id": "lab", "hosts": [{"id": "web"}], "outside": {"ports": [1], '
+    '"ports": [2]}}',
+])
+def test_duplicate_keys_are_refused(tmp_path, text):
+    path = tmp_path / 'target.json'
+    path.write_text(text, encoding='utf-8')
+    with pytest.raises(target.TargetError) as err:
+        target.load_target(path)
+    assert 'duplicate key' in str(err.value)
+
+
 def test_booleans_and_nan_are_not_numbers():
     doc = minimal()
     doc['schema'] = True
