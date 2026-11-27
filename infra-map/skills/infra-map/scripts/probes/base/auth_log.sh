@@ -5,7 +5,12 @@
 # timeout: 30
 
 # Files are named oldest first, so the first and last lines give the range. Accepted logins
-# are listed in full; failures are counted, with the 20 busiest sources.
+# are listed in full; failures are counted, with the 20 busiest sources. busybox zcat -f
+# refuses plain text, which would leave counts of the compressed files alone, as if whole.
+if ! printf x | zcat -f >/dev/null 2>&1; then
+    echo '## unsupported: zcat -f refuses plain text (busybox)'
+    exit 0
+fi
 zcat -f /var/log/auth.log.12.gz /var/log/auth.log.11.gz /var/log/auth.log.10.gz \
     /var/log/auth.log.9.gz /var/log/auth.log.8.gz /var/log/auth.log.7.gz \
     /var/log/auth.log.6.gz /var/log/auth.log.5.gz /var/log/auth.log.4.gz \

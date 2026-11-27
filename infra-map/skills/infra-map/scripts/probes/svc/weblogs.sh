@@ -39,11 +39,23 @@ for p in $paths; do
                 printf '%s\n' "$files"
                 oldest=$(printf '%s\n' "$files" | head -n 1 | cut -d ' ' -f 3-)
                 newest=$(printf '%s\n' "$files" | tail -n 1 | cut -d ' ' -f 3-)
+                # zcat for compressed files only: busybox zcat -f refuses plain text.
                 {
                     echo first
-                    find /var/log /usr/local/nginx/logs /usr/local/openresty/nginx/logs \
-                        $IM_PRUNE -xdev -type f -path "$oldest" -print0 2>/dev/null \
-                        | xargs -0 -r zcat -f -- | head -n 1
+                    case "$oldest" in
+                        *.gz)
+                            find /var/log /usr/local/nginx/logs \
+                                /usr/local/openresty/nginx/logs $IM_PRUNE -xdev -type f \
+                                -path "$oldest" -print0 2>/dev/null \
+                                | xargs -0 -r zcat -f -- | head -n 1
+                            ;;
+                        *)
+                            find /var/log /usr/local/nginx/logs \
+                                /usr/local/openresty/nginx/logs $IM_PRUNE -xdev -type f \
+                                -path "$oldest" -print0 2>/dev/null \
+                                | xargs -0 -r head -n 1 --
+                            ;;
+                    esac
                     echo last
                     case "$newest" in
                         *.gz)

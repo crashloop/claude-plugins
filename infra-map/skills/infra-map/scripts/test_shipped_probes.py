@@ -912,6 +912,51 @@ def test_busybox_logs_are_unsupported_never_miscounted(shipped, tmp_path, probe_
     assert out.splitlines() == [log + ' unsupported: zcat -f refuses plain text (busybox)']
 
 
+def busy_path(tmp_path, *extra):
+    """A PATH whose zcat, find and xargs are busybox, then `extra` folders, then the system."""
+    busy = tmp_path / 'busy'
+    busy.mkdir()
+    for tool in ('zcat', 'find', 'xargs'):
+        (busy / tool).symlink_to(BUSYBOX)
+    return ':'.join([str(busy), *map(str, extra), '/usr/bin', '/bin'])
+
+
+@pytest.mark.skipif(BUSYBOX is None, reason='needs busybox')
+def test_weblogs_reads_a_plain_oldest_file_under_busybox(shipped, tmp_path):
+    fake, edits = nginx_fixture(tmp_path)
+    plain = tmp_path / 'log' / 'nginx' / 'access.log'
+    os.utime(plain, (1, 1))  # the plain file is the oldest: its first line is read
+    item = edited(next(p for p in shipped if p.id == 'svc.weblogs'), edits)
+    _, gnu = run_body(item, f'{fake}:/usr/bin:/bin')
+    code, busy = run_body(item, busy_path(tmp_path, fake))
+    assert code == 0
+    first = [line for line in gnu.splitlines() if line.startswith('first ')]
+    assert first and 'unknown' not in first[0]
+    assert busy == gnu
+
+
+def auth_fixture(tmp_path):
+    """An auth log with a plain and a gz rotation; returns the body edits."""
+    logs = tmp_path / 'log'
+    logs.mkdir()
+    row = ('Nov 2{} 08:00:0{} web sshd[7]: Accepted publickey for bob from 192.0.2.{} '
+           'port 50000 ssh2\n')
+    (logs / 'auth.log').write_text(row.format(7, 1, 1) + row.format(7, 2, 2))
+    with gzip.open(logs / 'auth.log.2.gz', 'wt') as out:
+        out.write(row.format(5, 1, 3))
+    return {'/var/log': str(logs)}
+
+
+@pytest.mark.skipif(BUSYBOX is None, reason='needs busybox')
+def test_auth_log_is_unsupported_under_busybox_never_partial(shipped, tmp_path):
+    item = edited(next(p for p in shipped if p.id == 'base.auth_log'), auth_fixture(tmp_path))
+    _, gnu = run_body(item, '/usr/bin:/bin')
+    code, busy = run_body(item, busy_path(tmp_path))
+    assert 'lines 3' in gnu.splitlines()
+    assert code == 0
+    assert busy.splitlines() == ['## unsupported: zcat -f refuses plain text (busybox)']
+
+
 CUSTOM_LOG = [  # $remote_addr after "$request": the old status key was the address
     '- - [10/Nov/2026:08:00:01 +0000] "GET /a HTTP/1.1" 192.0.2.55 200 100 "-" "x"',
     '- - [10/Nov/2026:08:00:02 +0000] "GET /b HTTP/1.1" 2001:db8::5 200 100 "-" "x"',
