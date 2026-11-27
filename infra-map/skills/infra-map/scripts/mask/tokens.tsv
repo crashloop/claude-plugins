@@ -1,0 +1,59 @@
+# infra-map secret mask: token patterns, converted from gitleaks.
+# Source: gitleaks v8.30.1, commit 83d9cd684c87d95d656c1458ef04895a7f1cbd8e,
+# config/gitleaks.toml. MIT licence: see LICENSE-gitleaks. Refresh with import_gitleaks.py.
+# Columns, tab-separated: id regex sample expect. Regex cells may pass 100 characters.
+# Each sample carries one ~ that the tests remove, so no scanner reads it as a live token.
+# expect: the sample with a section sign where the fingerprint stands.
+aws-access-token	\b(?<s>(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\b	found A~KIAPLANTED234567ZZZ in env	found § in env
+alibaba-access-key-id	\b(?<s>LTAI(?i)[a-z0-9]{20})(?:[\x60'"\s;]|\\[nr]|$)	found L~TAIPLANTED0100000000000 in env	found § in env
+gcp-api-key	\b(?<s>AIza[\w-]{35})(?:[\x60'"\s;]|\\[nr]|$)	maps key A~IzaPLANTED_020000000000000000000000000 end	maps key § end
+azure-ad-client-secret	(?:^|[\\'"\x60\s>=:(,)])(?<s>[a-zA-Z0-9_~.]{3}\dQ~[a-zA-Z0-9_~.-]{31,34})(?:$|[\\'"\x60\s<),])	secret a~bc8Q~PLANTED0300000000000000000000000 end	secret § end
+digitalocean-pat	\b(?<s>dop_v1_[a-f0-9]{64})(?:[\x60'"\s;]|\\[nr]|$)	found d~op_v1_000000000000000000000000000000000000000000000000000000000000000a end	found § end
+digitalocean-access-token	\b(?<s>doo_v1_[a-f0-9]{64})(?:[\x60'"\s;]|\\[nr]|$)	found d~oo_v1_00000000000000000000000000000000000000000000000000000000000000ab end	found § end
+heroku-api-key-v2	\b(?<s>(?<s>HRKU-AA[0-9a-zA-Z_-]{58}))(?:[\x60'"\s;]|\\[nr]|$)	found H~RKU-AAPLANTED040000000000000000000000000000000000000000000000000 end	found § end
+cloudflare-origin-ca-key	\b(?<s>v1\.0-[a-f0-9]{24}-[a-f0-9]{146})(?:[\x60'"\s;]|\\[nr]|$)	found v~1.0-00000000000000000000000a-0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a end	found § end
+github-pat	(?<s>ghp_[0-9a-zA-Z]{36})	remote g~hp_PLANTED05000000000000000000000000000 end	remote § end
+github-fine-grained-pat	(?<s>github_pat_\w{82})	remote g~ithub_pat_PLANTED_06000000000000000000000000000000000000000000000000000000000000000000000000 end	remote § end
+github-oauth	(?<s>gho_[0-9a-zA-Z]{36})	remote g~ho_PLANTED07000000000000000000000000000 end	remote § end
+github-app-token	(?<s>(?:ghu|ghs)_[0-9a-zA-Z]{36})	remote g~hs_PLANTED08000000000000000000000000000 end	remote § end
+github-refresh-token	(?<s>ghr_[0-9a-zA-Z]{36})	remote g~hr_PLANTED09000000000000000000000000000 end	remote § end
+gitlab-pat	(?<s>glpat-[\w-]{20})	remote g~lpat-PLANTED_100000000000 end	remote § end
+gitlab-ptt	(?<s>glptt-[0-9a-f]{40})	trigger g~lptt-00000000000000000000000000000000000000ac end	trigger § end
+gitlab-deploy-token	(?<s>gldt-[0-9a-zA-Z_\-]{20})	remote g~ldt-PLANTED_110000000000 end	remote § end
+gitlab-runner-authentication-token	(?<s>glrt-[0-9a-zA-Z_\-]{20})	runner g~lrt-PLANTED_120000000000 end	runner § end
+slack-bot-token	(?<s>xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*)	bot x~oxb-1234567890-1234567890-PLANTED13abc end	bot § end
+slack-user-token	(?<s>xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,34})	user x~oxp-1234567890-1234567890-1234567890-PLANTED14000000000000000000000 end	user § end
+slack-app-token	(?<s>(?i)xapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+)	app x~app-1-APLANTED15-1234567890-planted15abc end	app § end
+slack-webhook-url	(?<s>(?:https?://)?hooks.slack.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{43,56})	post h~ttps://hooks.slack.com/services/TPLANTED16/BPLANTED16/0000000000000000000000 end	post § end
+microsoft-teams-webhook	(?<s>https://[a-z0-9]+\.webhook\.office\.com/webhookb2/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}@[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12})	post h~ttps://acme.webhook.office.com/webhookb2/planted1-0000-0000-0000-000000000000@planted1-0000-0000-0000-000000000000/IncomingWebhook/planted1700000000000000000000000/planted1-0000-0000-0000-000000000000 end	post § end
+discord-api-token	(?i)(?:discord)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(?<s>[a-f0-9]{64})(?:[\x60'"\s;]|\\[nr]|$)	discord_app: 0~0000000000000000000000000000000000000000000000000000000000000ad	discord_app: §
+telegram-bot-api-token	(?i)(?:telegr)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(?<s>[0-9]{5,16}:(?-i:A)[a-z0-9_\-]{34})(?:[\x60'"\s;]|\\[nr]|$)	telegram_bot: 1~234567890:APLANTED_18000000000000000000000000	telegram_bot: §
+stripe-access-token	\b(?<s>(?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99})(?:[\x60'"\s;]|\\[nr]|$)	charge s~k_live_PLANTED19000000000000000 end	charge § end
+square-access-token	\b(?<s>(?:EAAA|sq0atp-)[\w-]{22,60})(?:[\x60'"\s;]|\\[nr]|$)	pay E~AAAPLANTED_2000000000000000000000 end	pay § end
+shopify-access-token	(?<s>shpat_[a-fA-F0-9]{32})	shop s~hpat_000000000000000000000000000000ae end	shop § end
+sendgrid-api-token	\b(?<s>SG\.(?i)[a-z0-9=_\-\.]{66})(?:[\x60'"\s;]|\\[nr]|$)	mail S~G.PLANTED21.00000000000000000000000000000000000000000000000000000000 end	mail § end
+mailgun-private-api-token	(?i)(?:mailgun)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(?<s>key-[a-f0-9]{32})(?:[\x60'"\s;]|\\[nr]|$)	mailgun_api: k~ey-000000000000000000000000000000af	mailgun_api: §
+mailchimp-api-key	(?i)(?:MailchimpSDK.initialize|mailchimp)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(?<s>[a-f0-9]{32}-us\d\d)(?:[\x60'"\s;]|\\[nr]|$)	mailchimp_api: 0~00000000000000000000000000000a1-us12	mailchimp_api: §
+twilio-api-key	(?<s>SK[0-9a-fA-F]{32})	sms S~K000000000000000000000000000000a2 end	sms § end
+sendinblue-api-token	\b(?<s>xkeysib-[a-f0-9]{64}\-(?i)[a-z0-9]{16})(?:[\x60'"\s;]|\\[nr]|$)	mail x~keysib-00000000000000000000000000000000000000000000000000000000000000a3-planted22abcdefg end	mail § end
+npm-access-token	(?i)\b(?<s>npm_[a-z0-9]{36})(?:[\x60'"\s;]|\\[nr]|$)	registry n~pm_PLANTED23000000000000000000000000000 end	registry § end
+pypi-upload-token	(?<s>pypi-AgEIcHlwaS5vcmc[\w-]{50,1000})	upload p~ypi-AgEIcHlwaS5vcmcPLANTED_2400000000000000000000000000000000000000000000000000 end	upload § end
+rubygems-api-token	\b(?<s>rubygems_[a-f0-9]{48})(?:[\x60'"\s;]|\\[nr]|$)	push r~ubygems_0000000000000000000000000000000000000000000000a4 end	push § end
+openai-api-key	\b(?<s>sk-(?:proj|svcacct|admin)-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})\b|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20})(?:[\x60'"\s;]|\\[nr]|$)	llm s~k-PLANTED2500000000000T3BlbkFJPLANTED2500000000000 end	llm § end
+anthropic-api-key	\b(?<s>sk-ant-api03-[a-zA-Z0-9_\-]{93}AA)(?:[\x60'"\s;]|\\[nr]|$)	llm s~k-ant-api03-PLANTED_2600000000000000000000000000000000000000000000000000000000000000000000000000000000000AA end	llm § end
+anthropic-admin-api-key	\b(?<s>sk-ant-admin01-[a-zA-Z0-9_\-]{93}AA)(?:[\x60'"\s;]|\\[nr]|$)	llm s~k-ant-admin01-PLANTED_2700000000000000000000000000000000000000000000000000000000000000000000000000000000000AA end	llm § end
+huggingface-access-token	\b(?<s>hf_(?i:[a-z]{34}))(?:[\x60'"\s;]|\\[nr]|$)	hub h~f_PLANTEDhubxxxxxxxxxxxxxxxxxxxxxxxx end	hub § end
+perplexity-api-key	\b(?<s>pplx-[a-zA-Z0-9]{48})(?:[\x60'"\s;]|\\[nr]|$|\b)	llm p~plx-PLANTED28000000000000000000000000000000000000000 end	llm § end
+jwt	\b(?<s>ey[a-zA-Z0-9]{17,}\.ey[a-zA-Z0-9\/\\_-]{17,}\.(?:[a-zA-Z0-9\/\\_-]{10,}={0,2})?)(?:[\x60'"\s;]|\\[nr]|$)	bearer e~yPLANTED29header00000.eyPLANTED29payload0000.PLANTED29sig00 end	bearer § end
+age-secret-key	(?<s>AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58})	age A~GE-SECRET-KEY-1PLANTED300000000000000000000000000000000000000000000000000 end	age § end
+hashicorp-tf-api-token	(?<s>(?i)[a-z0-9]{14}\.(?-i:atlasv1)\.[a-z0-9\-_=]{60,70})	tf P~LANTED3100000.atlasv1.PLANTED310000000000000000000000000000000000000000000000000000000 end	tf § end
+vault-service-token	\b(?<s>(?:hvs\.[\w-]{90,120}|s\.(?i:[a-z0-9]{24})))(?:[\x60'"\s;]|\\[nr]|$)	vault h~vs.PLANTED_32000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 end	vault § end
+doppler-api-token	(?<s>dp\.pt\.(?i)[a-z0-9]{43})	doppler d~p.pt.PLANTED330000000000000000000000000000000000 end	doppler § end
+grafana-service-account-token	(?i)\b(?<s>glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8})(?:[\x60'"\s;]|\\[nr]|$)	grafana g~lsa_PLANTED3400000000000000000000000_0000000a end	grafana § end
+sentry-user-token	\b(?<s>sntryu_[a-f0-9]{64})(?:[\x60'"\s;]|\\[nr]|$)	sentry s~ntryu_00000000000000000000000000000000000000000000000000000000000000a5 end	sentry § end
+databricks-api-token	\b(?<s>dapi[a-f0-9]{32}(?:-\d)?)(?:[\x60'"\s;]|\\[nr]|$)	dbx d~api000000000000000000000000000000a6 end	dbx § end
+linear-api-key	(?<s>lin_api_(?i)[a-z0-9]{40})	linear l~in_api_PLANTED350000000000000000000000000000000 end	linear § end
+postman-api-token	\b(?<s>PMAK-(?i)[a-f0-9]{24}\-[a-f0-9]{34})(?:[\x60'"\s;]|\\[nr]|$)	postman P~MAK-00000000000000000000000a-00000000000000000000000000000000a7 end	postman § end
+pulumi-api-token	\b(?<s>pul-[a-f0-9]{40})(?:[\x60'"\s;]|\\[nr]|$)	pulumi p~ul-00000000000000000000000000000000000000a8 end	pulumi § end
+1password-service-account-token	(?<s>ops_eyJ[a-zA-Z0-9+/]{250,}={0,3})	op o~ps_eyJPLANTED3600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 end	op § end
+generic-api-key	(?i)(?:access|auth|(?-i:[Aa]pi|API)|credential|creds|key|passw(?:or)?d|secret|token)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(?![a-zA-Z_.-]+(?:[\x60'"\s;]|\\[nr]|$))(?<s>[\w.=-]{10,150}|[a-z0-9][a-z0-9+/]{11,}={0,3})(?:[\x60'"\s;]|\\[nr]|$)	client_access: P~LANTED_3700000000000000	client_access: §

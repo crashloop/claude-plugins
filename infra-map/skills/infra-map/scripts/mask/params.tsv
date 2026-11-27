@@ -1,0 +1,80 @@
+# infra-map secret mask: credential parameters by command.
+# Columns, tab-separated: id kind regex sample expect. Rows run in order; a value that an
+# earlier row masked is never masked again. Regex cells may pass 100 characters.
+# kind: flag pos env header url config, or blank (the capture becomes REDACTED).
+# regex: Perl, the secret inside the named capture s, no other capturing group.
+# Macros: {V} one shell word, s inside the quotes; {A} the rest of the logical line;
+# {K} a word that makes a name a secret holder (pass, pwd, secret, token, api key, auth).
+# sample: one line the row must mask; expect: the same line with a section sign where the
+# fingerprint or REDACTED stands.
+blank-pubkey-comment	blank	(?:^|\s)(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp\d+|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+AAAA[A-Za-z0-9+/]+=*\s+(?<s>\S(?:.*\S)?)\s*$	ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePublicKeyBody admin@laptop	ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePublicKeyBody §
+blank-keygen-comment	blank	^\d+\s+(?:SHA256|MD5):\S+\s+(?<s>\S(?:.*\S)?)\s+\((?:RSA|DSA|ECDSA|ED25519|ECDSA-SK|ED25519-SK)\)\s*$	256 SHA256:ExampleFingerprintBodyAbCdEfGhIjKlMnOpQrStU backup key of ops (ED25519)	256 SHA256:ExampleFingerprintBodyAbCdEfGhIjKlMnOpQrStU § (ED25519)
+blank-gecos	blank	^[^:\s]+:[^:]*:\d+:\d+:(?<s>[^:]+):[^:]*:[^:]*$	jdoe:x:1001:1001:Jane Doe,Room 4,,:/home/jdoe:/bin/bash	jdoe:x:1001:1001:§:/home/jdoe:/bin/bash
+blank-auth-users	blank	(?i)^\s*auth\s+users\s*=\s*(?<s>\S(?:.*\S)?)\s*$	    auth users = backup, @operators	    auth users = §
+config-shadow	config	^[\w.-]+:(?<s>\$[^:\s]+|[./0-9A-Za-z]{13}):\d*:	svc:$6$PLANTED_1$abcdefghijklmnopqrstuv:19700:0:99999:7:::	svc:§:19700:0:99999:7:::
+config-pgpass	config	^(?:[^:\s\\]|\\.)+:(?:\d+|\*):(?:[^:\\]|\\.)*:(?:[^:\\]|\\.)*:(?<s>.+)$	db.internal:5432:*:report:PLANTED_2	db.internal:5432:*:report:§
+config-rsyncd-secrets	config	^@?[\w.-]+:(?!//)(?<s>[^:\s]+)\s*$	backup:PLANTED_3	backup:§
+config-space	config	(?i)^\s*(?:requirepass|masterauth|rpcpassword|bindpw|rootpw|auth_pass|sasl_password)\s+(?!=)(?<s>\S(?:.*\S)?)\s*$	requirepass PLANTED_5	requirepass §
+config-line	config	^\s*(?:-\s+)?(?:(?:export|set|readonly|local|declare(?:\s+-\w+)?|var|let|const|my|our)\s+)?[$@]?(?:[\w$]+(?:->|::))*(?!(?:OLD)?PWD\s*=)[\w.-]*{K}[\w.-]*\s*(?::=|=>|=|:(?!:))\s*(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	db_password = PLANTED_6 has spaces	db_password = §
+config-netrc	config	(?:\b(?:machine|default)\b{A}\s(?:password|passwd|account)|^\s*password)\s+(?![=:-]){V}	machine ftp.example login deploy password PLANTED_4	machine ftp.example login deploy password §
+config-setenv	config	(?i)^\s*(?:SetEnv|fastcgi_param|uwsgi_param|scgi_param|env)\s+[\w.-]*{K}[\w.-]*\s+(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	SetEnv DB_PASS PLANTED_63	SetEnv DB_PASS §
+config-fpm-env	config	^\s*env\[[\w.-]*{K}[\w.-]*\]\s*=\s*(?:(?:'(?<s>(?:[^'\\]|\\.)*)'|"(?<s>(?:[^"\\]|\\.)*)")\s*[;,]?\s*(?:(?:#|//).*)?$|(?<s>\S(?:.*\S)?)\s*$)	env[DB_PASSWORD] = PLANTED_64	env[DB_PASSWORD] = §
+config-json	config	"[\w.-]*{K}[\w.-]*"\s*:\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|(?<s>[^\s,}\]"\[{]+))	{"user": "app", "api_token": "PLANTED_7"}	{"user": "app", "api_token": "§"}
+config-define	config	\bdefine\s*\(\s*['"][\w.-]*{K}[\w.-]*['"]\s*,\s*(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)")	define('DB_PASSWORD', 'PLANTED_8');	define('DB_PASSWORD', '§');
+config-quoted-key	config	(?:'[\w.-]*{K}[\w.-]*'|"[\w.-]*{K}[\w.-]*")\]?\s*(?:=>|=|:|,)\s*(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)")	$cfg['Servers'][$i]['password'] = 'PLANTED_9';	$cfg['Servers'][$i]['password'] = '§';
+config-xml-element	config	<(?=[\w.:-]*{K})[\w.:-]+(?:\s[^>]*)?>(?<s>[^<]+)</	<smtpPassword>PLANTED_10</smtpPassword>	<smtpPassword>§</smtpPassword>
+config-xml-keyvalue	config	\b(?:key|name)\s*=\s*["'][\w.-]*{K}[\w.-]*["']\s+value\s*=\s*(?:"(?<s>[^"]*)"|'(?<s>[^']*)')	<add key="ClearTextPassword" value="PLANTED_11" />	<add key="ClearTextPassword" value="§" />
+config-quoted-assign	config	(?<![\w.:-])(?=[\w.:-]*{K})[\w.:-]+\s*=\s*(?:"(?<s>(?:[^"\\]|\\.)*)"|'(?<s>(?:[^'\\]|\\.)*)')	<user name="app" password="PLANTED_12 x"/>	<user name="app" password="§"/>
+url-userinfo	url	\b[A-Za-z][\w+.-]*://[^\s/@:'"]*:(?<s>[^\s/'"]+)@	DATABASE_URL_RO mysql://app:PLANTED_13@db.internal:3306/shop	DATABASE_URL_RO mysql://app:§@db.internal:3306/shop
+url-user-token	url	\b[A-Za-z][\w+.-]*://(?<s>[^\s/@:'"]{16,})@	git remote add o https://PLANTED_66_0000000000000@git.example/a/b.git	git remote add o https://§@git.example/a/b.git
+url-query	url	(?i)[?&;](?:[\w.-]*[_.-])?(?:password|passwd|pass|pwd|token|api_?key|secret|sig|signature|key|auth|credential)=(?<s>[^&\s'"#;]+)	GET /api/v1/items?id=4&access_token=PLANTED_14&page=2 HTTP/1.1	GET /api/v1/items?id=4&access_token=§&page=2 HTTP/1.1
+header-authorization	header	(?i)\b(?:proxy-)?authorization\s*:\s*(?:(?:basic|bearer|token|digest|negotiate|ntlm|apikey|key|sso-key|aws4-hmac-sha256|otp)\s+)?(?<s>[^\s'"](?:[^'"\r\n]*[^\s'"])?)	curl -H "Authorization: Bearer PLANTED_15" https://api.example/v1	curl -H "Authorization: Bearer §" https://api.example/v1
+header-x-key	header	(?i)\bx-[\w-]*(?:key|token|secret|auth|signature|password)[\w-]*\s*:\s*(?<s>[^\s'"](?:[^'"\r\n]*[^\s'"])?)	curl -H 'X-Api-Key: PLANTED_16' https://api.example/v1	curl -H 'X-Api-Key: §' https://api.example/v1
+header-api-key	header	(?i)(?<![\w-])(?:api-?key|auth-token|access-token|private-token)\s*:\s*(?<s>[^\s'"](?:[^'"\r\n]*[^\s'"])?)	curl --header "PRIVATE-TOKEN: PLANTED_17" https://git.example/api/v4/projects	curl --header "PRIVATE-TOKEN: §" https://git.example/api/v4/projects
+header-set-cookie	header	(?i)\bset-cookie\s*:\s*[^=;\s]+=(?<s>[^;\s'"]+)	Set-Cookie: SESSID=PLANTED_18; Path=/; HttpOnly	Set-Cookie: SESSID=§; Path=/; HttpOnly
+header-cookie	header	(?i)(?<![\w-])cookie\s*:\s*(?<s>[^\s'"](?:[^'"\r\n]*[^\s'"])?)	Cookie: theme=dark; sid=PLANTED_19	Cookie: §
+flag-mysql-p	flag	\b(?:mysql|mariadb)[\w-]*\b{A}(?<=[\s'"])-p(?!\s){V}	mysql -h db -uroot -pPLANTED_20 shop	mysql -h db -uroot -p§ shop
+flag-mysql-password	flag	\b(?:mysql|mariadb)[\w-]*\b{A}\s--password(?:=|\s+(?!-)){V}	mysqldump --single-transaction --password=PLANTED_21 shop	mysqldump --single-transaction --password=§ shop
+flag-sshpass	flag	\bsshpass\b{A}\s-p\s*{V}	sshpass -p PLANTED_22 ssh -p 23 user@backup.example	sshpass -p § ssh -p 23 user@backup.example
+flag-curl-user	flag	\bcurl\b{A}(?<=[\s'"])(?:-u|--user|--proxy-user|-U)(?:=|\s*)(?:'[^':]*:(?<s>[^']*)'|"[^":]*:(?<s>(?:[^"\\]|\\.)*)"|[^\s:'"]*:(?<s>[^\s'"]+))	curl -s -u deploy:PLANTED_23 https://repo.example/upload	curl -s -u deploy:§ https://repo.example/upload
+flag-curl-cookie	flag	\bcurl\b{A}(?<=[\s\'"])(?:-b|--cookie)(?:=|\s+){V}	curl -b 'session=PLANTED_24' https://app.example/	curl -b '§' https://app.example/
+flag-wget-password	flag	\bwget\b{A}\s--(?:http-|ftp-|proxy-)?password(?:=|\s+(?!-)){V}	wget --user=deploy --http-password=PLANTED_25 https://repo.example/a.tgz	wget --user=deploy --http-password=§ https://repo.example/a.tgz
+flag-redis-cli	flag	\bredis-cli\b{A}\s(?:-a|--pass)\s*{V}	redis-cli -h cache -a PLANTED_26 info	redis-cli -h cache -a § info
+flag-ldap-w	flag	\bldap\w+\b{A}\s-w\s*{V}	ldapsearch -x -D cn=admin,dc=example -w PLANTED_27 -b dc=example	ldapsearch -x -D cn=admin,dc=example -w § -b dc=example
+flag-ldappasswd	flag	\bldappasswd\b{A}\s-[as]\s*{V}	ldappasswd -x -D cn=admin -W -s PLANTED_28 uid=jo	ldappasswd -x -D cn=admin -W -s § uid=jo
+flag-docker-login	flag	\b(?:docker|podman|buildah|skopeo|nerdctl)\s+login\b{A}\s(?:-p|--password(?![\w-]))(?:=|\s+(?!-)|(?=[^\s=-])){V}	docker login -u ci -p PLANTED_29 registry.example	docker login -u ci -p § registry.example
+flag-openssl-pass	flag	(?<=[\s'"])-(?:pass|passin|passout|password|kpass|srcpass|destpass|passwd)\s+(?:'pass:(?<s>[^']*)'|"pass:(?<s>(?:[^"\\]|\\.)*)"|pass:{V})	openssl pkcs12 -export -in a.crt -passout pass:PLANTED_30 -out a.p12	openssl pkcs12 -export -in a.crt -passout pass:§ -out a.p12
+flag-openssl-k	flag	\bopenssl\b{A}\s-k\s+{V}	openssl enc -aes-256-cbc -k PLANTED_31 -in db.sql -out db.enc	openssl enc -aes-256-cbc -k § -in db.sql -out db.enc
+flag-smb-user	flag	\b(?:smbclient|rpcclient|smbcacls|smbget|smbmap|winexe|net)\b{A}\s(?:-U|--user(?:name)?)(?:=|\s*)['"]?[^\s%'"]*%(?<s>[^\s'"]+)	smbclient //nas/share -U backup%PLANTED_32 -c ls	smbclient //nas/share -U backup%§ -c ls
+flag-smb-positional	flag	\bsmbclient\s+(?:-\S+\s+)*['"]?//[^\s'"]+['"]?\s+(?!-)(?:'(?<s>[^']*)'|"(?<s>[^"]*)"|(?<s>\S+))	smbclient //nas/share PLANTED_33 -U backup	smbclient //nas/share § -U backup
+flag-mount-password	flag	\bmount\b{A}(?<=[\s,])pass(?:word)?=(?<s>[^,\s'"]+)	mount -t cifs //nas/share /mnt -o username=bk,password=PLANTED_34,uid=0	mount -t cifs //nas/share /mnt -o username=bk,password=§,uid=0
+flag-mongo	flag	\bmongo\w*\b{A}\s(?:-p|--password(?![\w-]))(?:=|\s+(?!-)|(?=[^\s=-])){V}	mongodump -u admin -p PLANTED_35 --authenticationDatabase admin	mongodump -u admin -p § --authenticationDatabase admin
+flag-7z	flag	\b7z[ar]?\b{A}\s-p(?!\s){V}	7z a -pPLANTED_36 -mhe=on backup.7z /srv/data	7z a -p§ -mhe=on backup.7z /srv/data
+flag-zip	flag	\b(?:zip|unzip|zipcloak|funzip)\b{A}\s(?:-P\s*|--password(?:=|\s+)){V}	zip -r -P PLANTED_37 backup.zip /srv/data	zip -r -P § backup.zip /srv/data
+flag-gpg-passphrase	flag	\bgpg2?\b{A}\s--passphrase(?![\w-])(?:=|\s+){V}	gpg --batch --passphrase PLANTED_38 -c dump.sql	gpg --batch --passphrase § -c dump.sql
+flag-htpasswd-nb	flag	\bhtpasswd\s+(?:-[A-Za-z]+\s+)*-(?=[A-Za-z]*n)(?=[A-Za-z]*b)[A-Za-z]+\s+(?:-[A-Za-z]+\s+)*(?:'[^']*'|"[^"]*"|\S+)\s+{V}	htpasswd -nbB admin PLANTED_39	htpasswd -nbB admin §
+flag-lftp	flag	\blftp\b{A}\s-u\s*['"]?[^\s,'"]*,(?<s>[^\s'"]+)	lftp -u backup,PLANTED_40 sftp://store.example	lftp -u backup,§ sftp://store.example
+flag-sqlcmd	flag	\b(?:sqlcmd|osql|bcp|isql)\b{A}\s-P\s*{V}	sqlcmd -S db -U sa -P PLANTED_41 -Q "select 1"	sqlcmd -S db -U sa -P § -Q "select 1"
+flag-expect-send	flag	\bsend\s+(?:-\S+\s+)*"(?<s>(?:[^"\\]|\\.)*?)\\r"	expect "assword:" { send "PLANTED_42\r" }	expect "assword:" { send "§\r" }
+flag-rabbitmqadmin	flag	\brabbitmqadmin\b{A}\s(?:-p|--password)(?:=|\s+){V}	rabbitmqadmin -u admin -p PLANTED_43 list queues	rabbitmqadmin -u admin -p § list queues
+flag-mosquitto	flag	\bmosquitto_(?:pub|sub|rr)\b{A}\s(?:-P|--pw)\s+{V}	mosquitto_pub -h broker -u dev -P PLANTED_44 -t a/b -m 1	mosquitto_pub -h broker -u dev -P § -t a/b -m 1
+flag-keytool	flag	\bkeytool\b{A}\s-(?:storepass|keypass|srcstorepass|deststorepass|srckeypass|destkeypass|new)\s+{V}	keytool -list -keystore app.jks -storepass PLANTED_45	keytool -list -keystore app.jks -storepass §
+flag-java-property	flag	(?<=[\s'"])-D[\w.-]*{K}[\w.-]*={V}	java -Djavax.net.ssl.keyStorePassword=PLANTED_46 -jar app.jar	java -Djavax.net.ssl.keyStorePassword=§ -jar app.jar
+flag-word-password	flag	(?<=[\s'"])-(?:password|passwd|pass|pw|pwd|secret|token|apikey)(?:=|\s+(?!-)){V}	influx -username admin -password PLANTED_47 -execute "show databases"	influx -username admin -password § -execute "show databases"
+flag-long-password	flag	(?<=[\s'"])--(?!no-)(?=[\w-]*(?:pass|secret|token|api-?key|private-key|credential))(?![\w-]*(?:file|stdin|fd|env|path|dir|cmd|command|helper|prompt|length|policy|auth-user-pass))[\w-]+(?:=|\s+(?!-)){V}	restic-wrapper --repo-password PLANTED_48 --verbose	restic-wrapper --repo-password § --verbose
+pos-htpasswd-b	pos	\bhtpasswd\s+(?:-[A-Za-z]+\s+)*-(?![A-Za-z]*n)(?=[A-Za-z]*b)[A-Za-z]+\s+(?:-[A-Za-z]+\s+)*(?:'[^']*'|"[^"]*"|\S+)\s+(?:'[^']*'|"[^"]*"|\S+)\s+{V}	htpasswd -b /etc/nginx/.htpasswd admin PLANTED_49	htpasswd -b /etc/nginx/.htpasswd admin §
+pos-rabbitmqctl	pos	\brabbitmqctl\b{A}\s(?:add_user|change_password)\s+(?:'[^']*'|"[^"]*"|\S+)\s+{V}	rabbitmqctl add_user monitor PLANTED_50	rabbitmqctl add_user monitor §
+pos-chpasswd-echo	pos	\b(?:echo|printf)\s+(?:-[neE]+\s+)?['"]?[\w.-]+:(?<s>[^\s:'"]+)['"]?\s*\|\s*(?:sudo\s+)?chpasswd\b	echo "deploy:PLANTED_51" | chpasswd	echo "deploy:§" | chpasswd
+pos-chpasswd-here	pos	\bchpasswd\b{A}<<<\s*['"]?[\w.-]+:(?<s>[^\s'"]+)	chpasswd <<< 'deploy:PLANTED_52'	chpasswd <<< 'deploy:§'
+pos-passwd-stdin	pos	\b(?:echo|printf)\s+(?:-[neE]+\s+)?{V}\s*\|\s*(?:sudo\s+)?(?:passwd\b|[^|;&]*?\s--(?:password-stdin|passphrase-fd|stdin)\b)	echo PLANTED_53 | passwd --stdin deploy	echo § | passwd --stdin deploy
+pos-passwd-here	pos	\bpasswd\b{A}<<<\s*{V}	passwd --stdin deploy <<< PLANTED_54	passwd --stdin deploy <<< §
+pos-useradd-p	pos	\buser(?:add|mod)\b{A}\s(?:-p|--password)(?:=|\s+){V}	useradd -m -p '$6$PLANTED_55$hash' deploy	useradd -m -p '§' deploy
+pos-cli-set	pos	\b(?:aws\s+configure\s+set|rclone\s+config\s+(?:create|update)|git\s+config|(?:npm|yarn|pnpm|pip)\s+config\s+set)\b{A}\s[\w.:-]*{K}[\w.:-]*(?:\s+|=)(?!-){V}	aws configure set aws_secret_access_key PLANTED_65	aws configure set aws_secret_access_key §
+pos-sql-identified	pos	(?i)\bIDENTIFIED\s+(?:WITH\s+[\w\'"]+\s+)?(?:BY|AS)\s+(?:PASSWORD\s+)?(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")	CREATE USER 'app'@'%' IDENTIFIED BY 'PLANTED_56';	CREATE USER 'app'@'%' IDENTIFIED BY '§';
+pos-sql-password-fn	pos	(?i)\b(?:OLD_)?PASSWORD\s*\(\s*(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")\s*\)	SET PASSWORD FOR 'app'@'%' = PASSWORD('PLANTED_57');	SET PASSWORD FOR 'app'@'%' = PASSWORD('§');
+pos-sql-set-password	pos	(?i)\bSET\s+PASSWORD\b[^=;]*=\s*(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")	SET PASSWORD FOR 'app'@'localhost' = 'PLANTED_58';	SET PASSWORD FOR 'app'@'localhost' = '§';
+pos-sql-alter-user	pos	(?i)\b(?:ALTER|CREATE)\s+(?:USER|ROLE)\b[^;]*?\bPASSWORD\s+(?:'(?<s>(?:[^'\\]|\\.|'')*)'|"(?<s>(?:[^"\\]|\\.|"")*)"|\\"(?<s>(?:[^"\\]|\\[^"])*)\\")	ALTER USER report WITH ENCRYPTED PASSWORD 'PLANTED_59';	ALTER USER report WITH ENCRYPTED PASSWORD '§';
+env-imenv	env	^IMENV\s+\S+\s+[^=\s]+=(?<s>.+)$	IMENV web DATABASE_HOST=db.internal	IMENV web DATABASE_HOST=§
+env-named	env	(?<![\w.-])(?:PGPASSWORD|MYSQL_PWD|RSYNC_PASSWORD|AWS_SECRET_ACCESS_KEY|SSHPASS|RESTIC_PASSWORD|BORG_PASSPHRASE)={V}	cd /srv && RSYNC_PASSWORD=PLANTED_60 rsync -a . bk@store::data	cd /srv && RSYNC_PASSWORD=§ rsync -a . bk@store::data
+env-quoted	env	"(?=[A-Za-z_])\w*{K}\w*=(?<s>(?:[^"\\]|\\.)*)"	"Env": ["PATH=/usr/bin", "DB_PASSWORD=PLANTED_61 x"],	"Env": ["PATH=/usr/bin", "DB_PASSWORD=§"],
+env-assign	env	(?<![\w.-])(?:export\s+)?(?!(?:OLD)?PWD=)(?=[A-Za-z_])\w*{K}\w*={V}	docker run -e APP_SECRET=PLANTED_62 -d app	docker run -e APP_SECRET=§ -d app
