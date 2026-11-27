@@ -6,6 +6,7 @@ long option. A long option whose value is optional takes it only as `--name=VALU
 the command's argument words (`probelint.Word`) and report through `ctx.bad(line, message)`.
 """
 import re
+from pathlib import Path
 
 MISSING = object()
 VAL = 'val'    # a literal value
@@ -351,112 +352,39 @@ def sed_script(text):
     return found
 
 
-def awk_strip(text):
-    """Replaces awk string and regex literals with empty ones and drops comments."""
-    out, i, n, prev = [], 0, len(text), ''
-    while i < n:
-        c = text[i]
-        if c == '"' or (c == '/' and (prev == '' or prev in '(,~!{};&|\n=?:')):
-            j, bracket = i + 1, False
-            while j < n and text[j] != '\n' and (text[j] != c or bracket):
-                if text[j] == '\\':
-                    j += 1
-                elif c == '/' and text[j] == '[':
-                    bracket = True
-                elif text[j] == ']':
-                    bracket = False
-                j += 1
-            out.append(c + c)
-            i, prev = j + 1, c
-        elif c == '#':
-            end = text.find('\n', i)
-            i = n if end < 0 else end
-        else:
-            out.append(c)
-            prev = c if not c.isspace() or c == '\n' else prev
-            i += 1
-    return ''.join(out)
-
-
-AWK_WORDS = re.compile(r'\b(system|close|fflush)\b|@|/inet|`')
-SQL_TABLES = re.compile(r'(?i)^(information_schema|performance_schema)\.\w+$|^mysql\.user$')
-SQL_FUNCS = {'COUNT', 'SUM', 'ROUND'}
-SQL_KEYWORDS = {'IN', 'AND', 'OR', 'NOT', 'WHERE', 'ON'}
-SQL_DENY = re.compile(r'(?i)\b(INTO|OUTFILE|DUMPFILE|LOAD|SLEEP|BENCHMARK|UNION)\b')
-SQL_TOKEN = re.compile(r"\s+|'[^'\\]*'|[A-Za-z_][\w$]*(\.[A-Za-z_*][\w$]*)?|\d+(\.\d+)?|"
-                       r"<=|>=|<>|!=|[=<>,()*./+%-]")
+AWK_WORDS = re.compile(r'\b(getline|system|close|fflush|ENVIRON|PROCINFO)\b|@|/inet|`')
+STATEMENTS = Path(__file__).parent / 'probes' / 'mysql-statements.txt'
 
 
 def awk_program(text):
-    """Problems in an awk program: commands, pipes, extensions and print to a file."""
-    joined = text.replace('\\\n', ' ')
+    """Problems in an awk program: `>`, `|` (not `||`) and words that reach outside awk.
+
+    Comparisons are not told apart from redirects: probes write `b < a` for `a > b` and
+    `/a/ || /b/` for `/a|b/`.
+    """
     found = []
-    if AWK_WORDS.search(joined):
-        found.append('awk: system, close, fflush, @, /inet and backquotes are not allowed')
-    stripped = awk_strip(joined)
-    if re.search(r'(?<!\|)\|(?!\|)', stripped):
-        found.append('awk: pipes to or from a command are not allowed')
-    for m in re.finditer(r'\bprintf?\b', stripped):
-        span = re.split(r'[;}]', stripped[m.end():], maxsplit=1)[0]
-        if '>' in span:
-            found.append('awk: print to a file is not allowed')
-            break
+    if '>' in text or re.search(r'(?<!\|)\|(?!\|)', text):
+        found.append('awk: > and | are not allowed anywhere in the program (use < and ||)')
+    match = AWK_WORDS.search(text)
+    if match:
+        found.append(f'awk: {match[0]} is not allowed')
     return found
 
 
-def sql_statement(stmt):
-    """Problems in a `mysql -e` statement, matched against an allow-list of shapes."""
+def read_statements(path=STATEMENTS):
+    """Reads the allowed `mysql -e` statements: one per line, `#` comments, spaces collapsed."""
+    lines = Path(path).read_text(encoding='utf-8').splitlines()
+    return {' '.join(line.split()) for line in lines if line.strip()
+            and not line.lstrip().startswith('#')}
+
+
+def sql_statement(stmt, allowed):
+    """Problems in a `mysql -e` statement: it must equal a listed statement exactly."""
     if stmt is None:
         return ['mysql: the statement must be literal']
-    text = stmt.strip()
-    text = text[:-1].rstrip() if text.endswith(';') else text
-    if re.search(r"/\*|--|#|;|\\|\n|\"|`", text):
-        return ['mysql: comments, double quotes, backquotes, escapes and a second statement '
-                'are not allowed']
-    if SQL_DENY.search(re.sub(r"'[^']*'", "''", text)):
-        return ['mysql: INTO, OUTFILE, DUMPFILE, LOAD, SLEEP, BENCHMARK and UNION are not '
-                'allowed']
-    tokens, pos = [], 0
-    while pos < len(text):
-        m = SQL_TOKEN.match(text, pos)
-        if not m:
-            return [f'mysql: unexpected text at "{text[pos:pos + 10]}"']
-        if not m[0].isspace():
-            tokens.append(m[0])
-        pos = m.end()
-    upper = [t.upper() for t in tokens]
-    if not upper or upper[0] not in ('SHOW', 'SELECT'):
-        return ['mysql: only SHOW and SELECT statements are allowed']
-    for k, tok in enumerate(upper[:-1]):
-        if tokens[k + 1] == '(' and re.match(r'[A-Z_]', tok) and tok not in (
-                SQL_FUNCS | SQL_KEYWORDS):
-            return [f'mysql: function {tokens[k]} is not allowed']
-    if upper[0] == 'SELECT':
-        if upper.count('SELECT') > 1:
-            return ['mysql: subqueries are not allowed']
-        tables = [tokens[k + 1] for k, t in enumerate(upper[:-1]) if t in ('FROM', 'JOIN')]
-        if 'FROM' not in upper or any(not SQL_TABLES.match(t) for t in tables):
-            return ['mysql: SELECT only from information_schema, performance_schema or '
-                    'mysql.user']
+    if ' '.join(stmt.split()) not in allowed:
+        return [f'mysql: the statement is not listed in {STATEMENTS.name}']
     return []
-
-
-SIDECAR_DENY = re.compile(
-    r'\b(system|exec|unlink|rename|qx)\b|`|\$\{\^I\}|\$\^I|\bsyscall\b(?![^;\n]*statx)')
-
-
-def sidecar_problems(text):
-    """Problems in a perl sidecar: commands, file changes and opens for writing."""
-    found = []
-    match = SIDECAR_DENY.search(text)
-    if match:
-        found.append(f'sidecar: {match[0]} is not allowed')
-    for m in re.finditer(r'\bopen\s*\(', text):
-        seg = text[m.end():].split(';', 1)[0]
-        if re.search(r'[>|+]', seg) or '<' not in seg:
-            found.append('sidecar: open must read with an explicit "<" mode')
-            break
-    return found
 
 
 # Custom checks.
@@ -516,10 +444,12 @@ def c_awk(ctx, cmd, name, args):
     else:
         for msg in awk_program(word.lit):
             ctx.bad(cmd.line, msg)
-    for w, free in ops[1:]:
-        if '/inet' in w.text or not operand_ok(w, False) or (dynamic(w) and not
-                                                              w.text.startswith('/')):
-            ctx.bad(cmd.line, 'awk: a file operand must be literal or start with a literal /')
+    for w, _ in ops[1:]:
+        sidecar = w.text == '\0' and w.vars == ['IM_SIDECAR'] and not w.unq_exp
+        if w.has_exp and not sidecar:
+            ctx.bad(cmd.line, 'awk: a file operand must be literal (globs allowed)')
+        elif w.text.startswith(('/inet', '/dev/')):
+            ctx.bad(cmd.line, 'awk: a file operand must not start with /inet or /dev/')
 
 
 FIND_TESTS = parse_flags(
@@ -553,18 +483,26 @@ def c_find(ctx, cmd, name, args):
             i += 1
 
 
+def im_var(w):
+    """True for a quoted expansion of exactly one `$IM_*` variable."""
+    return w.text == '\0' and len(w.vars) == 1 and w.vars[0].startswith('IM_') and (
+        not w.unq_exp)
+
+
 def c_perl(ctx, cmd, name, args):
     first = args[0] if args else None
-    if not (first and first.text == '\0' and first.vars == ['IM_SIDECAR']
-            and not first.unq_exp):
+    if not (first and im_var(first) and first.vars == ['IM_SIDECAR']):
         ctx.bad(cmd.line, 'perl: only perl "$IM_SIDECAR" (the probe\'s sidecar) is allowed')
         return
     if not ctx.sidecar:
         ctx.bad(cmd.line, 'perl: the probe has no sidecar')
     for w in args[1:]:
-        if dynamic(w) and not (w.text == '\0' and w.vars[0].startswith('IM_')
-                               and not w.unq_exp):
+        if w.has_exp and not im_var(w):
             ctx.bad(cmd.line, 'perl: arguments must be literal or a quoted $IM_ variable')
+        elif not w.has_exp and (w.glob or '|' in w.text or w.text != w.text.strip()
+                                or w.text[:1] in ('<', '>', '+', '-')):
+            ctx.bad(cmd.line, 'perl: an argument must not hold |, a glob or surrounding '
+                    'spaces, nor start with <, >, + or -')
 
 
 def verb(ctx, cmd, name, ops, verbs, required=True):
@@ -635,7 +573,7 @@ def c_mysql(ctx, cmd, name, args):
     if len(statements) != 1:
         ctx.bad(cmd.line, 'mysql: needs one -e statement')
     for stmt in statements:
-        for msg in sql_statement(stmt):
+        for msg in sql_statement(stmt, ctx.statements):
             ctx.bad(cmd.line, msg)
 
 

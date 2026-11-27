@@ -1,0 +1,5 @@
+# Statements a probe may pass to mysql -e, one per line; spaces are collapsed.
+# Each must be read-only by inspection. A reviewer judges every addition.
+
+SHOW DATABASES
+SHOW VARIABLES LIKE 'version'

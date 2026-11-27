@@ -1,4 +1,6 @@
 """Tests for the probe file format and registry."""
+import hashlib
+
 import pytest
 
 import probes
@@ -100,26 +102,43 @@ def test_path_must_form_an_id(tmp_path, allowed):
                                 '<pack>/<name>.sh with [a-z0-9_] names']
 
 
+def list_sidecar(root, rel):
+    """Writes `root/sidecars.sha256` listing one sidecar; returns the parsed hashes."""
+    digest = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+    (root / 'sidecars.sha256').write_text(f'# test\n{digest}  {rel}\n', encoding='utf-8')
+    return probes.read_sidecars(root / 'sidecars.sha256')
+
+
 def test_sidecar_is_resolved(tmp_path, allowed):
     write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host', 'sidecar: a.txt'])
     (tmp_path / 'p' / 'a.txt').write_text('data\n', encoding='utf-8')
-    (probe,) = probes.load_probes([tmp_path], allowed)
+    hashes = list_sidecar(tmp_path, 'p/a.txt')
+    (probe,) = probes.load_probes([tmp_path], allowed, hashes)
     assert probe.sidecar == tmp_path / 'p' / 'a.txt'
 
 
-def test_sidecar_content_is_checked(tmp_path, allowed):
+def test_sidecars_must_be_listed_with_their_hash(tmp_path, allowed):
     write_probe(tmp_path, 'p/a.sh', ['id: p.a', 'about: x', 'scope: host', 'sidecar: a.pl'],
                 'perl "$IM_SIDECAR" /etc/passwd\n')
-    (tmp_path / 'p' / 'a.pl').write_text('print while <>;\n', encoding='utf-8')
-    assert [p.id for p in probes.load_probes([tmp_path], allowed)] == ['p.a']
-    for bad in ('system("id");', 'open(my $f, ">", "/tmp/x");', '${^I} = "";', 'qx(id);',
-                'unlink "/x";', 'syscall(1, 2);', '`id`;', 'open(F, "/x|");'):
-        (tmp_path / 'p' / 'a.pl').write_text(bad + '\n', encoding='utf-8')
-        with pytest.raises(probes.ProbeError) as err:
-            probes.load_probes([tmp_path], allowed)
-        assert err.value.errors[0].startswith(f'{tmp_path / "p" / "a.pl"}: sidecar:'), bad
-    (tmp_path / 'p' / 'a.pl').write_text('syscall(SYS_statx, 0);\n', encoding='utf-8')
-    assert probes.load_probes([tmp_path], allowed)
+    sidecar = tmp_path / 'p' / 'a.pl'
+    sidecar.write_text('print while <>;\n', encoding='utf-8')
+    with pytest.raises(probes.ProbeError) as err:
+        probes.load_probes([tmp_path], allowed)  # the shipped list does not hold it
+    assert err.value.errors == [f'{sidecar}: sidecar is not listed in sidecars.sha256']
+    hashes = list_sidecar(tmp_path, 'p/a.pl')
+    assert [p.id for p in probes.load_probes([tmp_path], allowed, hashes)] == ['p.a']
+    sidecar.write_text('print while <>; system("id");\n', encoding='utf-8')
+    with pytest.raises(probes.ProbeError) as err:
+        probes.load_probes([tmp_path], allowed, hashes)
+    assert err.value.errors == [f'{sidecar}: sidecar differs from its listed SHA-256']
+
+
+def test_sidecar_hash_file_format(tmp_path):
+    (tmp_path / 'sidecars.sha256').write_text('abc  x.pl\n', encoding='utf-8')
+    with pytest.raises(probes.ProbeError):
+        probes.read_sidecars(tmp_path / 'sidecars.sha256')
+    assert probes.read_sidecars(probes.DEFAULT_SIDECARS) == {}
+    assert probes.read_sidecars(FIXTURES / 'sidecars.sha256') == {}
 
 
 def test_perl_needs_a_sidecar(tmp_path, allowed):

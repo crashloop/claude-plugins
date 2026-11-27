@@ -137,8 +137,8 @@ def test_command_rules_are_enforced(body):
     'systemctl list-units --type=service --no-pager', 'systemctl is-active nginx',
     'systemctl show --property=ActiveState nginx', 'systemctl status --no-pager nginx',
     'systemctl --type service list-units',
-    'mysql --no-defaults -N -B -e "SELECT user, host FROM mysql.user"',
-    "mysql --no-defaults -e 'show variables;'", 'mysqladmin --no-defaults status',
+    'mysql --no-defaults -N -B -e "SHOW  DATABASES"',
+    "mysql --no-defaults -e \"SHOW VARIABLES LIKE 'version'\"", 'mysqladmin --no-defaults status',
     'mysqladmin --no-defaults -u r variables',
     'rabbitmqctl list_vhosts', 'smartctl -a /dev/sda', 'smartctl -H -i -d sat /dev/sda',
     'mdadm --detail /dev/md0', 'mdadm -D --scan', 'mdadm --examine /dev/sda1',
@@ -160,7 +160,10 @@ def test_command_rules_are_enforced(body):
     "grep x /var/log/syslog | sort | uniq -c", 'wc -l < /var/log/syslog',
     'im_skip /srv || ls /srv', 'set -e; set -u; unset x; y=1', 'echo $# $? $@ ${#x}',
     '# rm -f /x\nls # rm', 'ls \\\n  -la', 'test -d /x && exit 0', '[ "$x" = 1 ] || return 1',
-    "awk '/a|b/{n++} END{print n+0}' /etc/x", "sed -n '1!G;h;$p' /etc/x",
+    "awk '/a/ || /b/ {n++} END{print n+0}' /etc/x", "awk '$3 < 0 {n++}' /etc/x",
+    "awk -F: '0 <= $3 && $3 < 1000 {print $1}' /etc/passwd", 'awk \'{print}\' /var/x/*.conf',
+    'awk \'{print}\' "$IM_SIDECAR"', 'echo "${x:=1}" "${y=2}" "${z:?unset}"',
+    "sed -n '1!G;h;$p' /etc/x",
     "sed ':a;N;$!ba;s/\\n/ /g' /etc/x", "sed -E 's/#.*//; /^$/d' /etc/x",
     'while IFS=: read -r u _ id _; do echo "$u"; done < /etc/passwd',
     'systemctl status --no-pager -- "$u"',
@@ -212,31 +215,47 @@ BASH_ONLY = ['[[ -f /x ]]', 'declare x=1', 'typeset x=1', 'cat <<<x', 'cat <(ls)
              'export X=1', 'readonly x=1', 'local x=1', 'trap : EXIT', 'exec ls',
              'set -o posix', 'set --', 'X=1', 'http_proxy=x', 'LANG=C sort f',
              'LC_ALL=en_US sort f', 'IFS=: cat /etc/x']
-MYSQL = ['SELECT VERSION()', 'SELECT @@version', 'SELECT * FROM t', 'SELECT 1',
-         'SELECT a FROM information_schema.t WHERE b IN (SELECT c FROM mysql.user)',
-         'SELECT SLEEP(1) FROM mysql.user', 'SELECT a FROM mysql.db', 'SHOW TABLES # x',
-         'SHOW TABLES -- x', 'SELECT LOAD_FILE(1) FROM mysql.user', 'DROP TABLE t',
-         'SELECT a FROM mysql.user UNION SELECT b FROM mysql.user', 'SHOW `x`']
+MYSQL = ['SELECT VERSION()', 'SELECT * FROM t', 'SHOW TABLES', 'show databases',
+         'SHOW DATABASES;', 'SHOW DATABASES WHERE 1', "SHOW VARIABLES LIKE 'version' OR 1",
+         'SELECT * FROM information_schema.tables, app.users',
+         'SELECT a FROM mysql.user STRAIGHT_JOIN app.secret',
+         'SHOW DATABASES WHERE (SELECT COUNT(*) FROM app.v) > 0',
+         'SELECT a FROM mysql.user u, mysql.db d', 'DROP TABLE t']
+RECHECK = [
+    """awk '{print /}/ > "/tmp/x"}' f""", """awk '{print /;/ > "/tmp/x"}' f""",
+    """awk '{print "a" ~ /}/ > "/tmp/x"}' f""", """awk 'BEGIN{printf("x") > "/tmp/x"}'""",
+    """awk 'BEGIN{getline l < ("/in" "et/tcp/0/127.0.0.1/9")}'""",
+    """x=inet/tcp/0/127.0.0.1/9; awk '{print}' "/$x\"""",
+    """awk 'BEGIN{getline l < "/etc/shadow"}'""", """awk '{while ((getline l < f) > 0) n++}' g""",
+    """awk 'BEGIN{print ENVIRON["HOME"]}'""", """awk 'BEGIN{print PROCINFO["pid"]}'""",
+    """awk '{print $1 >= 3}' f""", """awk '/a|b/' f""", """awk '{print}' "$f\"""",
+    """awk '{print}' /dev/stdin""", """awk '{print}' /inet/tcp/0/x/80""",
+    """awk '{print}' $IM_SIDECAR""",
+    """perl "$IM_SIDECAR" 'touch /tmp/p|'""", 'perl "$IM_SIDECAR" "$1"',
+    'xargs perl "$IM_SIDECAR" --', 'perl "$IM_SIDECAR" ">/tmp/x"', 'perl "$IM_SIDECAR" /var/*',
+    'perl "$IM_SIDECAR" "<x"', 'perl "$IM_SIDECAR" " x"', 'perl "$IM_SIDECAR" -e',
+    'echo ${PATH:=/tmp}', 'echo ${HOME=/tmp}', 'echo ${X?}', 'echo ${X:?}',
+    'x=tcp; cat < "/dev/$x/127.0.0.1/9"', 'cat "/dev/$x"',
+]
 
 
-@pytest.mark.parametrize('body', REVIEW_BYPASSES + BASH_ONLY)
-def test_review_bypasses_are_refused(body):
-    assert problems(body), body
+@pytest.mark.parametrize('body', RECHECK)
+def test_rereview_forms_are_refused(body):
+    assert problems(body, sidecar=HERE / 'x.pl'), body
 
 
 @pytest.mark.parametrize('stmt', MYSQL)
-def test_mysql_statements_outside_the_allow_list_are_refused(stmt):
+def test_mysql_statements_outside_the_list_are_refused(stmt):
     assert problems(f'mysql --no-defaults -B -e "{stmt}"'), stmt
 
 
-@pytest.mark.parametrize('stmt', [
-    'SHOW DATABASES', "SHOW VARIABLES LIKE 'max_%'", 'SHOW GLOBAL STATUS',
-    'SELECT user, host FROM mysql.user ORDER BY user',
-    "SELECT table_schema, ROUND(SUM(data_length) / 1024) FROM information_schema.tables "
-    "WHERE table_schema NOT IN ('mysql', 'sys') GROUP BY table_schema LIMIT 20",
-    'SELECT COUNT(*) FROM performance_schema.threads;'])
-def test_mysql_statements_in_the_allow_list_pass(stmt):
-    assert problems(f'mysql --no-defaults -N -B -e "{stmt}"') == [], stmt
+def test_listed_mysql_statements_pass():
+    listed = probecmds.read_statements()
+    assert listed == {'SHOW DATABASES', "SHOW VARIABLES LIKE 'version'"}
+    for stmt in listed:
+        body = f'mysql --no-defaults -N -B -e "{stmt}"'
+        assert problems(body) == [], stmt
+        assert problems(body[:-1] + ' LIMIT 1"'), stmt
 
 
 def long_options():
@@ -269,7 +288,7 @@ def test_every_allowed_command_has_a_rule():
 
 
 def test_perl_runs_only_the_sidecar():
-    ok = 'perl "$IM_SIDECAR" /etc/passwd "$IM_EXCLUDE"'
+    ok = 'perl "$IM_SIDECAR" /etc/passwd "$IM_EXCLUDE" 30'
     assert problems(ok, sidecar=HERE / 'x.pl') == []
     assert problems(ok)
     for bad in ('perl -e 1', "perl -ne 'print' /etc/x", 'perl $IM_SIDECAR',

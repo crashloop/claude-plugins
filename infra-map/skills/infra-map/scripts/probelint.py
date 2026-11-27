@@ -15,7 +15,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 
 import probecmds  # noqa: E402
-from probecmds import has_flag, show, sidecar_problems  # noqa: E402,F401
+from probecmds import has_flag, show  # noqa: E402
 
 OPS = ('<<-', '&&', '||', ';;', '<<', '>>', '<&', '>&', '<>', '>|', '&', ';', '|', '(', ')',
        '<', '>')
@@ -103,8 +103,16 @@ class Context:
         self.cost = cost
         self.limit = limit
         self.sidecar = sidecar
+        self._statements = None
         self.problems = []
         self.log_vars = set()
+
+    @property
+    def statements(self):
+        """The allowed `mysql -e` statements, read once."""
+        if self._statements is None:
+            self._statements = probecmds.read_statements()
+        return self._statements
 
     def bad(self, line, msg):
         """Records one problem once."""
@@ -222,6 +230,8 @@ class Parser:
         w.sq_only = quotes == 1 and not other and not w.has_exp
         if any(dev in w.text for dev in SOCKETS):
             self.bad('/dev/tcp and /dev/udp open sockets')
+        if '/dev/\0' in w.text:
+            self.bad('a /dev/ path must not end in an expansion')
         return w
 
     def expansion(self, w, buf, quoted, var=None):
@@ -276,8 +286,11 @@ class Parser:
         elif nxt == '{':
             self.i = j + 1
             match = NAME.match(s, self.i)
-            if not BRACED.match(s, self.i):
+            braced = BRACED.match(s, self.i)
+            if not braced:
                 self.bad('only POSIX parameter expansions are allowed')
+            elif braced[2] in (':=', '=', ':?', '?') and not self.ctx.var_ok(braced[1]):
+                self.bad(f'${{{braced[1]}{braced[2]}}} may only name a lowercase variable')
             self.read_braced(quoted)
             self.expansion(w, buf, quoted, match[0] if match else None)
         elif nxt and (nxt.isalpha() or nxt == '_'):
@@ -656,7 +669,10 @@ def main(argv=None):
         allowed = probes.read_allowed(probes.DEFAULT_ALLOWED)
         if own.is_file():
             allowed |= probes.read_allowed(own)  # a folder's list adds to the shipped one
-        probes.load_files(files, allowed)
+        sidecars = probes.read_sidecars(probes.DEFAULT_SIDECARS)
+        if (root / 'sidecars.sha256').is_file():
+            sidecars.update(probes.read_sidecars(root / 'sidecars.sha256'))
+        probes.load_files(files, allowed, sidecars)
     except probes.ProbeError as exc:
         print('\n'.join(exc.errors))
         return 1

@@ -3,6 +3,7 @@
 A probe file starts with `# key: value` header lines ended by a blank line; the rest is a
 POSIX `sh` body. Every loaded body must pass the read-only lint of `probelint.py`.
 """
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,8 @@ import probelint
 
 HERE = Path(__file__).parent
 DEFAULT_ALLOWED = HERE / 'probes' / 'allowed.txt'
+DEFAULT_SIDECARS = HERE / 'probes' / 'sidecars.sha256'
+HASH_LINE = re.compile(r'^([0-9a-f]{64}) [ *](\S.*)\Z')
 PART = r'[a-z0-9_]+'
 ID = re.compile(rf'^{PART}\.{PART}\Z')
 HEADER = re.compile(r'^# ([a-z_]+): ?(.*)\Z')
@@ -79,6 +82,42 @@ def read_allowed(path):
     if errors:
         raise ProbeError(errors)
     return words
+
+
+def read_sidecars(path):
+    """Reads a `sidecars.sha256` file (`sha256sum` format, `#` comments allowed).
+
+    Args:
+        path: The file; each listed path is relative to the folder holding it.
+
+    Returns:
+        A dict from each sidecar's resolved path to its SHA-256 hex digest.
+
+    Raises:
+        ProbeError: A line is not `<64 hex digits>  <path>`.
+    """
+    path = Path(path)
+    hashes, errors = {}, []
+    for num, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        match = HASH_LINE.match(line)
+        if not match:
+            errors.append(f'{path}: line {num}: expected "<sha256>  <path>"')
+        else:
+            hashes[(path.parent / match[2]).resolve()] = match[1]
+    if errors:
+        raise ProbeError(errors)
+    return hashes
+
+
+def _sidecar_error(sidecar, hashes):
+    want = hashes.get(sidecar.resolve())
+    if want is None:
+        return f'{sidecar}: sidecar is not listed in sidecars.sha256'
+    if hashlib.sha256(sidecar.read_bytes()).hexdigest() != want:
+        return f'{sidecar}: sidecar differs from its listed SHA-256'
+    return None
 
 
 def _number(text, low, high):
@@ -177,7 +216,7 @@ def parse_probe(path):
     return Probe(**fields, body=body, path=path), offset
 
 
-def _load(paths, allowed):
+def _load(paths, allowed, sidecars):
     found, errors, seen = [], [], {}
     for path in paths:
         try:
@@ -192,9 +231,9 @@ def _load(paths, allowed):
         lint = probelint.check(item.body, allowed, cost=item.cost, limit=item.limit,
                                sidecar=item.sidecar is not None)
         errors.extend(f'{path}: line {line + offset}: {msg}' for line, msg in lint)
-        if item.sidecar is not None:
-            text = item.sidecar.read_text(encoding='utf-8', errors='replace')
-            errors.extend(f'{item.sidecar}: {msg}' for msg in probelint.sidecar_problems(text))
+        problem = item.sidecar and _sidecar_error(item.sidecar, sidecars)
+        if problem:
+            errors.append(problem)
         found.append(item)
     if errors:
         raise ProbeError(errors)
@@ -206,13 +245,15 @@ def probe_files(folder):
     return sorted(p for p in Path(folder).glob('*/*.sh') if p.is_file())
 
 
-def load_probes(folders, allowed=None):
+def load_probes(folders, allowed=None, sidecars=None):
     """Loads and lints every probe under the given folders.
 
     Args:
         folders: Probe folders, each holding `<pack>/<name>.sh` files.
         allowed: Allowed command words; None reads the shipped `probes/allowed.txt`.
             A folder's own `allowed.txt` is never used here.
+        sidecars: Listed sidecar hashes (see `read_sidecars`); None reads the shipped
+            `probes/sidecars.sha256`. A sidecar must be listed with its exact hash.
 
     Returns:
         The probes, sorted by id.
@@ -223,12 +264,14 @@ def load_probes(folders, allowed=None):
     """
     if allowed is None:
         allowed = read_allowed(DEFAULT_ALLOWED)
-    return _load([p for folder in folders for p in probe_files(folder)], allowed)
+    if sidecars is None:
+        sidecars = read_sidecars(DEFAULT_SIDECARS)
+    return _load([p for folder in folders for p in probe_files(folder)], allowed, sidecars)
 
 
-def load_files(paths, allowed):
+def load_files(paths, allowed, sidecars):
     """Loads and lints the given probe files; see `load_probes`."""
-    return _load([Path(p) for p in paths], allowed)
+    return _load([Path(p) for p in paths], allowed, sidecars)
 
 
 def select(probes, *, profile, only):
