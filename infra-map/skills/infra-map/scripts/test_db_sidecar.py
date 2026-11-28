@@ -517,11 +517,12 @@ for arg in sys.argv[1:]:
             defaults = f.read().decode('latin-1')
 with open(CONF, encoding='utf-8') as f:
     conf = json.load(f)
-stdin = sys.stdin.read()
-with open(LOG, 'a', encoding='utf-8') as f:
-    f.write(json.dumps({{'argv': sys.argv, 'env': dict(os.environ), 'defaults': defaults,
-                        'stdin': stdin}}) + '\\n')
+def log(stdin):
+    with open(LOG, 'a', encoding='utf-8') as f:
+        f.write(json.dumps({{'argv': sys.argv, 'env': dict(os.environ), 'defaults': defaults,
+                            'stdin': stdin}}) + '\\n')
 if conf.get('hang'):
+    log('')
     time.sleep(30)
 if os.path.basename(sys.argv[0]) == 'psql':
     password = os.environ.get('PGPASSWORD')
@@ -529,17 +530,27 @@ else:
     found = re.search(r'^password="(.*)"$', defaults or '', re.M)
     password = found and found.group(1)
 if password not in conf['accept']:
+    log('')  # a refused client quits at once, reading no statement
     print('ERROR 1045 (28000): Access denied, password ' + str(password), file=sys.stderr)
     sys.exit(1)
-for stmt in stdin.split(';\\n'):
-    stmt = stmt.strip()
+# Like the real clients: one statement per line, each answered (and flushed) as it comes.
+stdin = ''
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    stdin += line
+    stmt = line.strip().rstrip(';')
     marker = re.fullmatch(r"SELECT '(## [a-z_]+)'", stmt)
     if marker:
-        print(marker.group(1))
+        print(marker.group(1), flush=True)
     elif stmt in conf['answers']:
-        print(conf['answers'][stmt].replace('ECHO', str(password)))
+        print(conf['answers'][stmt].replace('ECHO', str(password)), flush=True)
+    elif stmt == 'SET SESSION TRANSACTION READ ONLY' and not conf.get('refuse_ro'):
+        pass
     elif stmt:
-        print('ERROR 1193 (HY000): Unknown system variable', file=sys.stderr)
+        print('ERROR 1193 (HY000): refused ' + stmt[:20], file=sys.stderr, flush=True)
+log(stdin)
 '''
 MYSQL_VERSION = 'SELECT VERSION(), @@server_uuid'
 PG_VERSION = 'SELECT version(), system_identifier FROM pg_control_system()'
@@ -550,12 +561,12 @@ ANSWERS = {MYSQL_VERSION: '8.0.36\t3e11fa47-71ca-11e1-9e33-c80aa9429562',
 class FakeClients:
     """A bin folder holding fake `mysql` and `psql`; `calls()` reads what each run saw."""
 
-    def __init__(self, root, accept=(), answers=None, hang=False):
+    def __init__(self, root, accept=(), answers=None, hang=False, refuse_ro=False):
         self.bin = root.parent / f'{root.name}.bin'
         self.bin.mkdir()
         self.log = self.bin / 'calls.jsonl'
         conf = self.bin / 'conf.json'
-        conf.write_text(json.dumps({'accept': list(accept), 'hang': hang,
+        conf.write_text(json.dumps({'accept': list(accept), 'hang': hang, 'refuse_ro': refuse_ro,
                                     'answers': answers or ANSWERS}), encoding='utf-8')
         text = FAKE_CLIENT.format(python=sys.executable, log=str(self.log), conf=str(conf))
         for name in ('mysql', 'psql'):
@@ -623,14 +634,16 @@ def test_mysql_login_passes_the_secret_on_an_inherited_pipe(tmp_path):
     assert len(calls) == 1
     call = calls[0]
     assert re.fullmatch(r'--defaults-file=/dev/fd/\d+', call['argv'][1])
-    assert call['argv'][2:] == ['--no-auto-rehash', '-N', '-B', '--force',
+    assert call['argv'][2:] == ['--no-auto-rehash', '-N', '-B', '-n', '--force',
                                 '--connect-timeout=5']
     assert call['defaults'] == ('[client]\nuser="app"\npassword="PLANTED_my1"\n'
                                 'host=172.18.0.3\nport=3306\n')
     assert not [v for v in call['env'].values() if 'PLANTED' in v]
+    # READ ONLY alone first; the rest is sent only once the preamble marker came back clean.
     assert call['stdin'] == ('SET SESSION TRANSACTION READ ONLY;\n'
+                             "SELECT '## preamble';\n"
                              'SET SESSION max_execution_time=5000;\n'
-                             '/*M!100108 SET SESSION max_statement_time=5 */;\n'
+                             'SET SESSION max_statement_time=5;\n'
                              f"SELECT '## version';\n{MYSQL_VERSION};\n")
     assert servers(out) == [[
         ('endpoint mysql 172.18.0.3:3306', []),
@@ -654,7 +667,8 @@ def test_postgres_secret_is_only_in_pgpassword(tmp_path):
         'PATH': str(fake.bin), 'LC_ALL': 'C', 'HOME': '/nonexistent', 'PGHOST': '127.0.0.1',
         'PGPORT': '5432', 'PGUSER': 'app', 'PGDATABASE': 'postgres', 'PGCONNECT_TIMEOUT': '5',
         'PGOPTIONS': '-c default_transaction_read_only=on -c statement_timeout=5s'}
-    assert calls[0]['argv'][1:] == ['-X', '-q', '-A', '-t', '-F', '\t']
+    # -w: never prompt, so stdin is never read as a password.
+    assert calls[0]['argv'][1:] == ['-X', '-q', '-w', '-A', '-t', '-F', '\t']
     assert calls[0]['defaults'] is None
     assert calls[0]['stdin'] == f"SELECT '## version';\n{PG_VERSION};\n"
     assert servers(out) == [[
@@ -812,9 +826,10 @@ class FakeRedis(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, password=None, user=None):
+    def __init__(self, password=None, user=None, refuse=None):
         super().__init__(('127.0.0.1', 0), RedisHandler)
         self.password, self.user, self.commands, self.connections = password, user, [], 0
+        self.refuse = refuse  # an error line every command gets, such as `-NOPERM`
 
 
 class RedisHandler(socketserver.StreamRequestHandler):
@@ -830,7 +845,9 @@ class RedisHandler(socketserver.StreamRequestHandler):
                 size = int(self.rfile.readline()[1:])
                 args.append(self.rfile.read(size + 2)[:-2].decode())
             self.server.commands.append(args)
-            if args[0] == 'AUTH':
+            if self.server.refuse:
+                self.wfile.write(self.server.refuse.encode() + b'\r\n')
+            elif args[0] == 'AUTH':
                 want = [self.server.password] if self.server.user is None else [
                     self.server.user, self.server.password]
                 authed = args[1:] == want
@@ -865,7 +882,8 @@ class RabbitHandler(http.server.BaseHTTPRequestHandler):
         ok = (user, password) == (self.server.user, self.server.password)
         status = self.server.status if ok else 401
         body = json.dumps({'rabbitmq_version': '3.13.1', 'cluster_name': 'rabbit@example.org',
-                           'echo': password}).encode() if status == 200 else b'{}'
+                           'echo': password, 'auth': auth[6:]}).encode()
+        body = body if status == 200 else b'{}'
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
@@ -947,8 +965,60 @@ def test_rabbitmq_tries_guest_on_loopback_then_the_conf(tmp_path):
     assert got[:2] == [(f'endpoint rabbitmq 127.0.0.1:{port}', []),
                        ('login', [f'rabbitmq-conf\t/etc/rabbitmq/rabbitmq.conf\t1'
                                   f'\t127.0.0.1:{port}'])]
-    assert json.loads(got[2][1][0])['echo'] == 'SECRET:redacted'
-    assert got[3] == ('scrubbed', ['1'])
+    echoed = json.loads(got[2][1][0])
+    # The Basic token the server echoes is a form of the secret too.
+    assert echoed['echo'] == echoed['auth'] == 'SECRET:redacted'
+    assert base64.b64encode(b'app:PLANTED_rc').decode() not in out
+    assert got[3] == ('scrubbed', ['2'])
+
+
+def test_percent_encoded_secret_is_redacted(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/a/.env', 'DB_HOST=127.0.0.1\nDB_PASSWORD="PLANTED x/1"\n')
+    answers = {MYSQL_VERSION: '8.0.36 PLANTED%20x%2F1'}
+    with fake_clients(tmp_path, accept=['PLANTED x/1'], answers=answers) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', path=fake.bin)
+    assert code == 0 and 'PLANTED' not in out, err
+    assert servers(out)[0][2] == ('version', ['8.0.36 SECRET:redacted'])
+
+
+def test_refused_read_only_session_runs_nothing_more(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/a/.env', 'DB_HOST=127.0.0.1\nDB_PASSWORD=PLANTED_p\n')
+    with fake_clients(tmp_path, accept=['PLANTED_p'], refuse_ro=True) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', path=fake.bin)
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert calls[0]['stdin'] == "SET SESSION TRANSACTION READ ONLY;\nSELECT '## preamble';\n"
+    assert servers(out) == [[('endpoint mysql 127.0.0.1:3306', []),
+                             ('login', ['app-env\t/srv/a/.env\t0\t127.0.0.1:3306']),
+                             ('mysql not queried: read-only session refused', [])]]
+
+
+def test_peer_switch_sets_gid_then_groups_then_uid():
+    # Root only at run time; the order is checked in the source.
+    text = DB_PL.read_text(encoding='utf-8')
+    body = text[text.index('sub run_client'):text.index('sub sql_input')]
+    steps = [body.index(s) for s in ('POSIX::setgid($uid->[1])', '$) = "$uid->[1] $uid->[1]"',
+                                     'POSIX::setuid($uid->[0])', '_exit(126)')]
+    assert steps == sorted(steps)
+    check = body[steps[2]:body.index("$SIG{PIPE} = 'DEFAULT'")]
+    for held in ('$(', '$)', '$<', '$>'):
+        assert held in check, held
+
+
+@pytest.mark.parametrize('refuse', ['-ERR unknown command', '-NOPERM this user has no rights'])
+def test_redis_error_other_than_noauth_sends_no_secret(tmp_path, refuse):
+    fake_proc(tmp_path, **NET)
+    fake = FakeRedis(password='PLANTED_r', refuse=refuse)
+    with serving(fake) as port:
+        put(tmp_path, '/srv/a/.env', f'REDIS_HOST=127.0.0.1\nREDIS_PORT={port}\n'
+            'REDIS_PASSWORD=PLANTED_r\n')
+        code, out, err = run_query(tmp_path, 'redis')
+    assert code == 0 and 'PLANTED' not in out, err
+    assert fake.commands == [['INFO', 'server']]
+    assert servers(out)[0][1:] == [('login', ['-\t-\t0\t-']),
+                                   ('redis not queried: INFO refused', [])]
 
 
 def test_rabbitmq_cap_counts_guest(tmp_path):

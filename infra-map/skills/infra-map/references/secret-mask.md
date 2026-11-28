@@ -94,7 +94,8 @@ Known gaps, left on purpose:
 Database probes log in with credentials found on the target (policy change of plan 3a; see
 `collect.md` § "Probe file"). The sidecar `probes/svc/db.pl` never prints a secret it
 found: before printing, it replaces every discovered secret in a client's or server's text
-(raw, JSON-escaped and `mysql -B`-escaped) with `SECRET:redacted`, and prints the count
+(raw, JSON-escaped, `mysql -B`-escaped, percent-encoded, and the base64 Basic token of
+`user:secret`) with `SECRET:redacted`, and prints the count
 under `## scrubbed`. A client's error text after a failed login is dropped. The built-in
 RabbitMQ `guest` password is public and stays as is. This mask and `scan.py` remain the
 second safeguard on the sidecar's output.

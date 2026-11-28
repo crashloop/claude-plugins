@@ -18,10 +18,11 @@ use Socket qw(AF_INET AF_INET6 AF_UNIX SOCK_STREAM inet_pton inet_ntop getaddrin
 # Every statement, command and path the sidecar sends. Each is also a line of its reviewed
 # list in probes/ (mysql-statements, pg-statements, redis-commands, rabbitmq-paths); a test
 # checks. #31 to #34 add names to %QUERIES. SQL sessions also send `SELECT '## NAME'`.
-my %PREAMBLE = (
-    mysql => ['SET SESSION TRANSACTION READ ONLY', 'SET SESSION max_execution_time=5000',
-              '/*M!100108 SET SESSION max_statement_time=5 */'],
-);
+# A session whose PREAMBLE gives any reply is ended there. LIMITS: MySQL takes the first,
+# MariaDB the second; each rejects the other, which `--force` tolerates.
+my %PREAMBLE = (mysql => ['SET SESSION TRANSACTION READ ONLY']);
+my %LIMITS = (mysql => ['SET SESSION max_execution_time=5000',
+                        'SET SESSION max_statement_time=5']);
 my %QUERIES = (
     mysql => {version => ['SELECT VERSION(), @@server_uuid']},
     postgres => {version => ['SELECT version(), system_identifier FROM pg_control_system()']},
@@ -676,8 +677,9 @@ sub mysql_call {
         my ($host, $port) = split_address($address);
         $cnf .= "host=$host\nport=$port\n";
     }
-    return ([$client, '--defaults-file=/dev/fd/%FD%', '--no-auto-rehash', '-N', '-B', '--force',
-             '--connect-timeout=5'], {base_env()}, $cnf, undef);
+    # -n flushes after each statement, so the READ ONLY gate can be read back in time.
+    return ([$client, '--defaults-file=/dev/fd/%FD%', '--no-auto-rehash', '-N', '-B', '-n',
+             '--force', '--connect-timeout=5'], {base_env()}, $cnf, undef);
 }
 
 # psql gets its secret in PGPASSWORD (libpq takes no pgpass that is not a regular file);
@@ -694,13 +696,17 @@ sub pg_call {
     $env{PGUSER} = $user if length($user // '');
     $env{PGPASSWORD} = $src->{pass} if length($src->{pass} // '');
     my $uid = $src->{kind} eq 'peer' ? [(getpwnam 'postgres')[2, 3]] : undef;
-    return ([$client, '-X', '-q', '-A', '-t', '-F', "\t"], \%env, undef, $uid);
+    # -w: never prompt; without it psql would read a stdin line as the password.
+    return ([$client, '-X', '-q', '-w', '-A', '-t', '-F', "\t"], \%env, undef, $uid);
 }
 
 # One client run: statements on stdin, stdout and stderr read together under the alarm.
-# Returns (status, text): status `done`, `timeout` or `fail` (no process).
+# INPUT is [gate, rest]: a gate (MySQL's READ ONLY and the `## preamble` marker) goes
+# first; the rest follows only when nothing came back before the marker.
+# Returns (status, text): status `done`, `refused`, `timeout` or `fail` (no process).
 sub run_client {
     my ($argv, $env, $input, $cnf, $uid) = @_;
+    my ($gate, $rest) = @$input;
     my @argv = @$argv;
     pipe(my $in_r, my $in_w) && pipe(my $out_r, my $out_w) or return ('fail', '');
     my $cnf_r;
@@ -718,10 +724,12 @@ sub run_client {
         POSIX::dup2(fileno $in_r, 0);
         POSIX::dup2(fileno $out_w, 1);
         POSIX::dup2(fileno $out_w, 2);
-        if ($uid) {
-            ($(, $)) = ($uid->[1], "$uid->[1] $uid->[1]");
+        if ($uid) {    # real, effective and saved ids all move: gid, then groups, then uid
+            POSIX::setgid($uid->[1]);
+            $) = "$uid->[1] $uid->[1]";
             POSIX::setuid($uid->[0]);
-            POSIX::_exit(126) if $< != $uid->[0] || $> != $uid->[0];
+            POSIX::_exit(126) if $( != $uid->[1] || (split ' ', $))[0] != $uid->[1]
+                || $< != $uid->[0] || $> != $uid->[0];
         }
         $SIG{PIPE} = 'DEFAULT';
         %ENV = %$env;
@@ -730,22 +738,41 @@ sub run_client {
     close $in_r;
     close $out_w;
     close $cnf_r if $cnf_r;
-    syswrite $in_w, $input;    # statements are small; a client that quit gives EPIPE
-    close $in_w;
-    my $text = '';
+    # Statements are small (no pipe-buffer deadlock); a client that quit gives EPIPE.
+    my ($text, $status, $open) = ('', 'done', 1);
+    my $read = sub { length $text < $MAX_OUT && sysread $out_r, $text, 65536, length $text };
     my $ok = timed($ALARM, sub {
-        1 while length $text < $MAX_OUT && sysread $out_r, $text, 65536, length $text;
+        if (defined $gate) {
+            syswrite $in_w, $gate;
+            until ($text =~ /^## preamble$/m) { $read->() or last }
+            my ($before) = $text =~ /\A(.*?)^## preamble$/ms;
+            if (defined $before && $before =~ /\S/) {
+                $status = 'refused';    # end the session: nothing more is sent
+            } elsif (defined $before) {
+                syswrite $in_w, $rest;
+            }
+        } else {
+            syswrite $in_w, $rest;
+        }
+        close $in_w;
+        $open = 0;
+        1 while $read->();
     });
+    close $in_w if $open;
     close $out_r;
     kill SIGKILL, $pid if !$ok || length $text >= $MAX_OUT;
     waitpid $pid, 0;
-    return ($ok ? 'done' : 'timeout', $text);
+    return ($ok ? $status : 'timeout', $text);
 }
 
+# [gate, rest] for run_client. MySQL's gate is READ ONLY alone, then the marker (the name
+# `preamble` is reserved); its limits follow, the one the server family lacks is refused.
 sub sql_input {
     my $names = shift;
-    return join '', map { "$_;\n" } @{$PREAMBLE{$ENGINE} // []},
-        map { ("SELECT '## $_'", @{$QUERIES{$ENGINE}{$_}}) } @$names;
+    my $gate = $PREAMBLE{$ENGINE}
+        ? join('', map { "$_;\n" } @{$PREAMBLE{$ENGINE}}, "SELECT '## preamble'") : undef;
+    return [$gate, join '', map { "$_;\n" } @{$LIMITS{$ENGINE} // []},
+            map { ("SELECT '## $_'", @{$QUERIES{$ENGINE}{$_}}) } @$names];
 }
 
 # The parts of a client's text, split at the expected markers in order; text before the
@@ -772,6 +799,8 @@ sub sql_session {
         my @call = $ENGINE eq 'mysql' ? mysql_call($client, $try) : pg_call($client, $try);
         my ($status, $text) = run_client($call[0], $call[1], sql_input($names), @call[2, 3]);
         return {failed => $failed, reason => 'client failed'} if $status eq 'fail';
+        return {%$try, failed => $failed, reason => 'read-only session refused'}
+            if $status eq 'refused';
         if ($text =~ /^## \Q$names->[0]\E$/m) {
             return {%$try, failed => $failed, parts => sql_parts($text, $names),
                     cut => $status ne 'done'};
@@ -883,6 +912,9 @@ sub redis_session {
                    $src->{pass} // '');
             my $reply = resp($io, @cmd)
                 // return $result = {failed => $failed, reason => 'connection failed'};
+            # Only -NOAUTH asks for a password; any other refusal sends no secret.
+            return $result = {failed => $failed, reason => 'INFO refused'}
+                if $src->{kind} eq 'none' && $reply->{type} eq '-' && $reply->{value} !~ /^NOAUTH/;
             if ($reply->{type} eq '-') { $failed++; next }
             $cache{$QUERIES{redis}{version}[0]} = $reply if $src->{kind} eq 'none';
             $result = {%$try, address => $address, failed => $failed, parts => []};
@@ -988,16 +1020,18 @@ sub rabbit_session {
 my %SESSION = (mysql => \&sql_session, postgres => \&sql_session, redis => \&redis_session,
                rabbitmq => \&rabbit_session);
 
-# The discovered secrets as one pattern, longest first, in raw, JSON and `mysql -B` escaped
-# form. The built-in guest password is public and stays readable.
+# The discovered secrets as one pattern, longest first: raw, JSON, `mysql -B` escaped and
+# percent-encoded, and the Basic token of user:secret. The public guest password stays.
 sub secret_pattern {
     my %forms;
-    for my $secret (map { $_->{pass} } grep { $_->{kind} ne 'guest' } @{shift()}) {
-        next unless length($secret // '');
+    for my $src (grep { $_->{kind} ne 'guest' && length($_->{pass} // '') } @{shift()}) {
+        my $secret = $src->{pass};
         $forms{$secret} = 1;
         $forms{substr JSON::PP->new->allow_nonref->encode($secret), 1, -1} = 1;
         my %esc = ("\\" => "\\\\", "\t" => "\\t", "\n" => "\\n", "\0" => "\\0");
         $forms{$secret =~ s/([\\\t\n\0])/$esc{$1}/gr} = 1;
+        $forms{$secret =~ s/([^A-Za-z0-9._~-])/sprintf '%%%02X', ord $1/ger} = 1;
+        $forms{encode_base64(($src->{user} // '') . ":$secret", '')} = 1;
     }
     return undef unless %forms;
     my $alt = join '|', map { quotemeta } sort { length $b <=> length $a || $a cmp $b } keys %forms;
@@ -1047,8 +1081,8 @@ sub query {
 # The constants an engine may send, for the reviewed-list test.
 sub constants {
     my $engine = shift;
-    return (@{$PREAMBLE{$engine} // []}, (map { @$_ } values %{$QUERIES{$engine} // {}}),
-            @{$LOGIN{$engine} // []});
+    return (@{$PREAMBLE{$engine} // []}, @{$LIMITS{$engine} // []},
+            (map { @$_ } values %{$QUERIES{$engine} // {}}), @{$LOGIN{$engine} // []});
 }
 
 # Warnings and errors name a line, never a value: a message could quote a secret.
