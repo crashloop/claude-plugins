@@ -18,6 +18,8 @@ CHECKS = ('base.modules', 'base.pam', 'base.preload', 'base.startup', 'base.loca
 FALLBACKS = ('no dpkg database', 'no /etc/shadow')
 NUMBER_PARTS = ('count', 'tainted', 'total')
 OS_RELEASE = re.compile(r'^([A-Z_]+)=(.*)$')
+# mawk before d7d3e11 printed large sums as `9.9e+9`; six digits kept, precision loss accepted.
+EXPONENT = re.compile(r'^\d+(\.\d+)?e\+\d+$')
 
 
 def _int(text, line):
@@ -332,14 +334,23 @@ def logs(section, ctx):
         elif part.title == 'journald':
             ctx.add('metric', ('journald',), {'name': 'journald', 'values': _journald(part)})
         elif part.title == 'folders':
+            exponent = False
             for number, text in _rows(part):
                 fields = text.split('\t')
                 if len(fields) != 5 or not fields[0].startswith('/'):
                     raise ParseError(number, 'bad folder line')
+                counts = []
+                for field in fields[1:3]:
+                    if EXPONENT.match(field) and float(field) < float('inf'):
+                        exponent = True
+                        counts.append(int(float(field)))
+                    else:
+                        counts.append(_int(field, number))
                 ctx.add('log_summary', (fields[0],), {
-                    'kind': 'folder', 'files': _int(fields[1], number),
-                    'bytes': _int(fields[2], number), 'first': _iso_utc(fields[3], number),
-                    'last': _iso_utc(fields[4], number)})
+                    'kind': 'folder', 'files': counts[0], 'bytes': counts[1],
+                    'first': _iso_utc(fields[3], number), 'last': _iso_utc(fields[4], number)})
+            if exponent:
+                ctx.note('folders: exponent byte counts')
 
 
 def _path_after_space(text):

@@ -198,6 +198,24 @@ def test_logs_folders_logrotate_and_journald():
         'rotate': 4, 'frequency': 'weekly', 'compress': True, 'files': 3}
     assert _data(fs, 'metric', 'web', 'journald')['values'] == {
         'Storage': 'persistent', 'SystemMaxUse': '1G'}
+    assert _notes(fs, 'web', 'base.logs') == []
+
+
+def test_logs_folders_accept_exponent_counts_with_one_note():
+    fs = _one('base.logs', 'base.logs.exponent')
+    root = _data(fs, 'log_summary', 'web', '/var/log')
+    assert (root['files'], root['bytes']) == (1200, 9876540000)
+    assert _data(fs, 'log_summary', 'web', '/var/log/nginx')['bytes'] == 1048576
+    apt = _data(fs, 'log_summary', 'web', '/var/log/apt')
+    assert (apt['files'], apt['bytes']) == (25, 3000000)
+    assert _notes(fs, 'web', 'base.logs') == ['folders: exponent byte counts']
+
+
+@pytest.mark.parametrize('count', ['1.5e3', '1e-3', 'nan', '12.5', '1e+', '1e+400'])
+def test_logs_folders_reject_other_number_text(count):
+    text = f'## folders\n/var/log\t1\t{count}\t1795680000\t1795766400\n'
+    with pytest.raises(facts.ParseError, match='expected an integer'):
+        parse_sections([section('base.logs', text)])
 
 
 @pytest.mark.parametrize('probe, items, values', [
