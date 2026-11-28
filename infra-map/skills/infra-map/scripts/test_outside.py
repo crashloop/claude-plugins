@@ -352,6 +352,32 @@ def test_a_cut_name_keeps_the_parts_of_its_finished_addresses(stubs):
     assert '192.0.2.11' not in entry['http']
 
 
+def test_a_name_costs_its_slowest_call_not_the_sum(stubs, monkeypatch):
+    # A CDN answers 522 only after its origin timeout: one at a time, 4 x 2 calls miss it.
+    cdn = ['198.51.100.1', '198.51.100.2', '2001:db8::1', '2001:db8::2']
+    answers = zone()
+    for server in (RESOLVER, AUTH):
+        answers[(server, WWW, 'A')] = [rec(WWW, 'A', a) for a in cdn[:2]]
+        answers[(server, WWW, 'AAAA')] = [rec(WWW, 'AAAA', a) for a in cdn[2:]]
+
+    def origin_timeout(address, name, scheme, timeout=None, until=None):
+        time.sleep(0.4)
+        return {'status': 522, 'location': None}
+    monkeypatch.setattr(outside, 'http_info', origin_timeout)
+    got = outside.probe_target(make_target(), run=FakeRun(answers), deadline=2.0)
+    entry = got['names'][WWW]
+    assert 'timeout' not in entry
+    assert list(entry['http']) == cdn
+    assert {s: r['status'] for a in cdn for s, r in entry['http'][a].items()} == {
+        'http': 522, 'https': 522}
+    assert all(set(entry['http'][a]) == {'http', 'https'} for a in cdn)
+
+
+def test_http_timeout_outlasts_the_cdn_origin_timeout():
+    assert outside.CDN_ORIGIN_TIMEOUT_S == 19
+    assert outside.CDN_ORIGIN_TIMEOUT_S < outside.HTTP_TIMEOUT < outside.DEADLINE_S
+
+
 def test_a_certificate_name_lookup_cut_short_reads_timeout(stubs):
     stubs['cert_names'] = [WWW, 'cdn.other.test']
     run = HangingRun(zone(), hang={'cdn.other.test'}, hang_s=0.05)
