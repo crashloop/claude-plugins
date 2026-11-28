@@ -69,7 +69,7 @@ header-set-cookie	header	(?i)\bset-cookie\s*:\s*[^=;\s]+=(?<s>[^;\s'"]+)	Set-Coo
 header-cookie	header	(?i)(?<![\w-])cookie\s*:\s*(?<s>[^\s'"](?:[^'"\r\n]*[^\s'"])?)	Cookie: theme=dark; sid=PLANTED_19	Cookie: §
 header-directive	header	(?i)^\s*(?:proxy_set_header|add_header|(?:Request)?Header\s+(?:always\s+|onsuccess\s+)?(?:set|append|add|merge|setifempty))\s+["\']?(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|[\w-]*(?:token|key|secret|auth)[\w-]*)["\']?\s+(?:"(?<s>[^"]*)"|'(?<s>[^']*)'|(?<s>[^\s;'"]+))	proxy_set_header Authorization "Basic PLANTED_79";	proxy_set_header Authorization "§";
 header-more-set	header	(?i)\bmore_set_(?:input_)?headers\s+(?:-\S+\s+)*["'](?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|[\w-]*(?:token|key|secret|auth)[\w-]*)\s*:\s*(?<s>[^"']*)	more_set_headers 'X-Api-Key: PLANTED_80';	more_set_headers 'X-Api-Key: §';
-flag-mysql-p	flag	\b(?:mysql|mariadb)[\w-]*\b{A}(?<=[\s'"])-p(?!\s)(?!"\s*+[\],}]){V}	mysql -h db -uroot -pPLANTED_20 shop	mysql -h db -uroot -p§ shop
+flag-mysql-p	flag	\b(?:mysql|mariadb)[\w-]*\b{A}(?:(?<=")-p(?!"\s*+[\],}])|(?<=[\s'])-p)(?!\s){V}	mysql -h db -uroot -pPLANTED_20 shop	mysql -h db -uroot -p§ shop
 flag-mysql-password	flag	\b(?:mysql|mariadb)[\w-]*\b{A}\s--password(?:=|\s+(?!-)){V}	mysqldump --single-transaction --password=PLANTED_21 shop	mysqldump --single-transaction --password=§ shop
 flag-mysqladmin-password	flag	\bmysqladmin\b{A}\spassword\s+{V}	mysqladmin -uroot password 'PLANTED_81'	mysqladmin -uroot password '§'
 flag-ssh-keygen	flag	\bssh-keygen\b{A}\s-[NP]\s*{V}	ssh-keygen -t ed25519 -N PLANTED_82 -f /root/.ssh/k	ssh-keygen -t ed25519 -N § -f /root/.ssh/k

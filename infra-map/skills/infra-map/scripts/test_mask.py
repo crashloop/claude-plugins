@@ -212,6 +212,14 @@ def test_a_bare_client_flag_ending_an_array_leaves_the_json_whole(line, mode):
     assert run(line + '\n', mode=mode) == line + '\n'
 
 
+@pytest.mark.parametrize('mode', ['full', 'named'])
+@pytest.mark.parametrize('value', ['],PLANTED_o', ',PLANTED_o', '}PLANTED_o', ' ]PLANTED_o'])
+def test_a_shell_quoted_password_that_starts_like_json_is_masked(value, mode):
+    line = f'mysql -uroot -p"{value}" shop'
+    got = run(line + '\n', mode=mode)
+    assert got == f'mysql -uroot -p"{secret_fp(value)}" shop\n'
+
+
 @pytest.mark.parametrize('line, secret, want', [
     ('{"Test":["CMD","mysql","-p","PLANTED_j"],"Cmd":["x"]}', 'PLANTED_j',
      '{{"Test":["CMD","mysql","-p","{}"],"Cmd":["x"]}}'),

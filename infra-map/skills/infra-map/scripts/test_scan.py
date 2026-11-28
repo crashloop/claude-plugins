@@ -122,6 +122,22 @@ def test_stdin_consumers_stay_in_step_with_the_mask_table():
         assert 'stdin-feed' not in {r for r, _ in scan.pattern_hits(done.encode())}, row['id']
 
 
+@pytest.mark.parametrize('value', ['],' + 'Planted9x', ',Planted9x', '}Planted9x',
+                                   ' ]Planted9x', 'Planted9x'])
+@pytest.mark.parametrize('quote', ['"', "'"])
+def test_a_quoted_client_password_left_unmasked_is_flagged(value, quote):
+    line = f'mysql -uroot -p{quote}{value}{quote} shop\n'.encode()
+    assert 'client-quoted' in {r for r, _ in scan.pattern_hits(line)}
+
+
+@pytest.mark.parametrize('line', [
+    'mysql -uroot -p"SECRET:0123456789ab" shop', "mariadb -p'REDACTED' shop",
+    '{"Test":["CMD","mysql","-p"]},"Cmd":["mysqld"]}', 'mysql -p"$MYSQL_PWD" shop',
+    "mysql -p'${PW}' shop"])
+def test_a_masked_or_bare_quoted_client_flag_gives_no_hit(line):
+    assert scan.pattern_hits(f'{line}\n'.encode()) == []
+
+
 def test_short_values_and_paths_are_no_assignment():
     assert scan.pattern_hits(b'secret=abc\ntoken_file=/etc/x/token\npass: ~/k\n') == []
 

@@ -65,6 +65,11 @@ PATTERNS = (
         rb'|\bmongo[\w-]*\b[^\n\]]{0,200}?[\s",]-p(?:"\s*,\s*"|[ \t]+|(?=[^\s"]))'
         rb'|\bredis-cli\b[^\n\]]{0,200}?[\s",]-a(?:"\s*,\s*"|[ \t]+|(?=[^\s"])))'
         rb'(?!' + _PROT + rb')(?![/~.-])[^\s"\',\]]{4,}')),
+    # The same flag in a shell line with a quoted value: -p"x" or -p'x'. A JSON element
+    # ("-p" ends with its quote) and a variable ($X) are not values.
+    ('client-quoted', re.compile(
+        rb'\b(?:mysql|mariadb)[\w-]*\b[^\n]{0,200}?(?<=[\s\'])-p'
+        rb'(?:"(?!' + _PROT + rb'")(?!\$)[^"\n]++"|\'(?!' + _PROT + rb'\')(?!\$)[^\'\n]++\')')),
     ('aws-key-id', re.compile(rb'(?<![A-Z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}(?![A-Z0-9])')),
     ('jwt', re.compile(rb'\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}')),
 )
