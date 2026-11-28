@@ -1,0 +1,617 @@
+"""Parsers of the service probes: nginx, web logs, TLS files, PHP, MySQL, RabbitMQ,
+OpenVPN and the rsync daemon (`svc.supervisor` belongs to the job parsers).
+"""
+import hashlib
+import posixpath
+import re
+import shlex
+from datetime import datetime, timedelta, timezone
+
+from facts import MONTHS, NOTE, ParseError, parts
+from parsers import nginxconf, parser
+
+MODE = re.compile(r'^[-dlbcps]([-r][-w][-xsS])([-r][-w][-xsS])([-r][-w][-xtT])[.+@]?$')
+X509_DATE = re.compile(r'^([A-Z][a-z]{2}) +(\d{1,2}) (\d\d):(\d\d):(\d\d) (\d{4})(?: GMT)?$')
+ACCESS_TIME = re.compile(r'^(\d{1,2})/([A-Z][a-z]{2})/(\d{4}):(\d\d):(\d\d):(\d\d) [-+]\d{4}$')
+ERROR_TIME = re.compile(r'^(\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d)$')
+ISO_TIME = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$')
+OFFSET = re.compile(r'^([-+])(\d\d)(\d\d)$')
+VPN_HOOKS = ('up', 'down', 'client-connect', 'client-disconnect', 'learn-address',
+             'auth-user-pass-verify', 'tls-verify', 'ipchange')
+VPN_FLAGS = ('client-to-client', 'duplicate-cn')
+MYSQL_COLUMNS = {'version': 2, 'size per schema': 2, 'tables by engine': 3,
+                 'largest tables': 6, 'remote accounts': 2, 'counters': 2, 'settings': 2}
+FPM_INI = ((re.compile(r'^(/etc/php/[^/]+/fpm)/pool\.d/'), r'\1/php.ini'),
+           (re.compile(r'^/usr/local/etc/php-fpm\.d/'), '/usr/local/etc/php/php.ini'),
+           (re.compile(r'^/etc/php-fpm\.d/'), '/etc/php.ini'))
+
+
+def _read(part):
+    """True when a part holds output, false for a fallback header (`not read` and such)."""
+    return not NOTE.search(part.title)
+
+
+def _numbered(part):
+    """The part's lines with their 1-based section line numbers."""
+    return enumerate(part.lines, part.line + 1)
+
+
+def _split(text):
+    """Shell-like words of a line; plain whitespace words when the quoting is broken."""
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _unique(values):
+    return list(dict.fromkeys(values))
+
+
+def _octal(mode):
+    """`-rw-r-----` as `0640`; None when it is not an `ls` mode."""
+    m = MODE.match(mode)
+    if not m:
+        return None
+    value = 0
+    for i, triad in enumerate(m.groups()):
+        shift = 6 - 3 * i
+        value |= (4 if triad[0] == 'r' else 0) << shift
+        value |= (2 if triad[1] == 'w' else 0) << shift
+        value |= (1 if triad[2] in 'xst' else 0) << shift
+        if triad[2] in 'sStT':
+            value |= 0o4000 >> i
+    return f'{value:04o}'
+
+
+def _ls(line):
+    """`(mode, uid, gid)` of an `ls -ldn` line, or None."""
+    words = line.split(None, 8)
+    if len(words) < 9 or not words[2].isdigit() or not words[3].isdigit():
+        return None
+    mode = _octal(words[0])
+    return None if mode is None else (mode, int(words[2]), int(words[3]))
+
+
+def _x509_date(text):
+    m = X509_DATE.match(' '.join(text.split()))
+    if not m or m[1] not in MONTHS:
+        return None
+    try:
+        when = datetime(int(m[6]), MONTHS.index(m[1]) + 1, int(m[2]), int(m[3]), int(m[4]),
+                        int(m[5]))
+    except ValueError:
+        return None
+    return when.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _x509(lines):
+    """Subject, issuer, dates and optional sha256 of `openssl x509` output lines."""
+    out = {'subject': None, 'issuer': None, 'not_before': None, 'not_after': None,
+           'names': []}
+    for line in lines:
+        name, sep, value = line.partition('=')
+        if not sep:
+            continue
+        name, value = name.strip(), value.strip()
+        if name in ('subject', 'issuer'):
+            out[name] = value
+        elif name == 'notBefore':
+            out['not_before'] = _x509_date(value)
+        elif name == 'notAfter':
+            out['not_after'] = _x509_date(value)
+        elif name.lower() == 'sha256 fingerprint':
+            out['sha256'] = value.replace(':', '').lower()
+    return out
+
+
+# nginx
+
+
+def _nginx_files(part, texts, owner, index):
+    """Groups a level part's `file:text` lines by file into `texts`; a file printed by an
+    earlier part is skipped (two include patterns can name one file).
+    """
+    for number, line in _numbered(part):
+        if line.startswith('link ') or line == 'no file':
+            continue
+        file, sep, text = line.partition(':')
+        if not sep or not file.startswith('/'):
+            raise ParseError(number, 'nginx: line without a file name')
+        if owner.setdefault(file, index) != index:
+            continue
+        texts.setdefault(file, []).append((text, number))
+
+
+def _vhost(server):
+    """The data of one `server` block."""
+    direct = {}
+    for child in server.children:
+        direct.setdefault(child.name, []).append(child)
+    listen = [' '.join(b.args) for b in direct.get('listen', [])]
+    first = {name: (blocks[0].args[0] if blocks[0].args else None)
+             for name, blocks in direct.items()}
+    inner = list(nginxconf.walk(server.children))
+
+    def args0(name):
+        return _unique(b.args[0] for b in inner if b.name == name and b.args)
+    ssl = any(set(b.args[1:]) & {'ssl', 'quic'} for b in direct.get('listen', []))
+    return {
+        'file': server.file, 'line': server.line, 'listen': listen,
+        'names': _unique(a for b in direct.get('server_name', []) for a in b.args),
+        'root': first.get('root'), 'ssl': ssl or first.get('ssl') == 'on',
+        'ssl_certificate': first.get('ssl_certificate'),
+        'ssl_certificate_key': first.get('ssl_certificate_key'),
+        'proxy_pass': args0('proxy_pass'), 'fastcgi_pass': args0('fastcgi_pass'),
+        'locations': [' '.join(b.args) for b in inner if b.name == 'location' and b.block],
+        'includes': args0('include')}
+
+
+@parser('svc.nginx')
+def nginx(section, ctx):
+    """`nginx:S` (version, configure, files) and one `vhost:` per `server` block.
+
+    A file that does not parse is skipped; the first such error is raised at the end, so
+    the other files' facts are kept.
+    """
+    product = version = None
+    configure, texts, owner = [], {}, {}
+    for index, part in enumerate(parts(section.text)):
+        if part.title == 'nginx -V':
+            for line in part.lines:
+                m = re.search(r'version: ([^/\s]+)/(\S+)', line)
+                if m:
+                    product, version = m[1], m[2]
+                elif line.startswith('configure arguments:'):
+                    configure = _split(line[len('configure arguments:'):])
+        elif part.title.startswith('level ') and _read(part):
+            _nginx_files(part, texts, owner, index)
+    failed = None
+    for file, rows in texts.items():
+        try:
+            blocks = nginxconf.parse('\n'.join(text for text, _ in rows), file)
+        except ParseError as exc:
+            failed = failed or ParseError(rows[exc.line - 1][1], exc.what)
+            continue
+        for block in nginxconf.walk(blocks):
+            if block.name == 'server' and block.block:
+                key = hashlib.sha256(f'{file}:{block.line}'.encode()).hexdigest()[:12]
+                ctx.add('vhost', (key,), _vhost(block))
+    ctx.add('nginx', (), {'product': product, 'version': version, 'configure': configure,
+                          'files': list(texts)})
+    if failed:
+        raise failed
+
+
+# TLS files
+
+
+def _nginx_path(path):
+    """A path of the nginx config as `svc.tls_files` reads it: relative to /etc/nginx."""
+    return path if path is None or path.startswith('/') else f'/etc/nginx/{path}'
+
+
+def _key(part):
+    for line in part.lines:
+        if line.strip() == 'excluded':
+            return {'key_mode': None, 'key_owner': None, 'key_group': None,
+                    'key_state': 'excluded'}
+        listed = _ls(line)
+        if listed:
+            return {'key_mode': listed[0], 'key_owner': listed[1], 'key_group': listed[2],
+                    'key_state': 'listed'}
+    state = 'absent' if any('No such file' in line for line in part.lines) else 'unreadable'
+    return {'key_mode': None, 'key_owner': None, 'key_group': None, 'key_state': state}
+
+
+def _pairs(ctx):
+    """Key path to certificate path, from this target's vhosts (first vhost by id wins)."""
+    pairs = {}
+    for _, fact in ctx.facts.of_type('vhost'):
+        src, data = fact['src'], fact['data']
+        if (src.get('host'), src.get('target')) != (ctx.host, ctx.target):
+            continue
+        cert = _nginx_path(data.get('ssl_certificate'))
+        key = _nginx_path(data.get('ssl_certificate_key'))
+        if cert and key:
+            pairs.setdefault(key, cert)
+    return pairs
+
+
+@parser('svc.tls_files')
+def tls_files(section, ctx):
+    """`certificate:S//<path>` per certificate; key mode and owner on the certificate a
+    vhost pairs the key with, else on a `key_only` fact of the key path. Runs after
+    `svc.nginx` (probe order by id).
+    """
+    certs, keys = {}, {}
+    for part in parts(section.text):
+        if not _read(part):
+            continue
+        if part.title.startswith('certificate '):
+            data = _x509(part.lines)
+            data['sha256'] = data.get('sha256')
+            links = [ln.split(' -> ', 1)[1] for ln in part.lines
+                     if ln.startswith('link ') and ' -> ' in ln]
+            data['link'] = links[0] if links else None
+            certs[part.title[len('certificate '):]] = data
+        elif part.title.startswith('key '):
+            keys[part.title[len('key '):]] = _key(part)
+        else:
+            raise ParseError(part.line, 'tls_files: unknown part')
+    pairs = _pairs(ctx)
+    paired = {}
+    for key in sorted(keys):
+        cert = key if key in certs else pairs.get(key)
+        if cert in certs:
+            paired.setdefault(cert, key)
+    none = {'key_file': None, 'key_mode': None, 'key_owner': None, 'key_group': None,
+            'key_state': None}
+    for path, data in certs.items():
+        key = paired.get(path)
+        data.update(none if key is None else {'key_file': key, **keys[key]})
+        ctx.merge('certificate', (path,), data)
+    for key, data in keys.items():
+        if key not in paired.values():
+            ctx.merge('certificate', (key,), {'key_only': True, 'key_file': key, **data})
+
+
+# web logs
+
+
+def _local_iso(epoch, clock):
+    offset = timedelta()
+    m = OFFSET.match(clock.utc_offset) if clock else None
+    if m:
+        offset = (1 if m[1] == '+' else -1) * timedelta(hours=int(m[2]), minutes=int(m[3]))
+    when = datetime.fromtimestamp(epoch, timezone.utc) + offset
+    return when.strftime('%Y-%m-%dT%H:%M:%S')
+
+
+def _log_time(stamp):
+    """Host-local ISO time of a log stamp; the offset of an access log stamp is dropped."""
+    try:
+        m = ACCESS_TIME.match(stamp)
+        if m:
+            if m[2] not in MONTHS:
+                return None
+            when = datetime(int(m[3]), MONTHS.index(m[2]) + 1, int(m[1]), int(m[4]),
+                            int(m[5]), int(m[6]))
+            return when.strftime('%Y-%m-%dT%H:%M:%S')
+        m = ERROR_TIME.match(stamp)
+        if m:
+            return datetime(*map(int, m.groups())).strftime('%Y-%m-%dT%H:%M:%S')
+        if ISO_TIME.match(stamp):
+            return datetime.fromisoformat(stamp).strftime('%Y-%m-%dT%H:%M:%S')
+    except ValueError:
+        return None
+    return None
+
+
+@parser('svc.weblogs')
+def weblogs(section, ctx):
+    """`log_summary:S//<path>`, kind `web`, per log the nginx config names."""
+    if ctx.clock is None:
+        ctx.note('no host clock: file times in UTC')
+    for part in parts(section.text):
+        if not part.title.startswith('log ') or not _read(part):
+            continue
+        files, times = [], {'first': None, 'last': None}
+        for number, line in _numbered(part):
+            word, _, rest = line.partition(' ')
+            if line == 'no file' or word == 'files':
+                continue
+            if word in times:
+                times[word] = _log_time(rest)
+                continue
+            m = re.match(r'^(\d+) (\d+) (/.*)$', line)
+            if not m:
+                raise ParseError(number, 'weblogs: unexpected line')
+            files.append({'path': m[3], 'bytes': int(m[2]),
+                          'modified': _local_iso(int(m[1]), ctx.clock)})
+        ctx.add('log_summary', (part.title[len('log '):],), {
+            'kind': 'web', 'files': files, 'bytes': sum(f['bytes'] for f in files),
+            'lines': None, 'counts': {}, 'traffic': {}, **times})
+
+
+# PHP
+
+
+def _ini_value(value):
+    value = value.strip()
+    if len(value) > 1 and value[0] == value[-1] and value[0] in '"\'':
+        return value[1:-1]
+    return value
+
+
+def _pool_ini(file):
+    for pattern, ini in FPM_INI:
+        m = pattern.match(file)
+        if m:
+            return m.expand(ini)
+    return None
+
+
+def _pools(part):
+    pools, current = [], {}
+    for number, line in _numbered(part):
+        file, sep, text = line.partition(':')
+        if not sep or not file.startswith('/'):
+            raise ParseError(number, 'php: line without a file name')
+        text = text.strip()
+        m = re.match(r'^\[([^\]]+)\]$', text)
+        if m:
+            current[file] = None
+            if m[1] != 'global':
+                current[file] = {'name': m[1], 'listen': None, 'user': None,
+                                 'ini': _pool_ini(file), 'file': file}
+                pools.append(current[file])
+            continue
+        name, sep, value = text.partition('=')
+        pool = current.get(file)
+        if sep and pool is not None and name.strip() in ('listen', 'user'):
+            pool[name.strip()] = _ini_value(value)
+    return pools
+
+
+@parser('svc.php')
+def php(section, ctx):
+    """`php:S`: version, modules, settings per source (`cli`, each ini file), pools."""
+    data = {'version': None, 'modules': [], 'settings': {}, 'cli_ini': None, 'pools': []}
+    for part in parts(section.text):
+        if part.title == 'version':
+            m = re.match(r'^PHP (\S+)', part.lines[0]) if part.lines else None
+            data['version'] = m[1] if m else None
+        elif part.title == 'modules':
+            data['modules'] = _unique(ln.strip() for ln in part.lines
+                                      if ln.strip() and not ln.startswith('['))
+        elif part.title == 'cli settings':
+            cli = data['settings'].setdefault('cli', {})
+            for line in part.lines:
+                fields = [f.strip() for f in line.split(' => ')]
+                if fields[0] == 'Loaded Configuration File' and len(fields) > 1:
+                    data['cli_ini'] = None if fields[1] == '(none)' else fields[1]
+                elif len(fields) > 1:
+                    cli[fields[0]] = fields[1]
+        elif part.title == 'ini settings':
+            for number, line in _numbered(part):
+                file, sep, text = line.partition(':')
+                name, eq, value = text.partition('=')
+                if not sep or not eq:
+                    raise ParseError(number, 'php: unexpected ini line')
+                data['settings'].setdefault(file, {})[name.strip()] = _ini_value(value)
+        elif part.title == 'pool files':
+            data['pools'] = _pools(part)
+    ctx.add('php', (), data)
+
+
+# MySQL
+
+
+def _int(text, number, null=None):
+    if text == 'NULL':
+        return null
+    try:
+        return int(text)
+    except ValueError:
+        raise ParseError(number, 'mysql: not a number') from None
+
+
+def _mysql_rows(part, ctx):
+    """Tab-separated rows of a part with their line numbers; a failed query is a note."""
+    rows = []
+    for number, line in _numbered(part):
+        if line.startswith('ERROR '):
+            ctx.note(f'mysql: {part.title} query failed')
+            return []
+        fields = line.split('\t')
+        if len(fields) != MYSQL_COLUMNS[part.title]:
+            raise ParseError(number, 'mysql: unexpected row')
+        rows.append((number, fields))
+    return rows
+
+
+def _mysql_part(data, part, ctx):
+    rows = _mysql_rows(part, ctx)
+    title = part.title
+    if title == 'version':
+        data['version'] = rows[0][1][1] if rows else None
+    elif title == 'size per schema':
+        data['schemas'] = {f[0]: _int(f[1], n, 0) for n, f in rows}
+    elif title == 'tables by engine':
+        for n, (_, engine, count) in rows:
+            if engine != 'NULL':
+                data['engines'][engine] = data['engines'].get(engine, 0) + _int(count, n, 0)
+    elif title == 'largest tables':
+        data['largest'] = [{'schema': f[0], 'table': f[1], 'engine': f[2],
+                            'rows': _int(f[3], n), 'data_bytes': _int(f[4], n, 0),
+                            'index_bytes': _int(f[5], n, 0)} for n, f in rows]
+    elif title == 'remote accounts':
+        data['remote_accounts'] = [{'user': f[0], 'host': f[1]} for _, f in rows]
+    elif title == 'counters':
+        data['counters'] = {f[0]: _int(f[1], n) for n, f in rows}
+    else:
+        data['settings'] = {f[0]: f[1] for _, f in rows}
+
+
+@parser('svc.mysql')
+def mysql(section, ctx):
+    """`mysql:S`; with `## mysql credentials needed` every queried field is null."""
+    data = {'version': None, 'schemas': {}, 'total_bytes': None, 'engines': {},
+            'largest': [], 'remote_accounts': [], 'counters': {}, 'settings': {},
+            'credentials_needed': False, 'credential_files': {}}
+    for part in parts(section.text):
+        if part.title == 'credential files':
+            for line in part.lines:
+                path, _, state = line.rpartition(' ')
+                data['credential_files'][path] = state
+        elif part.title == 'mysql credentials needed':
+            data['credentials_needed'] = True
+        elif part.title in MYSQL_COLUMNS:
+            _mysql_part(data, part, ctx)
+    if data['credentials_needed']:
+        for name in ('schemas', 'engines', 'largest', 'remote_accounts', 'counters',
+                     'settings'):
+            data[name] = None
+    else:
+        data['total_bytes'] = sum(data['schemas'].values())
+    ctx.add('mysql', (), data)
+
+
+# RabbitMQ
+
+
+@parser('svc.rabbitmq')
+def rabbitmq(section, ctx):
+    """`rabbitmq:S`; `queried` false when the probe did not run rabbitmqctl."""
+    data = {'queried': True, 'version': None, 'vhosts': [], 'users': None}
+    for part in parts(section.text):
+        lines = [ln.strip() for ln in part.lines if ln.strip()]
+        if not _read(part):
+            data['queried'] = False
+        elif part.title == 'version':
+            m = re.match(r'^\d+(\.\d+)+\S*$', lines[0]) if lines else None
+            data['version'] = m[0] if m else None
+        elif part.title == 'virtual hosts':
+            data['vhosts'] = lines[1:] if lines[:1] == ['name'] else lines
+        elif part.title == 'users':
+            m = re.match(r'^count (\d+)$', lines[0]) if lines else None
+            data['users'] = int(m[1]) if m else None
+    ctx.add('rabbitmq', (), data)
+
+
+# OpenVPN
+
+
+def _vpn_path(file, path):
+    """A path of an OpenVPN config as the probe resolves it."""
+    if not path.startswith('/'):
+        path = posixpath.join(posixpath.dirname(file), path)
+    return '/run/' + path[len('/var/run/'):] if path.startswith('/var/run/') else path
+
+
+def _vpn(file, lines, statuses, procs):
+    data = {'proto': None, 'port': None, 'dev': None, 'server': None, 'options': {},
+            'hooks': {}, 'status': None, 'certificates': []}
+    for name, args in lines:
+        if name in ('proto', 'dev') and args and data[name] is None:
+            data[name] = args[0]
+        elif name == 'port' and args and args[0].isdigit() and data['port'] is None:
+            data['port'] = int(args[0])
+        elif name in ('server', 'server-bridge') and data['server'] is None:
+            data['server'] = ' '.join(args)
+        elif name in VPN_FLAGS:
+            data['options'][name] = True
+        elif name == 'topology' and args:
+            data['options'][name] = args[0]
+        elif name in VPN_HOOKS and args:
+            data['hooks'][name] = args[0]
+        elif name == 'status' and args:
+            data['status'] = _vpn_path(file, args[0])
+        elif name in ('ca', 'cert', 'extra-certs') and args:
+            data['certificates'].append(_vpn_path(file, args[0]))
+    totals = statuses.get(data['status'], {})
+    for name in ('clients', 'bytes_received', 'bytes_sent'):
+        data[name] = totals.get(name)
+    base = posixpath.basename(file)
+    data['running'] = None if procs is None else any(
+        file in words or base in words for words in procs)
+    return data
+
+
+@parser('svc.openvpn')
+def openvpn(section, ctx):
+    """`vpn:S//<config>` per config file and `certificate:S//<path>` for ca and cert."""
+    configs, statuses, procs = {}, {}, None
+    for part in parts(section.text):
+        if part.title.startswith('processes'):
+            procs = None if not _read(part) else [
+                ln.split() for ln in part.lines if ln.strip() != 'not running']
+        elif part.title == 'configs':
+            for number, line in _numbered(part):
+                file, sep, text = line.partition(': ')
+                if not sep or not file.startswith('/'):
+                    raise ParseError(number, 'openvpn: line without a file name')
+                words = _split(text)
+                if words and not text.endswith(' block left out'):
+                    configs.setdefault(file, []).append((words[0], words[1:]))
+        elif part.title.startswith('status ') and _read(part):
+            for line in part.lines:
+                m = re.match(r'^clients (\d+) bytes_received (\d+) bytes_sent (\d+)$', line)
+                if m:
+                    statuses[part.title[len('status '):]] = {
+                        'clients': int(m[1]), 'bytes_received': int(m[2]),
+                        'bytes_sent': int(m[3])}
+        elif part.title.startswith('certificate ') and _read(part):
+            data = _x509(part.lines)
+            data.pop('sha256', None)
+            ctx.merge('certificate', (part.title[len('certificate '):],), data)
+    for file, lines in configs.items():
+        ctx.add('vpn', (file,), _vpn(file, lines, statuses, procs))
+
+
+# rsync daemon
+
+
+def _rsync_bool(value, default):
+    value = value.strip().lower()
+    if value in ('yes', 'true', '1'):
+        return True
+    if value in ('no', 'false', '0'):
+        return False
+    return default
+
+
+def _rsync_list(value):
+    return [w for w in re.split(r'[\s,]+', value) if w]
+
+
+@parser('svc.rsyncd')
+def rsyncd(section, ctx):
+    """`rsyncd:S`: log file, modules (path, read only, auth users, hosts allow), and the
+    mode of each secrets file.
+    """
+    data = {'log_file': None, 'modules': [], 'secrets': []}
+    for part in parts(section.text):
+        if part.title == 'config':
+            current = {}
+            for number, line in _numbered(part):
+                file, sep, text = line.partition(':')
+                if not sep or not file.startswith('/'):
+                    raise ParseError(number, 'rsyncd: line without a file name')
+                text = text.strip()
+                m = re.match(r'^\[([^\]]+)\]$', text)
+                if m:
+                    current[file] = {'name': m[1].strip(), 'path': None, 'read_only': True,
+                                     'auth': [], 'hosts_allow': [], 'secrets_file': None,
+                                     'file': file}
+                    data['modules'].append(current[file])
+                    continue
+                name, eq, value = text.partition('=')
+                name = re.sub(r'[\s_]', '', name.lower())
+                module, value = current.get(file), value.strip()
+                if not eq:
+                    continue
+                if module is None:
+                    if name == 'logfile':
+                        data['log_file'] = value
+                elif name == 'path':
+                    module['path'] = value
+                elif name == 'readonly':
+                    module['read_only'] = _rsync_bool(value, True)
+                elif name == 'authusers':
+                    module['auth'] = _rsync_list(value)
+                elif name == 'hostsallow':
+                    module['hosts_allow'] = _rsync_list(value)
+                elif name == 'secretsfile':
+                    module['secrets_file'] = value
+        elif part.title == 'secrets files':
+            for line in part.lines:
+                listed = _ls(line)
+                if listed:
+                    data['secrets'].append({'path': line.split(None, 8)[8],
+                                            'mode': listed[0], 'state': 'listed'})
+                elif line.endswith((' absent', ' excluded')):
+                    path, _, state = line.rpartition(' ')
+                    data['secrets'].append({'path': path, 'mode': None, 'state': state})
+    ctx.add('rsyncd', (), data)

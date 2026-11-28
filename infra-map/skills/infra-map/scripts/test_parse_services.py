@@ -1,0 +1,332 @@
+"""Tests for the service parsers (`parsers/services.py`) and the nginx reader."""
+import hashlib
+
+import pytest
+
+import facts
+from conftest import fixture_text, parse_sections, section
+from parsers import nginxconf
+
+
+def _sec(probe, variant=None, **kw):
+    name = probe if variant is None else f'{probe}.{variant}'
+    return section(probe, fixture_text(name), **kw)
+
+
+def _vid(file, line, scope='web'):
+    digest = hashlib.sha256(f'{file}:{line}'.encode()).hexdigest()[:12]
+    return f'vhost:{scope}/{digest}'
+
+
+def _data(fs, fid):
+    fact = fs.get(fid)
+    assert fact is not None, fid
+    return fact['data']
+
+
+SHOP = '/etc/nginx/sites-available/shop'
+LEGACY = '/etc/nginx/snippets/legacy.conf'
+DEFAULT = '/etc/nginx/conf.d/default.conf'
+
+
+def test_nginx_version_configure_and_files():
+    fs = parse_sections([_sec('svc.nginx')])
+    data = _data(fs, 'nginx:web')
+    assert data['version'] == '1.24.0'
+    assert data['product'] == 'nginx'
+    assert data['configure'] == [
+        '--prefix=/usr/share/nginx', '--conf-path=/etc/nginx/nginx.conf',
+        '--with-cc-opt=-g -O2 -fPIC', '--with-http_ssl_module']
+    assert data['files'] == ['/etc/nginx/nginx.conf', DEFAULT, SHOP, LEGACY,
+                             '/etc/nginx/fastcgi_params']
+
+
+def test_nginx_server_blocks_from_included_files():
+    fs = parse_sections([_sec('svc.nginx')])
+    assert sorted(fid for fid, _ in fs.of_type('vhost')) == sorted(
+        [_vid(SHOP, 1), _vid(LEGACY, 1), _vid(DEFAULT, 1)])
+    shop = _data(fs, _vid(SHOP, 1))
+    assert shop == {
+        'file': SHOP, 'line': 1,
+        'listen': ['443 ssl default_server', '[::]:443 ssl'],
+        'names': ['shop.example.org', 'www.example.org'], 'root': '/var/www/shop',
+        'ssl': True, 'ssl_certificate': '/etc/ssl/shop/fullchain.pem',
+        'ssl_certificate_key': '/etc/ssl/shop/privkey.pem',
+        'proxy_pass': ['http://127.0.0.1:8080'],
+        'fastcgi_pass': ['unix:/run/php/php8.2-fpm.sock'],
+        'locations': ['/api/', '~ \\.php$'],
+        'includes': ['snippets/legacy.conf', 'fastcgi_params']}
+    legacy = _data(fs, _vid(LEGACY, 1))
+    assert legacy['names'] == ['old.example.org']
+    assert legacy['listen'] == ['8443 ssl']
+    assert legacy['ssl_certificate'] == 'certs/old.pem'
+    assert legacy['proxy_pass'] == ['http://192.0.2.10:9000']
+    default = _data(fs, _vid(DEFAULT, 1))
+    assert default['ssl'] is False
+    assert default['root'] is None
+    assert default['ssl_certificate'] is None
+    assert fs.get(_vid(SHOP, 1))['src']['probes'] == ['svc.nginx']
+
+
+def test_nginxconf_handles_quotes_braces_in_strings_and_comments():
+    text = '\n'.join([
+        'http {  # a comment with { and ;',
+        '  log_format main \'$remote_addr "{x}" ; #not a comment\';',
+        '  server {',
+        '    return 200 "a } b { c; d";',
+        '    set $u ${host}#frag;',
+        '    add_header X-Esc "say \\"hi\\"";',
+        '  }',
+        '}'])
+    blocks = nginxconf.parse(text, '/etc/nginx/x.conf')
+    assert len(blocks) == 1
+    http = blocks[0]
+    assert (http.name, http.args, http.file, http.line) == ('http', [], '/etc/nginx/x.conf', 1)
+    log, server = http.children
+    assert log.name == 'log_format'
+    assert log.args == ['main', '$remote_addr "{x}" ; #not a comment']
+    assert log.line == 2
+    assert server.name == 'server' and server.line == 3
+    ret, setv, hdr = server.children
+    assert ret.args == ['200', 'a } b { c; d']
+    assert setv.args == ['$u', '${host}#frag']
+    assert hdr.args == ['X-Esc', 'say "hi"']
+    assert (ret.line, setv.line, hdr.line) == (4, 5, 6)
+    assert ret.children == []
+
+
+@pytest.mark.parametrize('text', ['server {\n listen 80;\n', 'listen 80;\n}\n', 'listen 80\n'])
+def test_nginxconf_unbalanced_raises_parse_error(text):
+    with pytest.raises(facts.ParseError) as err:
+        nginxconf.parse(text, '/etc/nginx/x.conf')
+    assert err.value.what.startswith('nginx config:')
+    assert err.value.line is not None
+
+
+def test_nginx_bad_file_keeps_other_vhosts_and_names_section_line():
+    text = '\n'.join([
+        '## nginx -V', 'nginx version: nginx/1.24.0',
+        '## level 0 /etc/nginx/nginx.conf',
+        '/etc/nginx/a.conf:server {', '/etc/nginx/a.conf:  listen 80;', '/etc/nginx/a.conf:}',
+        '/etc/nginx/b.conf:server {', '/etc/nginx/b.conf:  listen 81;', ''])
+    fs = facts.parse_host('web', [section('svc.nginx', text)])
+    assert [fid for fid, _ in fs.of_type('vhost')] == [_vid('/etc/nginx/a.conf', 1)]
+    assert fs.errors == [{'host': 'web', 'target': 'host', 'probe': 'svc.nginx', 'line': 7,
+                          'error': 'nginx config: block not closed'}]
+    assert _data(fs, 'coverage:web/svc.nginx')['parsed'] == 'error'
+
+
+def test_tls_files_certificates_and_keys():
+    fs = parse_sections([_sec('svc.tls_files'), _sec('svc.nginx')])
+    shop = _data(fs, 'certificate:web//etc/ssl/shop/fullchain.pem')
+    assert shop == {
+        'subject': 'CN = shop.example.org',
+        'issuer': 'C = US, O = Example CA, CN = Example Issuing CA',
+        'not_before': '2026-11-01T00:00:00Z', 'not_after': '2027-01-30T23:59:59Z',
+        'names': [], 'sha256': 'abcdef0123456789' * 4,
+        'link': '/etc/ssl/archive/shop/fullchain1.pem',
+        'key_file': '/etc/ssl/shop/privkey.pem', 'key_mode': '0600', 'key_owner': 0,
+        'key_group': 0, 'key_state': 'listed'}
+    old = _data(fs, 'certificate:web//etc/nginx/certs/old.pem')
+    assert (old['key_file'], old['key_mode'], old['key_group']) == (
+        '/etc/nginx/certs/old.key', '0644', 33)
+    stray = _data(fs, 'certificate:web//etc/ssl/stray/stray.key')
+    assert stray == {'key_only': True, 'key_file': '/etc/ssl/stray/stray.key',
+                     'key_mode': '0640', 'key_owner': 0, 'key_group': 0,
+                     'key_state': 'listed'}
+    gone = _data(fs, 'certificate:web//etc/ssl/gone.key')
+    assert (gone['key_state'], gone['key_mode'], gone['key_owner']) == ('absent', None, None)
+    assert fs.get('certificate:web//srv/tls/other.pem') is None
+
+
+def test_tls_files_and_openvpn_merge_one_path():
+    tls = '\n'.join([
+        '## certificate /etc/openvpn/server/ca.crt', 'subject=CN = Example VPN CA',
+        'issuer=CN = Example VPN CA', 'notBefore=Jan  1 00:00:00 2025 GMT',
+        'notAfter=Dec 31 23:59:59 2034 GMT', 'sha256 Fingerprint=0A:0B', ''])
+    fs = parse_sections([_sec('svc.openvpn'), section('svc.tls_files', tls)])
+    fact = fs.get('certificate:web//etc/openvpn/server/ca.crt')
+    assert fact['src']['probes'] == ['svc.openvpn', 'svc.tls_files']
+    assert fact['data']['sha256'] == '0a0b'
+    assert fact['data']['not_after'] == '2034-12-31T23:59:59Z'
+    assert fact['data']['key_mode'] is None
+
+
+def test_weblogs_summary():
+    fs = parse_sections([_sec('svc.weblogs')], identity='base.identity')
+    access = _data(fs, 'log_summary:web//var/log/nginx/access.log')
+    assert access == {
+        'kind': 'web', 'bytes': 6000, 'lines': None, 'counts': {}, 'traffic': {},
+        'files': [
+            {'path': '/var/log/nginx/access.log.2.gz', 'bytes': 4000,
+             'modified': '2026-11-25T11:00:00'},
+            {'path': '/var/log/nginx/access.log.1', 'bytes': 1500,
+             'modified': '2026-11-26T11:00:00'},
+            {'path': '/var/log/nginx/access.log', 'bytes': 500,
+             'modified': '2026-11-27T09:00:00'}],
+        'first': '2026-11-25T00:00:05', 'last': '2026-11-27T09:59:58'}
+    error = _data(fs, 'log_summary:web//var/log/nginx/error.log')
+    assert (error['first'], error['last'], error['bytes']) == ('2026-11-26T08:15:00', None, 120)
+    empty = _data(fs, 'log_summary:web//var/log/nginx/empty.log')
+    assert (empty['files'], empty['bytes'], empty['first']) == ([], 0, None)
+    assert fs.get('log_summary:web//srv/logs/app.log') is None
+
+
+def test_weblogs_without_clock_gives_utc_times_and_a_note():
+    fs = parse_sections([_sec('svc.weblogs')])
+    access = _data(fs, 'log_summary:web//var/log/nginx/access.log')
+    assert access['files'][2]['modified'] == '2026-11-27T08:00:00'
+    assert 'no host clock: file times in UTC' in _data(fs, 'coverage:web/svc.weblogs')['notes']
+
+
+def test_php_version_modules_settings_pools():
+    fs = parse_sections([_sec('svc.php')])
+    data = _data(fs, 'php:web')
+    assert data['version'] == '8.2.7'
+    assert data['modules'] == ['Core', 'curl', 'mysqli', 'Zend OPcache']
+    assert data['cli_ini'] == '/etc/php/8.2/cli/php.ini'
+    assert data['settings'] == {
+        'cli': {'cgi.fix_pathinfo': '1', 'opcache.enable': 'On',
+                'session.save_handler': 'files'},
+        '/etc/php/8.2/fpm/php.ini': {'cgi.fix_pathinfo': '0', 'session.save_handler': 'files'},
+        '/etc/php/8.2/fpm/conf.d/10-opcache.ini': {'opcache.enable': '1'}}
+    ini = '/etc/php/8.2/fpm/php.ini'
+    assert data['pools'] == [
+        {'name': 'www', 'listen': '/run/php/php8.2-fpm.sock', 'user': 'www-data', 'ini': ini,
+         'file': '/etc/php/8.2/fpm/pool.d/www.conf'},
+        {'name': 'shop', 'listen': '127.0.0.1:9001', 'user': 'shop', 'ini': ini,
+         'file': '/etc/php/8.2/fpm/pool.d/shop.conf'}]
+
+
+def test_php_pool_ini_of_docker_and_rpm_layouts():
+    text = '\n'.join([
+        '## pool files', '/usr/local/etc/php-fpm.d/www.conf:[www]',
+        '/usr/local/etc/php-fpm.d/www.conf:listen = 9000',
+        '/etc/php-fpm.d/www.conf:[global]', '/etc/php-fpm.d/www.conf:[app]', ''])
+    pools = _data(parse_sections([section('svc.php', text)]), 'php:web')['pools']
+    assert [(p['name'], p['ini'], p['user']) for p in pools] == [
+        ('www', '/usr/local/etc/php/php.ini', None), ('app', '/etc/php.ini', None)]
+
+
+def test_mysql_sizes_engines_accounts():
+    fs = parse_sections([_sec('svc.mysql')])
+    data = _data(fs, 'mysql:web')
+    assert data['version'] == '8.0.35-0ubuntu0.22.04.1'
+    assert data['schemas'] == {'information_schema': 0, 'mysql': 2654208,
+                               'shop': 104857600, 'views_only': 0}
+    assert data['total_bytes'] == 2654208 + 104857600
+    assert data['engines'] == {'InnoDB': 50, 'CSV': 2, 'MyISAM': 1}
+    assert data['largest'][0] == {'schema': 'shop', 'table': 'orders', 'engine': 'InnoDB',
+                                  'rows': 120000, 'data_bytes': 73400320,
+                                  'index_bytes': 10485760}
+    assert len(data['largest']) == 2
+    assert data['remote_accounts'] == [{'user': 'backup', 'host': '192.0.2.20'},
+                                       {'user': 'app', 'host': '%'}]
+    assert data['counters'] == {'Aborted_connects': 4, 'Connections': 1200,
+                                'Questions': 98000, 'Uptime': 86400}
+    assert data['settings'] == {'bind_address': '127.0.0.1', 'max_connections': '300'}
+    assert data['credentials_needed'] is False
+    assert data['credential_files']['/etc/mysql/debian.cnf'] == 'exists'
+
+
+def test_mysql_credentials_needed():
+    fs = parse_sections([_sec('svc.mysql', 'credentials')])
+    data = _data(fs, 'mysql:web')
+    assert data['credentials_needed'] is True
+    assert data['version'] is None
+    assert data['schemas'] is None and data['total_bytes'] is None
+    assert data['credential_files'] == {
+        '/root/.my.cnf': 'exists', '/root/.mylogin.cnf': 'absent',
+        '/etc/mysql/debian.cnf': 'excluded', '/etc/my.cnf': 'absent',
+        '/etc/mysql/my.cnf': 'absent'}
+
+
+def test_mysql_failed_query_is_a_note():
+    text = '## version\nversion\t8.0.35\n## remote accounts\nERROR 1142 (42000): denied\n'
+    fs = parse_sections([section('svc.mysql', text)])
+    assert _data(fs, 'mysql:web')['remote_accounts'] == []
+    assert 'mysql: remote accounts query failed' in _data(
+        fs, 'coverage:web/svc.mysql')['notes']
+
+
+def test_mysql_malformed_row_raises():
+    text = '## version\nversion\t8.0.35\n## size per schema\nshop\n'
+    with pytest.raises(facts.ParseError) as err:
+        parse_sections([section('svc.mysql', text)])
+    assert err.value.line == 4
+
+
+def test_rabbitmq_queried():
+    fs = parse_sections([_sec('svc.rabbitmq')])
+    assert _data(fs, 'rabbitmq:web') == {'queried': True, 'version': '3.12.1',
+                                          'vhosts': ['/', 'shop'], 'users': 3}
+
+
+def test_rabbitmq_not_queried():
+    fs = parse_sections([_sec('svc.rabbitmq', 'not_queried')])
+    assert _data(fs, 'rabbitmq:web') == {'queried': False, 'version': None, 'vhosts': [],
+                                          'users': None}
+    notes = _data(fs, 'coverage:web/svc.rabbitmq')['notes']
+    assert notes == ['rabbitmq not queried: epmd is not running, and rabbitmqctl would start it']
+
+
+def test_openvpn_isolation_options_and_hooks():
+    fs = parse_sections([_sec('svc.openvpn')])
+    data = _data(fs, 'vpn:web//etc/openvpn/server/server.conf')
+    assert data['options'] == {'client-to-client': True, 'duplicate-cn': True,
+                               'topology': 'subnet'}
+    assert data['hooks'] == {'client-connect': '/etc/openvpn/hooks/connect.sh',
+                             'learn-address': '/etc/openvpn/hooks/learn.sh',
+                             'auth-user-pass-verify': '/etc/openvpn/hooks/verify.sh'}
+    client = _data(fs, 'vpn:web//etc/openvpn/client/office.ovpn')
+    assert client['options'] == {} and client['hooks'] == {}
+
+
+def test_openvpn_server_status_certificates_running():
+    fs = parse_sections([_sec('svc.openvpn')])
+    data = _data(fs, 'vpn:web//etc/openvpn/server/server.conf')
+    assert (data['proto'], data['port'], data['dev']) == ('udp', 1194, 'tun')
+    assert data['server'] == '10.8.0.0 255.255.255.0'
+    assert data['status'] == '/run/openvpn/status.log'
+    assert (data['clients'], data['bytes_received'], data['bytes_sent']) == (
+        2, 123456, 654321)
+    assert data['running'] is True
+    assert data['certificates'] == ['/etc/openvpn/server/ca.crt',
+                                    '/etc/openvpn/server/server.crt']
+    client = _data(fs, 'vpn:web//etc/openvpn/client/office.ovpn')
+    assert (client['proto'], client['port'], client['running']) == ('tcp', None, False)
+    assert (client['status'], client['clients']) == (None, None)
+    cert = _data(fs, 'certificate:web//etc/openvpn/server/server.crt')
+    assert cert == {'subject': 'CN = vpn.example.org', 'issuer': 'CN = Example VPN CA',
+                    'not_before': '2025-01-01T00:00:00Z',
+                    'not_after': '2028-01-01T00:00:00Z', 'names': []}
+
+
+def test_openvpn_running_unknown_without_pgrep():
+    text = '## processes unsupported: no pgrep\n## configs\n/etc/openvpn/a.conf: dev tun\n'
+    data = _data(parse_sections([section('svc.openvpn', text)]), 'vpn:web//etc/openvpn/a.conf')
+    assert data['running'] is None
+
+
+def test_rsync_modules_with_auth_and_hosts_allow():
+    fs = parse_sections([_sec('svc.rsyncd')])
+    data = _data(fs, 'rsyncd:web')
+    assert data['log_file'] == '/var/log/rsyncd.log'
+    assert data['modules'] == [
+        {'name': 'backup', 'path': '/srv/backup', 'read_only': False,
+         'auth': ['bob:rw', 'alice'], 'hosts_allow': ['192.0.2.0/24', '198.51.100.7'],
+         'secrets_file': '/etc/rsyncd.secrets', 'file': '/etc/rsyncd.conf'},
+        {'name': 'public', 'path': '/srv/public', 'read_only': True, 'auth': [],
+         'hosts_allow': [], 'secrets_file': None, 'file': '/etc/rsyncd.conf'},
+        {'name': 'media', 'path': '/srv/media', 'read_only': True, 'auth': [],
+         'hosts_allow': ['203.0.113.5', '203.0.113.6'], 'secrets_file': None,
+         'file': '/etc/rsyncd.d/media.conf'}]
+    assert data['secrets'] == [
+        {'path': '/etc/rsyncd.secrets', 'mode': '0644', 'state': 'listed'},
+        {'path': '/etc/rsyncd.other.secrets', 'mode': None, 'state': 'absent'}]
+
+
+def test_service_facts_in_container_scope():
+    fs = parse_sections([_sec('svc.php', target='container:app')])
+    assert fs.get('php:web/app')['src'] == {'host': 'web', 'target': 'container:app',
+                                            'probes': ['svc.php']}

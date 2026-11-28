@@ -1,0 +1,19 @@
+## config
+/etc/rsyncd.conf:uid = nobody
+/etc/rsyncd.conf:gid = nogroup
+/etc/rsyncd.conf:log file = /var/log/rsyncd.log
+/etc/rsyncd.conf:[backup]
+/etc/rsyncd.conf:path = /srv/backup
+/etc/rsyncd.conf:read only = no
+/etc/rsyncd.conf:auth users = bob:rw, alice
+/etc/rsyncd.conf:secrets file = /etc/rsyncd.secrets
+/etc/rsyncd.conf:hosts allow = 192.0.2.0/24 198.51.100.7
+/etc/rsyncd.conf:[public]
+/etc/rsyncd.conf:path = /srv/public
+/etc/rsyncd.d/media.conf:[media]
+/etc/rsyncd.d/media.conf:    path = /srv/media
+/etc/rsyncd.d/media.conf:    read only = true
+/etc/rsyncd.d/media.conf:    hosts allow = 203.0.113.5,203.0.113.6
+## secrets files
+-rw-r--r-- 1 0 0 24 Nov  1 00:00 /etc/rsyncd.secrets
+/etc/rsyncd.other.secrets absent

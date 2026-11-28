@@ -1,0 +1,22 @@
+## certificate /etc/ssl/shop/fullchain.pem
+link /etc/ssl/shop/fullchain.pem -> /etc/ssl/archive/shop/fullchain1.pem
+subject=CN = shop.example.org
+issuer=C = US, O = Example CA, CN = Example Issuing CA
+notBefore=Nov  1 00:00:00 2026 GMT
+notAfter=Jan 30 23:59:59 2027 GMT
+sha256 Fingerprint=AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89
+## certificate /etc/nginx/certs/old.pem
+subject=CN = old.example.org
+issuer=CN = old.example.org
+notBefore=Mar  5 12:00:00 2025 GMT
+notAfter=Mar  5 12:00:00 2026 GMT
+sha256 Fingerprint=01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20
+## certificate /srv/tls/other.pem not read: outside /etc
+## key /etc/ssl/shop/privkey.pem
+-rw------- 1 0 0 1704 Nov  1 00:00 /etc/ssl/shop/privkey.pem
+## key /etc/nginx/certs/old.key
+-rw-r--r-- 1 0 33 1704 Mar  5 12:00 /etc/nginx/certs/old.key
+## key /etc/ssl/stray/stray.key
+-rw-r----- 1 0 0 241 Mar  5 12:00 /etc/ssl/stray/stray.key
+## key /etc/ssl/gone.key
+ls: cannot access '/etc/ssl/gone.key': No such file or directory
