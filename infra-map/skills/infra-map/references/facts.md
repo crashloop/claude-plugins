@@ -190,7 +190,9 @@ files is keyed by its main file (`log_summary:S//var/log/auth.log`).
   not_before, not_after, names, sha256, key_mode, key_owner
 - `php:S`: version, modules [], settings {}, pools [{name, listen, user}]
 - `mysql:S`: version, schemas {name: bytes}, total_bytes, engines {}, largest [],
-  remote_accounts [], counters {}, credentials_needed
+  remote_accounts [], counters {}, credentials_needed; through the `db.pl` sidecar also
+  tables_no_pk [], myisam [], accounts [], replica [], digests [], endpoint, identity,
+  credential {kind, file}, failed_logins, not_queried
 - `rabbitmq:S`: version, vhosts [], users, queried
 - `db_remote:S/<engine>/<host>:<port>`: a database or broker reached over a docker network
   (any `## endpoint` of the `db.pl` sidecar that is not a socket or loopback address; those
@@ -327,7 +329,16 @@ One line per module: the probes it registers and the fields it fills.
   total_bytes, engines {engine: tables}, largest [{schema, table, engine, rows,
   data_bytes, index_bytes}], remote_accounts [{user, host}], counters, settings,
   credentials_needed, credential_files {path: state} (queried fields null when
-  credentials are needed); `rabbitmq` queried, version, vhosts, users; `vpn` proto, port,
+  credentials are needed); through the `db.pl` sidecar (the first socket or loopback
+  server; every other server fills `db_remote:S/mysql/<address>` with the same fields but
+  credential_files) largest (200) adds free_bytes, collation, created, updated (server
+  time, no offset), plus tables_no_pk [{schema, table, engine}], myisam [{schema, table}],
+  accounts [{user, host, plugin, locked, password_expired, empty_password, super, grant,
+  file}] (remote_accounts derived), replica [{source_host, source_port, io_running,
+  sql_running, last_errno, seconds_behind}] ([] when not a replica, null when not read),
+  digests [{schema, text, calls, total_ms, mean_ms}] (top 20), endpoint, identity
+  (`server_uuid`, MariaDB `server_uid`), credential {kind, file}, failed_logins and
+  not_queried (the sidecar's reason); fields a server did not answer stay null; `rabbitmq` queried, version, vhosts, users; `vpn` proto, port,
   dev, server, options {client-to-client, duplicate-cn, topology}, hooks {directive:
   script}, status, certificates, clients, bytes_received, bytes_sent, running (null
   without pgrep); `rsyncd` log_file, modules [{name, path, read_only, auth, hosts_allow,

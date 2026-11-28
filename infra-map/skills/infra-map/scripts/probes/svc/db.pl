@@ -23,12 +23,61 @@ use Socket qw(AF_INET AF_INET6 AF_UNIX SOCK_STREAM inet_pton inet_ntop getaddrin
 my %PREAMBLE = (mysql => ['SET SESSION TRANSACTION READ ONLY']);
 my %LIMITS = (mysql => ['SET SESSION max_execution_time=5000',
                         'SET SESSION max_statement_time=5']);
+my $SYSTEM_SCHEMAS = "('mysql', 'information_schema', 'performance_schema', 'sys')";
 my %QUERIES = (
-    mysql => {version => ['SELECT VERSION(), @@server_uuid']},
+    # MySQL and MariaDB (#31). `version` is two statements: MariaDB has no server_uuid.
+    mysql => {
+        version => ['SELECT VERSION()',
+                    "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid')"],
+        sizes => ['SELECT table_schema, SUM(data_length + index_length)'
+                  . ' FROM information_schema.tables GROUP BY table_schema'],
+        engines => ['SELECT table_schema, engine, COUNT(*) FROM information_schema.tables'
+                    . ' GROUP BY table_schema, engine'],
+        largest => ['SELECT table_schema, table_name, engine, table_rows, data_length,'
+                    . ' index_length, data_free, table_collation, create_time, update_time'
+                    . " FROM information_schema.tables WHERE table_type = 'BASE TABLE'"
+                    . ' ORDER BY data_length + index_length DESC LIMIT 200'],
+        no_pk => ['SELECT t.table_schema, t.table_name, t.engine FROM information_schema.tables t'
+                  . ' LEFT JOIN information_schema.table_constraints c'
+                  . ' ON c.table_schema = t.table_schema AND c.table_name = t.table_name'
+                  . " AND c.constraint_type = 'PRIMARY KEY'"
+                  . " WHERE t.table_type = 'BASE TABLE' AND c.constraint_name IS NULL"
+                  . " AND t.table_schema NOT IN $SYSTEM_SCHEMAS"
+                  . ' ORDER BY t.table_schema, t.table_name LIMIT 200'],
+        myisam => ['SELECT table_schema, table_name FROM information_schema.tables'
+                   . " WHERE engine = 'MyISAM' AND table_schema NOT IN $SYSTEM_SCHEMAS"
+                   . ' ORDER BY table_schema, table_name LIMIT 200'],
+        status => ['SHOW GLOBAL STATUS WHERE Variable_name IN (' . join(', ', map { "'$_'" }
+            qw(Uptime Questions Slow_queries Connections Aborted_connects Max_used_connections
+               Threads_connected Threads_running Open_tables Opened_tables
+               Created_tmp_disk_tables Innodb_buffer_pool_reads
+               Innodb_buffer_pool_read_requests Innodb_buffer_pool_pages_free
+               Innodb_buffer_pool_pages_total)) . ')'],
+        variables => ['SHOW GLOBAL VARIABLES WHERE Variable_name IN (' . join(', ', map { "'$_'" }
+            qw(innodb_buffer_pool_size max_connections table_open_cache tmp_table_size
+               max_heap_table_size innodb_log_file_size slow_query_log long_query_time
+               local_infile bind_address skip_networking require_secure_transport log_bin
+               binlog_expire_logs_seconds sql_mode character_set_server
+               max_connect_errors)) . ')'],
+        digests => ['SELECT schema_name, digest_text, count_star, sum_timer_wait, avg_timer_wait'
+                    . ' FROM performance_schema.events_statements_summary_by_digest'
+                    . ' ORDER BY sum_timer_wait DESC LIMIT 20'],
+        # Picked by version (%PICK): [MySQL 5.7.6+, MariaDB and older MySQL]. Only whether
+        # the authentication string is empty is read, never its text.
+        accounts => ['SELECT user, host, plugin, account_locked, password_expired,'
+                     . " authentication_string = '', Super_priv, Grant_priv, File_priv"
+                     . ' FROM mysql.user',
+                     'SELECT user, host, plugin, NULL, NULL,'
+                     . " CONCAT(Password, authentication_string) = '', Super_priv, Grant_priv,"
+                     . ' File_priv FROM mysql.user'],
+        replica => ['SHOW REPLICA STATUS', 'SHOW SLAVE STATUS'],
+    },
     postgres => {version => ['SELECT version(), system_identifier FROM pg_control_system()']},
     redis => {version => ['INFO server']},
     rabbitmq => {version => ['/api/overview']},
 );
+# Names sent as one statement of their list: the index a picker gives for the version row.
+my %PICK = (mysql => {accounts => \&mysql_accounts_pick, replica => \&mysql_replica_pick});
 my %LOGIN = (redis => ['AUTH']);    # followed by the source's user, if any, and secret
 my %CLIENT = (mysql => 'mysql', postgres => 'psql');
 my ($CAP, $ALARM, $MAX_OUT) = (3, 10, 8388608);    # attempts, seconds, bytes of output
@@ -706,7 +755,7 @@ sub pg_call {
 # Returns (status, text): status `done`, `refused`, `timeout` or `fail` (no process).
 sub run_client {
     my ($argv, $env, $input, $cnf, $uid) = @_;
-    my ($gate, $rest) = @$input;
+    my ($gate, $rest, $then) = @$input;
     my @argv = @$argv;
     pipe(my $in_r, my $in_w) && pipe(my $out_r, my $out_w) or return ('fail', '');
     my $cnf_r;
@@ -741,6 +790,13 @@ sub run_client {
     # Statements are small (no pipe-buffer deadlock); a client that quit gives EPIPE.
     my ($text, $status, $open) = ('', 'done', 1);
     my $read = sub { length $text < $MAX_OUT && sysread $out_r, $text, 65536, length $text };
+    # THEN is [marker, code]: once `## marker` came back, code(text so far) is sent.
+    my $send_rest = sub {
+        syswrite $in_w, $rest;
+        return unless $then;
+        until ($text =~ /^## \Q$then->[0]\E$/m) { $read->() or return }
+        syswrite $in_w, $then->[1]->($text);
+    };
     my $ok = timed($ALARM, sub {
         if (defined $gate) {
             syswrite $in_w, $gate;
@@ -749,10 +805,10 @@ sub run_client {
             if (defined $before && $before =~ /\S/) {
                 $status = 'refused';    # end the session: nothing more is sent
             } elsif (defined $before) {
-                syswrite $in_w, $rest;
+                $send_rest->();
             }
         } else {
-            syswrite $in_w, $rest;
+            $send_rest->();
         }
         close $in_w;
         $open = 0;
@@ -771,8 +827,44 @@ sub sql_input {
     my $names = shift;
     my $gate = $PREAMBLE{$ENGINE}
         ? join('', map { "$_;\n" } @{$PREAMBLE{$ENGINE}}, "SELECT '## preamble'") : undef;
-    return [$gate, join '', map { "$_;\n" } @{$LIMITS{$ENGINE} // []},
-            map { ("SELECT '## $_'", @{$QUERIES{$ENGINE}{$_}}) } @$names];
+    my $pick = $PICK{$ENGINE} // {};
+    my ($at) = grep { $pick->{$names->[$_]} } 0 .. $#$names;
+    my @now = defined $at ? @$names[0 .. $at - 1] : @$names;
+    my $rest = join '', map { "$_;\n" } @{$LIMITS{$ENGINE} // []},
+        map({ ("SELECT '## $_'", @{$QUERIES{$ENGINE}{$_}}) } @now),
+        defined $at ? "SELECT '## $names->[$at]'" : ();
+    return [$gate, $rest] unless defined $at;
+    # From the first picked name on, statements wait for the version row.
+    my $later = sub {
+        my ($row) = $_[0] =~ /^## version\n([^\n]*)/m;
+        my @todo = @$names[$at .. $#$names];
+        return join '', map { "$_;\n" } map {
+            my $list = $QUERIES{$ENGINE}{$todo[$_]};
+            ($_ ? "SELECT '## $todo[$_]'" : (),
+             $pick->{$todo[$_]} ? $list->[$pick->{$todo[$_]}->($row // '')] : @$list)
+        } 0 .. $#todo;
+    };
+    return [$gate, $rest, [$names->[$at], $later]];
+}
+
+# The pickers' version row is the first line of `## version`: `8.0.36-...`, `10.6.2-MariaDB`.
+sub mysql_at_least {
+    my ($row, @want) = @_;
+    my @have = $row =~ /^(?:5\.5\.5-)?([0-9]+)\.([0-9]+)\.([0-9]+)/ or return 0;
+    for (0 .. 2) { return $have[$_] > $want[$_] if $have[$_] != $want[$_] }
+    return 1;
+}
+
+# REPLICA since MySQL 8.0.22 and MariaDB 10.5.1; SLAVE before, or when the version is unread.
+sub mysql_replica_pick {
+    my $row = shift;
+    return mysql_at_least($row, $row =~ /mariadb/i ? (10, 5, 1) : (8, 0, 22)) ? 0 : 1;
+}
+
+# account_locked since MySQL 5.7.6; MariaDB and older MySQL keep the Password column.
+sub mysql_accounts_pick {
+    my $row = shift;
+    return $row !~ /mariadb/i && mysql_at_least($row, 5, 7, 6) ? 0 : 1;
 }
 
 # The parts of a client's text, split at the expected markers in order; text before the

@@ -552,10 +552,13 @@ while True:
         print('ERROR 1193 (HY000): refused ' + stmt[:20], file=sys.stderr, flush=True)
 log(stdin)
 '''
-MYSQL_VERSION = 'SELECT VERSION(), @@server_uuid'
+MYSQL_VERSION = 'SELECT VERSION()'
+MYSQL_IDENTITY = "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid')"
+MYSQL_IDENTITY_ROW = 'server_uuid\t3e11fa47-71ca-11e1-9e33-c80aa9429562'
 PG_VERSION = 'SELECT version(), system_identifier FROM pg_control_system()'
-ANSWERS = {MYSQL_VERSION: '8.0.36\t3e11fa47-71ca-11e1-9e33-c80aa9429562',
+ANSWERS = {MYSQL_VERSION: '8.0.36', MYSQL_IDENTITY: MYSQL_IDENTITY_ROW,
            PG_VERSION: 'PostgreSQL 16.4\t7300000000000000001'}
+MYSQL_VERSION_ROWS = [ANSWERS[MYSQL_VERSION], MYSQL_IDENTITY_ROW]
 
 
 class FakeClients:
@@ -567,7 +570,8 @@ class FakeClients:
         self.log = self.bin / 'calls.jsonl'
         conf = self.bin / 'conf.json'
         conf.write_text(json.dumps({'accept': list(accept), 'hang': hang, 'refuse_ro': refuse_ro,
-                                    'answers': answers or ANSWERS}), encoding='utf-8')
+                                    'answers': {**ANSWERS, **(answers or {})}}),
+                        encoding='utf-8')
         text = FAKE_CLIENT.format(python=sys.executable, log=str(self.log), conf=str(conf))
         for name in ('mysql', 'psql'):
             (self.bin / name).write_text(text, encoding='utf-8')
@@ -644,11 +648,11 @@ def test_mysql_login_passes_the_secret_on_an_inherited_pipe(tmp_path):
                              "SELECT '## preamble';\n"
                              'SET SESSION max_execution_time=5000;\n'
                              'SET SESSION max_statement_time=5;\n'
-                             f"SELECT '## version';\n{MYSQL_VERSION};\n")
+                             f"SELECT '## version';\n{MYSQL_VERSION};\n{MYSQL_IDENTITY};\n")
     assert servers(out) == [[
         ('endpoint mysql 172.18.0.3:3306', []),
         ('login', ['app-env\t/srv/a/.env\t0\t172.18.0.3:3306']),
-        ('version', [ANSWERS[MYSQL_VERSION]]), ('scrubbed', ['0'])]]
+        ('version', MYSQL_VERSION_ROWS), ('scrubbed', ['0'])]]
     # The discovery parts come first, as discover prints them.
     assert out.startswith('## endpoints\nmysql\t172.18.0.3:3306\tapp-env\t172.18.0.3\n')
 
@@ -722,7 +726,8 @@ def test_echoed_secret_is_redacted(tmp_path):
     assert 'PLANTED' not in out and code == 0, err
     assert calls[0]['defaults'].splitlines()[1] == 'password="PLANTED\\tx1"'
     assert servers(out)[0][2:] == [
-        ('version', ['8.0.36 SECRET:redacted and again SECRET:redacted']), ('scrubbed', ['2'])]
+        ('version', ['8.0.36 SECRET:redacted and again SECRET:redacted', MYSQL_IDENTITY_ROW]),
+        ('scrubbed', ['2'])]
 
 
 def test_a_line_that_looks_like_a_part_is_escaped(tmp_path):
@@ -732,7 +737,8 @@ def test_a_line_that_looks_like_a_part_is_escaped(tmp_path):
     with fake_clients(tmp_path, accept=['PLANTED_p'], answers=answers) as fake:
         code, out, err = run_query(tmp_path, 'mysql', path=fake.bin)
     assert code == 0, err
-    assert servers(out)[0][2] == ('version', ['\\## endpoint mysql 1.2.3.4:1'])
+    assert servers(out)[0][2] == ('version', ['\\## endpoint mysql 1.2.3.4:1',
+                                              MYSQL_IDENTITY_ROW])
 
 
 def test_a_hanging_client_is_killed_after_10_s(tmp_path):
@@ -781,7 +787,7 @@ def test_socket_and_peer_need_root_and_join_one_server(tmp_path):
         ('endpoint mysql /run/mysqld/mysqld.sock', []),
         ('login', ['app-env\t/srv/a/.env\t0\t127.0.0.1:3306']),
         ('not tried', ['socket\t-\tneeds root']),
-        ('version', [ANSWERS[MYSQL_VERSION]]), ('scrubbed', ['0'])]]
+        ('version', MYSQL_VERSION_ROWS), ('scrubbed', ['0'])]]
     # Without the process evidence the two stay apart, and the socket has no credential.
     shutil.rmtree(tmp_path / 'proc' / '77')
     with fake_clients(tmp_path, accept=['PLANTED_p']) as fake:
@@ -979,7 +985,7 @@ def test_percent_encoded_secret_is_redacted(tmp_path):
     with fake_clients(tmp_path, accept=['PLANTED x/1'], answers=answers) as fake:
         code, out, err = run_query(tmp_path, 'mysql', path=fake.bin)
     assert code == 0 and 'PLANTED' not in out, err
-    assert servers(out)[0][2] == ('version', ['8.0.36 SECRET:redacted'])
+    assert servers(out)[0][2] == ('version', ['8.0.36 SECRET:redacted', MYSQL_IDENTITY_ROW])
 
 
 def test_refused_read_only_session_runs_nothing_more(tmp_path):
@@ -993,6 +999,60 @@ def test_refused_read_only_session_runs_nothing_more(tmp_path):
     assert servers(out) == [[('endpoint mysql 127.0.0.1:3306', []),
                              ('login', ['app-env\t/srv/a/.env\t0\t127.0.0.1:3306']),
                              ('mysql not queried: read-only session refused', [])]]
+
+
+# MySQL and MariaDB inventory (#31).
+
+MYSQL_NAMES = ('sizes', 'engines', 'largest', 'no_pk', 'myisam', 'status', 'variables',
+               'digests', 'accounts', 'replica')
+
+
+def sent_statements(stdin):
+    """The statements of a client's stdin after the version, markers as `## name`."""
+    lines = [line.rstrip(';') for line in stdin.splitlines()]
+    lines = lines[lines.index("SELECT '## version'") + 3:]
+    return [re.sub(r"^SELECT '(## [a-z_]+)'$", r'\1', line) for line in lines]
+
+
+@pytest.mark.parametrize('version, replica, accounts', [
+    ('8.0.36-0ubuntu0.22.04.1', 'SHOW REPLICA STATUS', 'account_locked'),
+    ('8.0.21', 'SHOW SLAVE STATUS', 'account_locked'),
+    ('5.7.5-log', 'SHOW SLAVE STATUS', 'CONCAT(Password'),
+    ('10.5.1-MariaDB', 'SHOW REPLICA STATUS', 'CONCAT(Password'),
+    ('10.4.32-MariaDB-1:10.4.32+maria~deb10', 'SHOW SLAVE STATUS', 'CONCAT(Password'),
+    ('unreadable', 'SHOW SLAVE STATUS', 'CONCAT(Password')])
+def test_mysql_inventory_picks_statements_by_the_version_read(tmp_path, version, replica,
+                                                             accounts):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/a/.env', 'DB_HOST=127.0.0.1\nDB_PASSWORD=PLANTED_m\n')
+    answers = {MYSQL_VERSION: version, replica: '\t192.0.2.9\t-\t3306'}
+    with fake_clients(tmp_path, accept=['PLANTED_m'], answers=answers) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', *MYSQL_NAMES, path=fake.bin)
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    sent = sent_statements(calls[0]['stdin'])
+    assert [s for s in sent if s.startswith('## ')] == [f'## {n}' for n in MYSQL_NAMES]
+    # One statement per picked name, the one the version calls for.
+    picked = sent[sent.index('## accounts') + 1:]
+    assert len(picked) == 3 and accounts in picked[0] and picked[2] == replica
+    listed = probecmds.read_statements(HERE / 'probes' / 'mysql-statements.txt')
+    assert [s for s in sent if not s.startswith('## ')] and \
+        not [s for s in sent if not s.startswith('## ') and s not in listed]
+    got = dict(servers(out)[0][2:])
+    assert list(got) == ['version', *MYSQL_NAMES, 'scrubbed']
+    assert got['version'] == [version, MYSQL_IDENTITY_ROW]
+    assert got['replica'] == ['\t192.0.2.9\t-\t3306']
+
+
+def test_mysql_picked_stage_is_not_sent_when_the_login_fails(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/a/.env', 'DB_HOST=127.0.0.1\nDB_PASSWORD=PLANTED_m\n')
+    with fake_clients(tmp_path, accept=['other']) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', *MYSQL_NAMES, path=fake.bin)
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert [c['stdin'] for c in calls] == ['']
+    assert servers(out)[0][-1] == ('mysql not queried: login failed', [])
 
 
 def test_peer_switch_sets_gid_then_groups_then_uid():
