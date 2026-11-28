@@ -678,6 +678,10 @@ def main(argv=None):
     except RunError as exc:
         print(f'facts: {exc}', file=sys.stderr)
         return EXIT_BAD
+    if args.lookups:
+        import lookups  # imports this module: loaded only once `facts` is registered
+        target = target_file.load_target(run_dir.parent.parent / 'target.json')
+        lookups.run_lookups(doc, target, run_dir, refresh=args.refresh)
     _write_private(run_dir / 'facts.json', json.dumps(doc, sort_keys=True, indent=1) + '\n')
     old = changes.read_facts(previous, SCHEMA) if previous else None
     diff = changes.diff(old, doc)

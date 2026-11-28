@@ -9,7 +9,8 @@ python3 -I scripts/facts.py RUN_DIR [--lookups] [--refresh] [--previous STAMP] [
 
 Exit 0 done; 2 bad arguments, an unreadable run or a quarantined run (nothing written);
 5 parse errors recorded (facts still written). `--strict` re-raises parser exceptions.
-`--lookups` and `--refresh` are accepted and do nothing yet: every `lookups` entry is `off`.
+`--lookups` runs the lookups `target.json` enables (§ "Lookups"); `--refresh` ignores their
+cached answers. Without `--lookups` every `lookups` entry is `off`.
 After `facts.json` it writes `RUN_DIR/changes.json` (§ "changes.json"), mode 0600.
 
 ## changes.json (schema 1)
@@ -202,7 +203,7 @@ files is keyed by its main file (`log_summary:S//var/log/auth.log`).
 - `port:<address>/<proto>/<port>`: state, source ("listed", "inside")
 - `supplied:<id>`: statement, note, file, sha256, bytes
 - `vuln:S/<source package>/<vuln id>`: package, version, id, aliases [], summary, severity,
-  priority, fixed, published
+  priority, fixed, fixed_pro, published, ecosystems
 - `support:S/<product>`: product, version, cycle, lts, eol, eol_from, eoas_from, eoes_from,
   latest, reason
 - `ct_name:<name>`: wildcard, first_seen, last_seen, certificates, in_target
@@ -342,3 +343,34 @@ One line per module: the probes it registers and the fields it fills.
   [{user, tty, source, start, end, end_state}], current [{user, tty, start, idle, pid,
   source}]} (notes `no last`, `unread last line`, `unread who line`); `base.histories` →
   `history:S//<path>` {owner_uid, bytes, modified, lines}.
+
+## Lookups
+
+`scripts/lookups.py` `run_lookups(doc, target, run_dir, *, refresh, fetch, run, now)` runs
+each registered lookup that `target.json` enables, in registration order. Raw answers are
+cached in `RUN_DIR/lookups/<name>.json` (`{fetched, answers}`, mode 0600, secret) and reused
+unless `refresh`; only what is missing from the cache is fetched. Each request has a 30 s
+timeout and two tries. Lookup facts have `src {host, target, lookup}`.
+
+- Entry: `status` `cached` (cache used, nothing fetched), `ok`, `error` (the first
+  exception class, or fixed text), `off` (not enabled); `queries` = requests sent this run;
+  `fetched` = this run's time when a request was answered, else the cache's, else null.
+- `osv` (`lookups.osv`): ecosystem from the scope's `os` (Ubuntu LTS `NN.04` with even `NN`
+  → `Ubuntu:<v>:LTS` and `Ubuntu:Pro:<v>:LTS`, other Ubuntu `Ubuntu:<v>`, Debian
+  `Debian:<major>`, Alpine `Alpine:v<major.minor>`); else the note `unsupported ecosystem`
+  in `coverage:S/base.packages`, and status `error` only when no scope was queried. One
+  querybatch query per (ecosystem, source package, source version), 1000 per request, page
+  tokens followed; details once per id, 16 at once. A failed request adds no `vuln:` fact.
+  `vuln:S/<source>/<id>` {package, version (source version), id, aliases, summary, severity
+  [{type, score}], priority (`ubuntu_priority`, `urgency`, `database_specific.severity`),
+  fixed (non-Pro ecosystem), fixed_pro (`Ubuntu:Pro:`), published, ecosystems}.
+- `endoflife` (`lookups.endoflife`): products per scope from os ids ubuntu, debian, alpine
+  (`version_id`), the host kernel (`linux`), source packages by `lookups.PRODUCTS` (highest
+  source version), `docker:H.server` (`docker-engine`), and `nginx`, `php`, `mysql`
+  (`mariadb` when its version says so) and `rabbitmq` facts for a product no package gave.
+  One request per product. The cycle is the longest release name whose dotted parts prefix
+  the upstream version (epoch, Debian revision and `+`/`~` suffixes dropped). `support:S/
+  <product>` {product, version (as found), cycle, lts, eol, eol_from, eoas_from, eoes_from,
+  latest, reason (`no cycle` when none matched, cycle and the rest null)}. A product whose
+  request failed gets no fact.
+- Only package names, versions, ecosystems, vulnerability ids and product names are sent.

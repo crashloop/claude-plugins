@@ -1,0 +1,21 @@
+{
+ "schema_version": "1.2.0",
+ "result": {
+  "name": "openssl",
+  "label": "OpenSSL",
+  "releases": [
+   {"name": "3.0", "label": "3.0 (LTS)", "releaseDate": "2096-09-07", "isLts": true,
+    "ltsFrom": "2096-09-07", "isEoas": false, "eoasFrom": null, "isEol": false,
+    "eolFrom": "2099-09-07", "isEoes": null, "eoesFrom": null, "isMaintained": true,
+    "latest": {"name": "3.0.99", "date": "2099-10-01", "link": null}},
+   {"name": "1.1.1", "label": "1.1.1 (LTS)", "releaseDate": "2092-09-11", "isLts": true,
+    "ltsFrom": "2092-09-11", "isEoas": true, "eoasFrom": null, "isEol": true,
+    "eolFrom": "2095-09-11", "isEoes": false, "eoesFrom": "2099-09-11",
+    "isMaintained": true, "latest": {"name": "1.1.1w", "date": "2095-09-11", "link": null}},
+   {"name": "1.1.0", "label": "1.1.0", "releaseDate": "2090-08-25", "isLts": false,
+    "ltsFrom": null, "isEoas": true, "eoasFrom": null, "isEol": true,
+    "eolFrom": "2091-09-11", "isEoes": null, "eoesFrom": null, "isMaintained": false,
+    "latest": {"name": "1.1.0l", "date": "2091-09-10", "link": null}}
+  ]
+ }
+}
