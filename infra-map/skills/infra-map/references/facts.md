@@ -177,4 +177,12 @@ id>[.<variant>].txt` (made-up data in the probe's output shape), with the confte
 
 One line per module: the probes it registers and the fields it fills.
 
-(none yet)
+- `parsers/docker.py`: `docker.containers` (container name, image, state, streamed),
+  `docker.inspect` (image_id, created, started, restart, networks, ports, mounts; note
+  `inspect line dropped`), `docker.layers` (size_rw), `docker.stats` (cpu_pct, mem_bytes),
+  `docker.env` (env_names, never values), `docker.df` (image tags, size, created null,
+  containers; volume size, links), `docker.networks` (network driver, subnet, gateway,
+  containers), `docker.version` (docker client, server, components, daemon; notes
+  `daemon.json not read`, `daemon.json not JSON`). A container key is absent when its probe
+  did not report that container. `published_ports(facts, host)` gives `(host_ip, proto,
+  host_port)` of running containers.
