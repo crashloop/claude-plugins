@@ -1,0 +1,6 @@
+# Statements the sidecar svc/db.pl may send to psql, one per line; spaces are collapsed.
+# Each must be read-only by inspection. A reviewer judges every addition.
+# Each part is preceded by the marker `SELECT '## NAME'`, NAME in [a-z_]+.
+# The session is read-only from its start: PGOPTIONS sets default_transaction_read_only=on.
+
+SELECT version(), system_identifier FROM pg_control_system()

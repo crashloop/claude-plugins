@@ -192,6 +192,10 @@ files is keyed by its main file (`log_summary:S//var/log/auth.log`).
 - `mysql:S`: version, schemas {name: bytes}, total_bytes, engines {}, largest [],
   remote_accounts [], counters {}, credentials_needed
 - `rabbitmq:S`: version, vhosts [], users, queried
+- `db_remote:S/<engine>/<host>:<port>`: a database or broker reached over a docker network
+  (any `## endpoint` of the `db.pl` sidecar that is not a socket or loopback address; those
+  fill `<engine>:S`). The engine's data fields, plus endpoint, identity, credential
+  {kind, file} (never the secret) and failed_logins
 - `vpn:S//<config path>`: proto, port, dev, server, options {}, hooks {}, status, clients,
   bytes_received, bytes_sent, running
 - `rsyncd:S`: log_file, modules [{name, path, read_only, auth, hosts_allow}], secrets

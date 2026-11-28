@@ -1,5 +1,7 @@
-# Statements a probe may pass to mysql -e, one per line; spaces are collapsed.
-# Each must be read-only by inspection. A reviewer judges every addition.
+# Statements a probe may pass to mysql -e, or the sidecar svc/db.pl to mysql on stdin, one
+# per line; spaces are collapsed. Each must be read-only by inspection. A reviewer judges
+# every addition. The sidecar precedes each part with the marker `SELECT '## NAME'`, NAME
+# in [a-z_]+, and starts each session with the three SET lines.
 
 SHOW DATABASES
 SHOW VARIABLES LIKE 'version'
@@ -9,3 +11,7 @@ SELECT table_schema, SUM(data_length + index_length) FROM information_schema.tab
 SELECT table_schema, engine, COUNT(*) FROM information_schema.tables GROUP BY table_schema, engine
 SELECT table_schema, table_name, engine, table_rows, data_length, index_length FROM information_schema.tables ORDER BY data_length + index_length DESC LIMIT 20
 SELECT user, host FROM mysql.user WHERE host NOT IN ('localhost', '127.0.0.1', '::1')
+SET SESSION TRANSACTION READ ONLY
+SET SESSION max_execution_time=5000
+/*M!100108 SET SESSION max_statement_time=5 */
+SELECT VERSION(), @@server_uuid

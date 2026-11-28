@@ -1,0 +1,5 @@
+# Paths the sidecar svc/db.pl may GET from the RabbitMQ management API, one per line.
+# GET only, with Basic auth. Never a path that returns password hashes. A reviewer judges
+# every addition.
+
+/api/overview
