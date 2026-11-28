@@ -380,6 +380,85 @@ def test_rsync_modules_with_auth_and_hosts_allow():
         {'path': '/etc/rsyncd.other.secrets', 'mode': None, 'state': 'absent'}]
 
 
+REDIS_RUN_ID = '0123456789abcdef0123456789abcdef01234567'
+REDIS_LOGIN_FAILED = ('## endpoints\nredis\t127.0.0.1:6379\tlisten\t-\n## sources\n'
+                      'none\t-\tno\t-\n## notes\n## endpoint redis 127.0.0.1:6379\n'
+                      '## login\n-\t-\t{failed}\t-\n## redis not queried: {reason}\n')
+
+
+def test_redis_local_server_inventory():
+    fs = parse_sections([_sec('svc.redis')], identity='base.identity')
+    data = _data(fs, 'redis:web')
+    assert data == {
+        'endpoint': '127.0.0.1:6379', 'name': 'localhost', 'queried': True, 'reason': None,
+        'identity': REDIS_RUN_ID, 'credential': {'kind': 'app-env', 'file': '/srv/shop/.env'},
+        'failed_logins': 1, 'requirepass_set': True, 'version': '7.0.15',
+        'run_id': REDIS_RUN_ID, 'mode': 'standalone', 'role': 'master', 'uptime_s': 172800,
+        'config_file': '/etc/redis/redis.conf', 'connected_clients': 7,
+        'used_memory': 3145728, 'used_memory_peak': 4194304, 'maxmemory': 268435456,
+        'maxmemory_policy': 'allkeys-lru',
+        'persistence': {'save': '', 'appendonly': 'yes', 'aof_enabled': True,
+                        'rdb_last_save': '2025-11-27T11:00:00', 'rdb_last_bgsave_status': 'ok',
+                        'rdb_changes_since_last_save': 42, 'aof_last_write_status': 'ok'},
+        'keyspace': {'db0': {'keys': 120, 'expires': 30}, 'db2': {'keys': 4, 'expires': 0}},
+        'stats': {'blocked_clients': 0, 'connected_slaves': 0, 'evicted_keys': 5,
+                  'expired_keys': 300, 'keyspace_hits': 9000, 'keyspace_misses': 1000,
+                  'rejected_connections': 0, 'total_connections_received': 1500},
+        'slowlog_len': 2,
+        'config': {'bind': '127.0.0.1 -::1', 'protected-mode': 'yes',
+                   'maxmemory': '268435456', 'maxmemory-policy': 'allkeys-lru', 'save': '',
+                   'appendonly': 'yes', 'port': '6379', 'tls-port': '0'},
+        'not_tried': [], 'scrubbed': 0}
+
+
+def test_redis_docker_network_server_without_config():
+    fs = parse_sections([_sec('svc.redis')])
+    data = _data(fs, 'db_remote:web/redis/172.18.0.5:6379')
+    assert (data['engine'], data['endpoint'], data['name']) == ('redis', '172.18.0.5:6379',
+                                                               'cache')
+    assert data['credential'] == {'kind': 'none', 'file': None}
+    assert (data['failed_logins'], data['requirepass_set']) == (0, False)
+    assert data['config'] is None and data['keyspace'] == {} and data['slowlog_len'] == 0
+    assert data['persistence']['rdb_last_save'] is None
+    assert data['persistence']['save'] is None and data['persistence']['aof_enabled'] is False
+    assert (data['version'], data['identity']) == ('6.2.14', 'fedcba9876543210' * 2 + 'fedcba98')
+    notes = _data(fs, 'coverage:web/svc.redis')['notes']
+    assert 'config not read: CONFIG unavailable' in notes
+
+
+@pytest.mark.parametrize('failed, reason, required', [
+    (3, 'login failed', True), (0, 'INFO refused', None), (0, 'connection failed', None),
+    (1, 'timeout', None)])
+def test_redis_not_queried(failed, reason, required):
+    text = REDIS_LOGIN_FAILED.format(failed=failed, reason=reason)
+    data = _data(parse_sections([section('svc.redis', text)]), 'redis:web')
+    assert (data['queried'], data['reason'], data['failed_logins']) == (False, reason, failed)
+    assert (data['credential'], data['identity'], data['version']) == (None, None, None)
+    assert data['requirepass_set'] is required
+    assert data['config'] is None and data['keyspace'] is None
+
+
+def test_redis_second_local_server_is_a_db_remote():
+    one = fixture_text('svc.redis').split('## endpoint redis 172.18.0.5:6379\n')[0]
+    two = one.split('## endpoint redis 127.0.0.1:6379\n')[1]
+    fs = parse_sections([section('svc.redis', one + '## endpoint redis 127.0.0.1:6380\n' + two)])
+    assert _data(fs, 'redis:web')['endpoint'] == '127.0.0.1:6379'
+    other = _data(fs, 'db_remote:web/redis/127.0.0.1:6380')
+    assert other['local'] is True and other['endpoint'] == '127.0.0.1:6380'
+
+
+def test_redis_without_servers_gives_no_fact():
+    text = '## endpoints\n## sources\nnone\t-\tno\t-\n## notes\n'
+    fs = parse_sections([section('svc.redis', text)])
+    assert fs.of_type('redis') == [] and fs.of_type('db_remote') == []
+
+
+def test_redis_bad_login_row_raises():
+    text = '## endpoint redis 127.0.0.1:6379\n## login\nnone\t-\n## scrubbed\n0\n'
+    with pytest.raises(facts.ParseError):
+        parse_sections([section('svc.redis', text)])
+
+
 def test_service_facts_in_container_scope():
     fs = parse_sections([_sec('svc.php', target='container:app')])
     assert fs.get('php:web/app')['src'] == {'host': 'web', 'target': 'container:app',

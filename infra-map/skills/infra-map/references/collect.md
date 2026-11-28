@@ -83,7 +83,8 @@ session; PostgreSQL `default_transaction_read_only`) under a 10 s alarm per clie
 sends only constants listed in `probes/mysql-statements.txt`, `pg-statements.txt`,
 `redis-commands.txt` and `rabbitmq-paths.txt`. Its `query` output: the discovery parts,
 then per server `## endpoint ENGINE ADDRESS`, `## login` (kind, file, failed logins,
-address), an optional `## not tried`, one `## NAME` part per constant and `## scrubbed`;
+address), an optional `## not tried`, one `## NAME` part per constant (Redis: `## NAME not
+read: COMMAND unavailable` when the server refuses one, with no error text) and `## scrubbed`;
 or `## ENGINE not queried: REASON`.
 
 ## Stream protocol 1

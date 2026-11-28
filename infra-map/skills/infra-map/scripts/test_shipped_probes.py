@@ -85,6 +85,7 @@ SERVICES = {
     'svc.openvpn': ('both', 'prefer', 'full', ('openvpn',)),
     'svc.rsyncd': ('both', 'prefer', 'full', ()),
     'svc.supervisor': ('both', 'prefer', 'full', ()),
+    'svc.redis': ('both', 'prefer', 'full', ('perl',)),
 }
 CONFIGS = HERE / 'fixtures' / 'configs'
 # Per fixture config: one harmless line the mask must leave as it is.

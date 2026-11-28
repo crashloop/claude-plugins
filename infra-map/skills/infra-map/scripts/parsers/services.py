@@ -631,3 +631,140 @@ def rsyncd(section, ctx):
                     path, _, state = line.rpartition(' ')
                     data['secrets'].append({'path': path, 'mode': None, 'state': state})
     ctx.add('rsyncd', (), data)
+
+
+# Redis, through the db.pl sidecar
+
+
+REDIS_CONFIG = ('bind', 'protected-mode', 'maxmemory', 'maxmemory-policy', 'save',
+                'appendonly', 'port', 'tls-port')
+REDIS_STATS = ('blocked_clients', 'connected_slaves', 'evicted_keys', 'expired_keys',
+               'keyspace_hits', 'keyspace_misses', 'rejected_connections',
+               'total_connections_received')
+REDIS_DB = re.compile(r'^(db\d+):keys=(\d+),expires=(\d+)(,|$)')
+REDIS_LOCAL = re.compile(r'^(/|127\.[0-9.]+:\d+$|\[::1\]:\d+$)')
+
+
+def _redis_int(value):
+    return int(value) if value is not None and re.fullmatch(r'-?\d+', value) else None
+
+
+def _redis_unescape(text):
+    """A field as the sidecar printed it: `-` is none, `\\xNN` an escaped character."""
+    if text == '-':
+        return None
+    return re.sub(r'\\x([0-9a-f]{2})', lambda m: chr(int(m[1], 16)), text)
+
+
+def _redis_blocks(section):
+    """The discovery names {address: name} and the server blocks [(address, [Part])]."""
+    names, blocks = {}, []
+    for part in parts(section.text):
+        if part.title.startswith('endpoint redis '):
+            blocks.append((part.title[len('endpoint redis '):], []))
+        elif blocks:
+            blocks[-1][1].append(part)
+        elif part.title == 'endpoints':
+            for line in part.lines:
+                fields = line.split('\t')
+                if len(fields) == 4 and fields[3] != '-':
+                    names.setdefault(fields[1], _redis_unescape(fields[3]))
+    return names, blocks
+
+
+def _redis_login(data, part):
+    fields = part.lines[0].split('\t') if len(part.lines) == 1 else []
+    if len(fields) != 4 or not fields[2].isdigit():
+        raise ParseError(part.line + 1, 'redis: unexpected login row')
+    data['failed_logins'] = int(fields[2])
+    if fields[0] != '-':
+        data['credential'] = {'kind': fields[0], 'file': _redis_unescape(fields[1])}
+
+
+def _redis_inventory(data, info, read_info, clock):
+    """Fills the INFO fields of a logged-in server; those of an unread INFO stay null."""
+    config = data['config'] or {}
+    epoch = _redis_int(info.get('rdb_last_save_time'))
+    aof = _redis_int(info.get('aof_enabled'))
+    data.update({
+        'version': info.get('redis_version'), 'run_id': info.get('run_id'),
+        'identity': info.get('run_id'), 'mode': info.get('redis_mode'),
+        'role': info.get('role'), 'uptime_s': _redis_int(info.get('uptime_in_seconds')),
+        'config_file': info.get('config_file') or None,
+        'connected_clients': _redis_int(info.get('connected_clients')),
+        'used_memory': _redis_int(info.get('used_memory')),
+        'used_memory_peak': _redis_int(info.get('used_memory_peak')),
+        'maxmemory': _redis_int(info.get('maxmemory')),
+        'maxmemory_policy': info.get('maxmemory_policy'),
+        'persistence': {
+            'save': config.get('save'), 'appendonly': config.get('appendonly'),
+            'aof_enabled': None if aof is None else aof == 1,
+            'rdb_last_save': _local_iso(epoch, clock) if epoch else None,
+            'rdb_last_bgsave_status': info.get('rdb_last_bgsave_status'),
+            'rdb_changes_since_last_save': _redis_int(info.get('rdb_changes_since_last_save')),
+            'aof_last_write_status': info.get('aof_last_write_status')}})
+    if read_info:
+        data['keyspace'] = {}
+        for key, value in info.items():
+            m = REDIS_DB.match(f'{key}:{value}')
+            if m:
+                data['keyspace'][m[1]] = {'keys': int(m[2]), 'expires': int(m[3])}
+        data['stats'] = {name: _redis_int(info.get(name)) for name in REDIS_STATS}
+
+
+def _redis_server(address, name, block, clock):
+    """The fact data of one `## endpoint` block of the sidecar."""
+    data = dict.fromkeys(('reason', 'identity', 'credential', 'failed_logins', 'version',
+                          'run_id', 'mode', 'role', 'uptime_s', 'config_file',
+                          'connected_clients', 'used_memory', 'used_memory_peak', 'maxmemory',
+                          'maxmemory_policy', 'persistence', 'keyspace', 'stats',
+                          'slowlog_len', 'config', 'scrubbed'))
+    data.update({'endpoint': address, 'name': name, 'not_tried': []})
+    info, read_info = {}, False
+    for part in block:
+        title, lines = part.title, part.lines
+        if title == 'login':
+            _redis_login(data, part)
+        elif title == 'not tried':
+            data['not_tried'] = [dict(zip(('kind', 'file', 'reason'), line.split('\t', 2)))
+                                 for line in lines]
+        elif title.startswith('redis not queried: '):
+            data['reason'] = title[len('redis not queried: '):]
+        elif title in ('version', 'info'):
+            read_info = read_info or title == 'info'
+            for line in lines:
+                key, sep, value = line.partition(':')
+                if sep and not line.startswith('#'):
+                    info[key] = value
+        elif title == 'config':
+            pairs = lines + [''] * (len(lines) % 2)  # the sidecar drops a final empty value
+            got = dict(zip(pairs[::2], pairs[1::2]))
+            data['config'] = {key: got.get(key) for key in REDIS_CONFIG}
+        elif title in ('slowlog', 'scrubbed'):
+            key = 'slowlog_len' if title == 'slowlog' else 'scrubbed'
+            data[key] = _redis_int(lines[0]) if lines else None
+    data['queried'] = data['reason'] is None
+    kind = (data['credential'] or {}).get('kind')
+    if data['queried']:
+        _redis_inventory(data, info, read_info, clock)
+    # AUTH is sent only after -NOAUTH, and `none` is always tried first.
+    data['requirepass_set'] = (False if kind == 'none' else True if kind
+                               else True if data['reason'] == 'login failed' else None)
+    return data
+
+
+@parser('svc.redis')
+def redis(section, ctx):
+    """`redis:S` for the first local server (socket or loopback), `db_remote:S/redis/<address>`
+    for each other one (`local` true when it is local too).
+    """
+    names, blocks = _redis_blocks(section)
+    local_done = False
+    for address, block in blocks:
+        data = _redis_server(address, names.get(address), block, ctx.clock)
+        local = bool(REDIS_LOCAL.match(address))
+        if local and not local_done:
+            local_done = True
+            ctx.add('redis', (), data)
+        else:
+            ctx.add('db_remote', ('redis', address), {**data, 'engine': 'redis', 'local': local})
