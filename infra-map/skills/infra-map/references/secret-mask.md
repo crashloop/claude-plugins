@@ -89,6 +89,22 @@ Known gaps, left on purpose:
   rest of its own file; a reader should take a `SECRET:` line after a `<<` consumer as
   "rest hidden".
 
+## Look-alike lines the config rows leave alone
+
+The mask sees one line with no file name, so a row tells a secret file from probe output by
+shape alone:
+
+- `config-pgpass` (`host:port:database:user:password`) needs a fourth field that is not
+  empty and does not start with `/`. The `base.accounts` line `name:uid:gid:home:shell` has
+  a path or nothing there, so its shell stays.
+- `config-line` with a bare `:` separator skips a lowercase word, a tab and a digit
+  (`libkeyutils1:amd64<TAB>1.6.3-2...`): a dpkg row whose package name holds a `{K}` word.
+  `key: value` with spaces or tabs inside the value still masks whole.
+
+Tests: `test_passwd_lines_and_dpkg_rows_are_not_credentials` and
+`test_pgpass_lines_and_bare_colon_secrets_still_mask`. Narrow a row only with a test that
+its real secret form still masks.
+
 ## Write the row
 
 1. `regex` is Perl. Put the secret inside the named capture `s`. Use `(?:` for every other
