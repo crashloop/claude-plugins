@@ -613,6 +613,19 @@ def test_a_failing_outside_probe_does_not_quarantine(tmp_path, monkeypatch):
     assert sorted(bundle.read_run(run)) == ['web']
 
 
+def test_outside_json_written_when_host_collection_raises(tmp_path, monkeypatch, capsys):
+    def broken(*args):
+        raise RuntimeError('host stream failed')
+    monkeypatch.setattr(collect, '_collect_host', broken)
+    target = make_target(tmp_path, hosts=[{'id': 'web', 'ssh': 'web-alias',
+                                           'names': ['www.demo.test']}])
+    assert collect.collect(target, transport=fake()) == collect.EXIT_QUARANTINED
+    run = run_dir(target)
+    assert load(run / 'net' / 'outside.json') == OUTSIDE
+    assert load(run / 'run.json')['quarantine_reason'] == 'error: RuntimeError'
+    assert 'host stream failed' not in capsys.readouterr().out
+
+
 def test_outside_json_passes_the_second_check(tmp_path, outside_calls, capsys):
     outside_calls['reply'] = {**OUTSIDE, 'names': {'www.demo.test': {'dns': {'records': {
         'TXT': {'resolver': [f'www.demo.test TXT "password={LEAK}"'], 'nameserver': [],

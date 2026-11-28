@@ -32,7 +32,8 @@ MAX_WORKERS = 8  # names probed at once
 GRACE_S = 1.0  # after the deadline, for calls cut there to report
 HTTP_WALL_S = 60  # one GET, start to end, however the peer trickles
 PARTS = ('dns', 'tls', 'http', 'ports')
-TIMEOUTS = {'Timeout', 'TimeoutExpired'}  # error classes that mean a call ran out of time
+# Error classes that mean a call ran out of time; dig exits 9 when no server answered.
+TIMEOUTS = {'Timeout', 'TimeoutExpired', 'DigExit9'}
 MAX_BODY = 10 * 1024 * 1024
 TITLE_MAX = 200
 _TITLE = re.compile(rb'<title[^>]*>(.*?)</title', re.I | re.S)
@@ -246,11 +247,12 @@ class _Prober:
     def zone(self, name):
         """`{name, server, address}` of the closest enclosing zone, or None.
 
-        The walk stops at the `domains` entry holding the name, so no parent registry zone
-        is asked; a name under no entry walks up to its last two labels.
+        The walk stops at the longest `domains` entry holding the name, so no parent registry
+        zone is asked; a name under no entry walks up to its last two labels.
         """
         labels = name.split('.')
-        floor = next((d for d in self.domains if name == d or name.endswith('.' + d)), None)
+        floor = max((d for d in self.domains if name == d or name.endswith('.' + d)),
+                    key=len, default=None)
         for i in range(len(labels) - 1):
             zone = '.'.join(labels[i:])
             if zone not in self.zones:

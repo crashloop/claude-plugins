@@ -433,16 +433,12 @@ def _outside(run, result):
     return [('outside', hit) for hit in scan.scan_sections([section], workdir=run)]
 
 
-def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
-    start, nonce = time.monotonic(), secrets.token_hex(8)
-    # The outside probes run beside the host streams, under their own deadline. A daemon
-    # thread: after a signal the run returns at once and the process may exit.
-    later = None
-    if outside_doc is not None:
-        later = {}
-        side = threading.Thread(target=lambda: later.update(out=_probe_outside(outside_doc)),
-                                daemon=True)
-        side.start()
+def _collect_hosts(run, meta, doc, hosts, chosen, transport, nonce):
+    """Collects every host in parallel, writes coverage and scans each bundle.
+
+    Returns:
+        (results in host order, (host id, hit) pairs).
+    """
     pool = ThreadPoolExecutor(max_workers=max(1, min(MAX_HOSTS, len(hosts))))
     try:
         results = list(pool.map(
@@ -466,9 +462,34 @@ def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
     meta['scanner'] = scan.external_scanner()
     hits = [(res['id'], hit) for res in results if res['reachable']
             for hit in scan.scan_bundle(run / 'bundle' / f'{res["id"]}.txt.gz', workdir=run)]
-    if later is not None:
-        side.join()  # bounded by the outside probes' own deadline
-        hits += _outside(run, later['out'])
+    return results, hits
+
+
+def _keep_outside(run, side, later):
+    """Waits for the outside probes, then writes and scans their result; [] when not run."""
+    if later is None:
+        return []
+    side.join()  # bounded by the outside probes' own deadline
+    return _outside(run, later['out'])
+
+
+def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
+    start, nonce = time.monotonic(), secrets.token_hex(8)
+    # The outside probes run beside the host streams, under their own deadline. A daemon
+    # thread: after a signal the run returns at once and the process may exit.
+    later = side = None
+    if outside_doc is not None:
+        later = {}
+        side = threading.Thread(target=lambda: later.update(out=_probe_outside(outside_doc)),
+                                daemon=True)
+        side.start()
+    try:
+        results, hits = _collect_hosts(run, meta, doc, hosts, chosen, transport, nonce)
+    except Exception:
+        # The caller quarantines the run; the outside probes' result is still kept.
+        _keep_outside(run, side, later)
+        raise
+    hits += _keep_outside(run, side, later)
     meta['elapsed_s'] = round(time.monotonic() - start, 1)
     meta['quarantined'], meta['quarantine_reason'] = bool(hits), 'hits' if hits else None
     if hits:
