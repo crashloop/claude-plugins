@@ -23,7 +23,8 @@ host streams, up to 8 names at once, under one 90 s deadline: a part still open 
 ```
 
 A host has exactly one of `ssh` or `local`, or neither (probed from outside only).
-`lookups` and `packs` are validated and recorded, not used yet. Check a file with
+`lookups` switch the lookups `facts.py --lookups` runs (`references/facts.md` § "Lookups");
+`packs` are validated and recorded, not used yet. Check a file with
 `python3 -I scripts/target.py check TARGET_DIR/target.json` (no output and exit 0 when valid).
 
 ```json
