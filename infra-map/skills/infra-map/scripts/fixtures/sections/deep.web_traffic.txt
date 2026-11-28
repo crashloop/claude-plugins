@@ -1,0 +1,16 @@
+## log /var/log/nginx/access.log
+day 2026-11-26 300 1500000 12
+day 2026-11-27 100 500000 5
+hour 2026-11-26 10 200 1000000
+hour 2026-11-26 11 100 500000
+hour 2026-11-27 09 100 500000
+segment 01 250 1200000 api
+segment 02 150 800000 /
+status 200 380
+status 404 15
+status other 5
+total 400 2000000
+unparsed 3
+withheld 1
+## log /var/log/nginx/old.log unsupported: zcat -f refuses plain text (busybox)
+## log /srv/logs/app.log not read: outside /var/log and the nginx logs folders

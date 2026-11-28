@@ -316,7 +316,7 @@ def weblogs(section, ctx):
                 raise ParseError(number, 'weblogs: unexpected line')
             files.append({'path': m[3], 'bytes': int(m[2]),
                           'modified': _local_iso(int(m[1]), ctx.clock)})
-        ctx.add('log_summary', (path,), {
+        ctx.merge('log_summary', (path,), {
             'kind': 'web', 'files': files, 'bytes': sum(f['bytes'] for f in files),
             'lines': None, 'counts': {}, 'traffic': {}, **times})
 

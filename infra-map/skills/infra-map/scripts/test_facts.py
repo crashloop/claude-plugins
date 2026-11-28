@@ -360,7 +360,6 @@ def test_cli_writes_facts_json_and_exit_5_on_parse_errors(register, tmp_path):
     assert 'coverage:web/fake.boom' in written['facts']
 
 
-@pytest.mark.xfail(strict=True, reason='parsers land in #3 to #10 and #23; #10 removes this')
 def test_every_shipped_probe_has_a_parser():
     shipped = {p.id for p in probes.load_probes([HERE / 'probes'])}
     assert sorted(shipped - set(parsers.load_all())) == []

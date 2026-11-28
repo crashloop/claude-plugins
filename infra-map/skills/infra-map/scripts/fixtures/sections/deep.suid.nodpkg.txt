@@ -1,0 +1,4 @@
+## owner unsupported: no dpkg
+## pruned /var/lib/docker /var/lib/containerd /var/lib/containers (daemon.json absent)
+## setuid and setgid files
+unknown	-rwsr-xr-x 1 0 0 40000 Jan  5  2026 /bin/su

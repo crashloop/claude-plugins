@@ -342,3 +342,19 @@ One line per module: the probes it registers and the fields it fills.
   [{user, tty, source, start, end, end_state}], current [{user, tty, start, idle, pid,
   source}]} (notes `no last`, `unread last line`, `unread who line`); `base.histories` →
   `history:S//<path>` {owner_uid, bytes, modified, lines}.
+- `deep`: `deep.filelist` → `file_summary:S` {files, bytes (regular files), rows, entries
+  and errors (trailer; null and note `no END trailer: the list was cut` without it), types
+  {row type: n}, by_folder {"/a/b": {files, bytes}}, largest and newest (200 each,
+  [{path as printed, size, modify (UTC, seconds), uid}])}; `deep.suid` →
+  `check:S/deep.suid` items {owner, perm, uid, gid, size, path} and `pruned` [path];
+  `deep.caps` → `check:S/deep.caps` items {path, caps}; `deep.pkg_verify` →
+  `check:S/deep.pkg_verify` items {flags, conffile, path}; `deep.web_traffic` →
+  `log_summary:S//<path>` {kind `web`, traffic {requests, bytes, unparsed, withheld, by_day
+  {date: {requests, bytes}}, clients_by_day {date: n}, by_hour {"date HH": {requests,
+  bytes}}, status {code: n}, segments [{segment, requests, bytes}]}} (merged with
+  `svc.weblogs`); `deep.rsync_traffic` → `metric:S/rsync` values {logs, transfers, bytes,
+  unparsed, by_day and by_hour {when: {transfers, bytes}}} summed over logs;
+  `deep.web_php` → `webroot:S//<root>` {php_files, php_recent, php_recent_paths,
+  php_in_upload, php_in_upload_paths} (at most 20 paths each); `deep.web_hash` → the same
+  fact's hashes {path: sha256}; `deep.cpu_sample` → `metric:S/vmstat` values {columns,
+  since_boot {column: n}, samples [{column: n}]}. `bench_facts.py` holds the parse budget.

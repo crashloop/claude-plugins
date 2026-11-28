@@ -1,0 +1,8 @@
+## log /var/log/rsyncd.log
+day 2026-11-26 4 4000000
+day 2026-11-27 2 1000
+hour 2026-11-26 01 4 4000000
+hour 2026-11-27 02 2 1000
+total 6 4001000
+unparsed 1
+## log /home/backup/rsync.log not read: outside /var/log
