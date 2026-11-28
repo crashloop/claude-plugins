@@ -31,15 +31,19 @@ def le_hex6(address):
     return ''.join(raw[i:i + 4][::-1].hex().upper() for i in range(0, 16, 4))
 
 
-def fake_proc(root, *, tcp=(), tcp6=(), unix=(), routes=(), inet6=(), routes6=()):
-    """Writes the `/proc/net` files the sidecar reads.
+def fake_proc(root, *, tcp=(), tcp6=(), unix=(), routes=(), inet6=(), routes6=(),
+              devices=None):
+    """Writes the `/proc/net` files the sidecar reads, and `/sys/class/net/<dev>/type`.
 
     tcp and tcp6 take (address, port, state hex); unix takes (path, listening);
-    routes take (destination, mask, gateway); inet6 (address, prefix length);
-    routes6 (destination, prefix length, next hop).
+    routes take (destination, mask, gateway[, device]); inet6 (address, prefix length);
+    routes6 (destination, prefix length, next hop); devices {name: ARPHRD type}, eth0 = 1.
     """
     net = root / 'proc' / 'net'
     net.mkdir(parents=True, exist_ok=True)
+    for dev, kind in (devices or {'eth0': 1}).items():
+        put(root, f'/sys/class/net/{dev}/type', f'{kind}\n')
+    routes = [r if len(r) == 4 else (*r, 'eth0') for r in routes]
     head = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt\n'
     rows = [f'   {n}: {le_hex4(a)}:{p:04X} 00000000:0000 {s} 00000000:00000000 00:00000000 '
             '00000000     0        0 1 1 0\n' for n, (a, p, s) in enumerate(tcp)]
@@ -51,9 +55,9 @@ def fake_proc(root, *, tcp=(), tcp6=(), unix=(), routes=(), inet6=(), routes6=()
             f'0001 01 {n + 100} {path}\n' for n, (path, listening) in enumerate(unix)]
     (net / 'unix').write_text('Num       RefCount Protocol Flags    Type St Inode Path\n'
                               + ''.join(rows), encoding='utf-8')
-    rows = ['eth0\t{}\t{}\t{:04X}\t0\t0\t0\t{}\t0\t0\t0\n'.format(
-        le_hex4(d), le_hex4(g), 3 if g != '0.0.0.0' else 1, le_hex4(m))
-        for d, m, g in routes]
+    rows = ['{}\t{}\t{}\t{:04X}\t0\t0\t0\t{}\t0\t0\t0\n'.format(
+        dev, le_hex4(d), le_hex4(g), 3 if g != '0.0.0.0' else 1, le_hex4(m))
+        for d, m, g, dev in routes]
     (net / 'route').write_text('Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\t'
                                'Mask\t\tMTU\tWindow\tIRTT\n' + ''.join(rows), encoding='utf-8')
     rows = [f'{ipaddress.IPv6Address(a).exploded.replace(":", "")} 02 {plen:02x} 00 80 eth0\n'
@@ -251,6 +255,102 @@ def test_each_config_shape_gives_one_source(tmp_path, engine, rel, text, want):
     put(tmp_path, rel, text)
     got = discover(tmp_path, engine, secrets=['PLANTED'])
     assert rows(got['sources']) == [(want[0], rel, *want[1:])]
+
+
+DRUPAL_SAMPLE = """<?php
+/**
+ * Database settings: a sample, as default.settings.php ships it.
+ *
+ * @code
+ * $databases['default']['default'] = [
+ *   'database' => 'databasename',
+ *   'username' => 'sqlusername',
+ *   'password' => 'sqlpassword',
+ *   'host' => 'localhost',
+ *   'driver' => 'mysql',
+ * ];
+ * @endcode
+ */
+// $databases['old']['default'] = ['username' => 'olduser', 'driver' => 'mysql'];
+# $databases['older'] = ['username' => 'older', 'driver' => 'mysql'];
+$databases['default']['default'] = [
+  'username' => 'PLANTED_user',
+  'password' => 'PLANTED_pw',
+  'host' => '172.18.0.3',
+  'driver' => 'pgsql',
+];
+"""
+
+
+def test_drupal_sample_comments_are_skipped(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/var/www/cms/sites/default/settings.php', DRUPAL_SAMPLE)
+    got = discover(tmp_path, 'postgres', secrets=['PLANTED', 'sqlpassword'])
+    assert rows(got['sources']) == [
+        ('drupal', '/var/www/cms/sites/default/settings.php', 'yes', '172.18.0.3:5432')]
+    assert discover(tmp_path, 'mysql')['sources'] == []
+
+
+def test_env_null_and_empty_values_are_no_secret(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/a/.env', 'REDIS_HOST=127.0.0.1\nREDIS_PASSWORD=null\n'
+        'DB_USERNAME=PLANTED_u\nDB_PASSWORD=null\nRABBITMQ_USER=\nRABBITMQ_PASSWORD=\n')
+    put(tmp_path, '/srv/b/.env', 'REDIS_PASSWORD="null"\n')
+    assert rows(discover(tmp_path, 'redis')['sources']) == [
+        ('none', '-', 'no', '-'), ('app-env', '/srv/b/.env', 'no', '-')]
+    assert rows(discover(tmp_path, 'mysql', secrets=['PLANTED'])['sources']) == [
+        ('app-env', '/srv/a/.env', 'yes', '-')]
+    assert discover(tmp_path, 'rabbitmq')['sources'] == []
+
+
+def test_tunnel_routes_are_not_on_link(tmp_path):
+    fake_proc(tmp_path, routes=[('10.0.0.0', '255.0.0.0', '0.0.0.0', 'wg0'),
+                                ('172.17.0.0', '255.255.0.0', '0.0.0.0', 'docker0'),
+                                ('192.168.9.0', '255.255.255.0', '0.0.0.0', 'tun9')],
+              inet6=[('fd00:0:0:1::2', 64)], devices={'wg0': 65534, 'docker0': 1})
+    (tmp_path / 'proc' / 'net' / 'if_inet6').write_text(
+        'fd000000000000010000000000000002 05 40 00 80 wg0\n', encoding='utf-8')
+    for name, host in (('a', '10.1.2.3'), ('b', '172.17.0.5'), ('c', '192.168.9.4'),
+                       ('d', 'fd00:0:0:1::5')):
+        put(tmp_path, f'/srv/{name}/.env', f'DB_HOST={host}\nDB_PASSWORD=PLANTED_pw\n')
+    got = discover(tmp_path, 'mysql', secrets=['PLANTED'])
+    assert rows(got['endpoints']) == [('mysql', '172.17.0.5:3306', 'app-env', '172.17.0.5')]
+    assert rows(got['notes']) == [('outside reach', f'/srv/{n}/.env') for n in 'acd']
+
+
+def hosts_name():
+    """A non-loopback-special name the workstation's /etc/hosts resolves, or None."""
+    try:
+        text = Path('/etc/hosts').read_text(encoding='utf-8')
+    except OSError:
+        return None
+    for line in text.splitlines():
+        words = line.split('#', 1)[0].split()
+        if words and words[0] in ('127.0.0.1', '::1'):
+            for name in words[1:]:
+                if name != 'localhost' and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', name):
+                    return name
+    return None
+
+
+@pytest.mark.skipif(shutil.which('strace') is None or hosts_name() is None,
+                    reason='needs strace and a loopback name in /etc/hosts')
+def test_each_name_is_resolved_once(tmp_path):
+    fake_proc(tmp_path, **NET)
+    name = hosts_name()
+    for sub in ('a', 'b', 'c'):
+        put(tmp_path, f'/srv/{sub}/.env', f'DB_HOST={name}\nDB_PASSWORD=PLANTED_{sub}\n')
+    trace = tmp_path.parent / f'{tmp_path.name}.trace'
+    try:
+        code, out, err = run_db(tmp_path, 'mysql', trace=trace)
+        if code != 0 and 'ptrace' in err:
+            pytest.skip('ptrace is not allowed here')
+        assert code == 0, err
+        calls = trace.read_text(encoding='utf-8', errors='replace').splitlines()
+    finally:
+        trace.unlink(missing_ok=True)
+    assert len([c for c in calls if '"/etc/hosts"' in c and 'open' in c]) == 1
+    assert [r[0] for r in rows(parts(out)['sources'])] == ['app-env'] * 3
 
 
 def test_config_files_of_other_apps_are_ignored(tmp_path):

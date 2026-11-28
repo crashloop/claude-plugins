@@ -6,6 +6,7 @@
 use strict;
 use warnings;
 use Fcntl qw(O_RDONLY O_NONBLOCK O_NOFOLLOW);
+use POSIX qw(SIGALRM);
 use Socket qw(AF_INET AF_INET6 SOCK_STREAM inet_pton inet_ntop getaddrinfo
               unpack_sockaddr_in unpack_sockaddr_in6);
 
@@ -83,6 +84,7 @@ sub kv_line {
         $value = $2;
     } else {
         $value =~ s/\s+#.*\z//;
+        $value = undef if $value eq '' || $value eq 'null';    # Laravel: no password
     }
     return ($key, $value);
 }
@@ -148,16 +150,23 @@ sub parse_wp {
 }
 
 # First value of each key, as `'key' => 'value'` (Drupal) or `public $key = 'value'` (Joomla).
+# PHP comments are dropped first: settings.php carries a commented sample `$databases`.
 sub first_values {
     my ($text, $re) = @_;
+    $text = php_code($text);
     my %v;
     while ($text =~ /$re/g) { $v{$1} //= $2 }
     return %v;
 }
 
+sub php_code {
+    my $text = shift =~ s{/\*.*?\*/}{}gsr;
+    return $text =~ s{^\s*(?://|\#).*$}{}mgr;
+}
+
 sub parse_drupal {
     my $text = shift;
-    return () unless $text =~ /\$databases\b/;
+    return () unless php_code($text) =~ /\$databases\b/;
     my %v = first_values($text,
         qr/'(username|password|host|port|driver)'\s*=>\s*'([^']*)'/);
     my $engine = ($v{driver} // 'mysql') =~ /pgsql/ ? 'postgres'
@@ -253,23 +262,33 @@ sub hex6 {
     return inet_ntop(AF_INET6, $raw);
 }
 
+# True for an Ethernet-type device (NIC, bridge, docker0, veth); tunnels (wg, tun, ppp)
+# are not on-link in the decided sense. An unreadable type counts as not Ethernet.
+my %ETHER;
+
+sub ether {
+    my $dev = shift;
+    return $ETHER{$dev} //= $dev =~ /^[A-Za-z0-9_.:@-]+\z/
+        && ((read_lines("/sys/class/net/$dev/type"))[0] // '') eq '1' ? 1 : 0;
+}
+
 # On-link prefixes: [family, packed network, prefix length].
 sub on_link {
     my @nets;
     for (read_lines('/proc/net/route')) {
         my @f = split ' ';
-        next unless @f >= 8 && $f[1] =~ /^[0-9A-F]{8}\z/i && hex($f[2]) == 0;
+        next unless @f >= 8 && $f[1] =~ /^[0-9A-F]{8}\z/i && hex($f[2]) == 0 && ether($f[0]);
         next if hex($f[7]) == 0 || (hex($f[3]) & 2);
         my $len = unpack '%32b*', pack 'V', hex $f[7];
         push @nets, [AF_INET, pack('V', hex $f[1]), $len];
     }
     for (read_lines('/proc/net/if_inet6')) {
         my @f = split ' ';
-        push @nets, [AF_INET6, pack('H32', $f[0]), hex $f[2]] if @f >= 6 && $f[5] ne 'lo';
+        push @nets, [AF_INET6, pack('H32', $f[0]), hex $f[2]] if @f >= 6 && ether($f[5]);
     }
     for (read_lines('/proc/net/ipv6_route')) {
         my @f = split ' ';
-        next unless @f >= 10 && $f[9] ne 'lo' && hex($f[1]) > 0 && $f[4] =~ /^0{32}\z/;
+        next unless @f >= 10 && ether($f[9]) && hex($f[1]) > 0 && $f[4] =~ /^0{32}\z/;
         push @nets, [AF_INET6, pack('H32', $f[0]), hex $f[1]] unless hex($f[8]) & 2;
     }
     return @nets;
@@ -345,7 +364,9 @@ sub listeners {
 }
 
 # Addresses a config host names: literals as written, `localhost` as 127.0.0.1, others
-# through the target's resolver (docker DNS inside a container).
+# through the target's resolver (docker DNS inside a container), once per name.
+my %RESOLVED;
+
 sub resolve {
     my $host = shift;
     return [AF_INET, inet_pton(AF_INET, '127.0.0.1')] if $host eq 'localhost';
@@ -354,8 +375,31 @@ sub resolve {
         return [$family, $raw] if defined $raw;
     }
     return () unless $host =~ /^[A-Za-z0-9][A-Za-z0-9.-]*\z/;
-    my ($err, @res) = getaddrinfo($host, '', {socktype => SOCK_STREAM});
-    return () if $err;
+    return @{$RESOLVED{$host} //= [lookup($host)]};
+}
+
+# One resolver call, cut off after 2 s, and after 10 s spent resolving in all: engine
+# probes run under a 30 s timeout. The unsafe handler interrupts the C call.
+my ($SPENT, $BUDGET, $PER_NAME) = (0, 10, 2);
+
+sub lookup {
+    my $host = shift;
+    my $left = $BUDGET - $SPENT;
+    return () if $left <= 0;
+    my $limit = $left < $PER_NAME ? $left : $PER_NAME;
+    my ($start, $err, @res) = (time);
+    my $old = POSIX::SigAction->new;
+    POSIX::sigaction(SIGALRM, POSIX::SigAction->new(sub { die "resolve timeout\n" }), $old);
+    my $ok = eval {
+        alarm $limit;
+        ($err, @res) = getaddrinfo($host, '', {socktype => SOCK_STREAM});
+        alarm 0;
+        1;
+    };
+    alarm 0;
+    POSIX::sigaction(SIGALRM, $old);
+    $SPENT += time - $start;
+    return () if !$ok || $err;
     return map {
         $_->{family} == AF_INET ? [AF_INET, (unpack_sockaddr_in($_->{addr}))[1]]
             : [AF_INET6, (unpack_sockaddr_in6($_->{addr}))[1]]
