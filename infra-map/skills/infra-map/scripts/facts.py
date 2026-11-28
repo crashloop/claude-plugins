@@ -19,6 +19,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 
 import bundle  # noqa: E402
+import changes  # noqa: E402
 import parsers  # noqa: E402
 import target as target_file  # noqa: E402
 
@@ -665,6 +666,11 @@ def main(argv=None):
         print('facts: no such run folder', file=sys.stderr)
         return EXIT_BAD
     try:
+        previous = changes.pick_previous(run_dir, args.previous, SCHEMA)
+    except changes.PreviousError as exc:
+        print(f'facts: {exc}; nothing written', file=sys.stderr)
+        return EXIT_BAD
+    try:
         doc = parse_run(run_dir, strict=args.strict)
     except bundle.Quarantined:
         print('facts: the run is quarantined; nothing written', file=sys.stderr)
@@ -673,8 +679,13 @@ def main(argv=None):
         print(f'facts: {exc}', file=sys.stderr)
         return EXIT_BAD
     _write_private(run_dir / 'facts.json', json.dumps(doc, sort_keys=True, indent=1) + '\n')
+    old = changes.read_facts(previous, SCHEMA) if previous else None
+    diff = changes.diff(old, doc)
+    _write_private(run_dir / 'changes.json', json.dumps(diff, sort_keys=True, indent=1) + '\n')
     print(f'facts: {len(doc["facts"])} facts, {len(doc["errors"])} parse errors')
-    print(f'written: {run_dir / "facts.json"}')
+    print(f'changes: {len(diff["added"])} added, {len(diff["removed"])} removed, '
+          f'{len(diff["changed"])} changed')
+    print(f'written: {run_dir / "facts.json"}, {run_dir / "changes.json"}')
     return EXIT_PARSE if doc['errors'] else EXIT_OK
 
 

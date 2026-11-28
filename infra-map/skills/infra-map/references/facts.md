@@ -9,8 +9,36 @@ python3 -I scripts/facts.py RUN_DIR [--lookups] [--refresh] [--previous STAMP] [
 
 Exit 0 done; 2 bad arguments, an unreadable run or a quarantined run (nothing written);
 5 parse errors recorded (facts still written). `--strict` re-raises parser exceptions.
-`--lookups`, `--refresh` and `--previous` are accepted and do nothing yet: every `lookups`
-entry is `off` and no `changes.json` is written.
+`--lookups` and `--refresh` are accepted and do nothing yet: every `lookups` entry is `off`.
+After `facts.json` it writes `RUN_DIR/changes.json` (§ "changes.json"), mode 0600.
+
+## changes.json (schema 1)
+
+`scripts/changes.py`; `sort_keys`, `indent=1`, secret like `facts.json`:
+
+```
+{schema: 1, run: stamp, previous: stamp|null, added: [id], removed: [id],
+ changed: [{id, fields: [{path, old, new} | {path, added, removed, added_count,
+                                             removed_count}]}]}
+```
+
+- The previous run is the `--previous STAMP` folder beside `RUN_DIR`, else the latest
+  folder named by an earlier stamp (`YYYYMMDDTHHMMSSZ`) with a readable `facts.json` of the
+  same schema and no `QUARANTINED`. A `--previous` stamp naming no such run exits 2 with
+  nothing written. With no previous run, `previous` is null and every list is empty.
+- Ids sorted; only `data` is compared, never `src`. `path` is dotted under `data`
+  (`smart.health`); objects are walked key by key, a missing or null object counts as `{}`.
+- A list field is compared as a multiset (order alone is no change): `added` in the new
+  list's order, `removed` in the old one's, at most 50 each; the counts are exact. A missing
+  or null list counts as `[]`. Any other difference is `{path, old, new}` (absent is null).
+- `NOISE` (counters, not changes): types `metric` and `connection` entirely; `coverage`
+  compares only `status` (`ONLY`) but its facts still count as added or removed; fields
+  `host.uptime_s`, `host.load`, `host.clock`, `host.mem_bytes`, `container.cpu_pct`,
+  `container.mem_bytes`, `container.size_rw`, `interface.rx_bytes`, `interface.tx_bytes`,
+  `process.count`, `process.cpu_pct`, `process.mem_bytes`, `log_summary.bytes`,
+  `log_summary.last`, `log_summary.lines`, `log_summary.traffic`, `filesystem.used`,
+  `filesystem.avail`, `filesystem.inodes_used`, `disk.smart.power_on_hours`,
+  `disk.smart.temperature`. Lookup facts compare like others.
 
 ## Document (schema 1)
 

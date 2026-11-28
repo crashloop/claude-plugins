@@ -339,13 +339,13 @@ def test_check_facts_rejects_bad_ids_and_unknown_types(tmp_path):
 
 def test_cli_writes_facts_json_and_exit_5_on_parse_errors(register, tmp_path):
     run = make_run(tmp_path / 'ok', [section('zz.ok', 'a\n')])
-    proc = _cli(run, '--lookups', '--refresh', '--previous', '20261126T100000Z')
+    proc = _cli(run, '--lookups', '--refresh')
     assert proc.returncode == 0, proc.stderr
     written = json.loads((run / 'facts.json').read_text(encoding='utf-8'))
     assert facts.check_facts(written) == []
     assert 'coverage:web/zz.ok' in written['facts']
     assert (run / 'facts.json').stat().st_mode & 0o777 == 0o600
-    assert not (run / 'changes.json').exists()
+    assert json.loads((run / 'changes.json').read_text(encoding='utf-8'))['previous'] is None
     assert _cli(tmp_path / 'nowhere').returncode == 2
     assert _cli(run, '--bogus').returncode == 2
 
