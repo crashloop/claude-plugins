@@ -94,6 +94,67 @@ my %QUERIES = (
         connections => ['/api/connections?columns=name&page=1&page_size=1'],
     },
 );
+# PostgreSQL inventory. A guarded part sets im_ok with a check that cannot fail, then reads
+# or prints a fixed note: a denied or missing relation would log an ERROR on the server.
+my $PG_USER_NS = q{n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'};
+my $PG_TOP = q{FROM pg_stat_statements WHERE query !~* 'passw'};    # no ALTER ROLE text
+my %PG_QUERIES = (
+    databases => [q{SELECT datname, CASE WHEN has_database_privilege(oid, 'CONNECT') THEN }
+                  . q{pg_database_size(oid) END, datallowconn, datistemplate FROM pg_database }
+                  . q{ORDER BY 1}],
+    roles => [q{SELECT rolname, rolsuper, rolcanlogin, rolreplication FROM pg_roles ORDER BY 1}],
+    role_passwords => [
+        q{SELECT coalesce(has_table_privilege(to_regclass('pg_catalog.pg_authid'), 'SELECT'), }
+        . q{false) AS im_ok \gset}, q{\if :im_ok},
+        q{SELECT rolname, coalesce(rolpassword, '') <> '' FROM pg_authid ORDER BY 1},
+        q{\else}, q{SELECT 'role passwords not read'}, q{\endif}],
+    hba => [
+        q{SELECT coalesce(has_table_privilege(to_regclass('pg_catalog.pg_hba_file_rules'), }
+        . q{'SELECT') AND has_function_privilege(to_regprocedure(}
+        . q{'pg_catalog.pg_hba_file_rules()'), 'EXECUTE'), false) AS im_ok \gset}, q{\if :im_ok},
+        q{SELECT line_number, type, array_to_string(database, ','), }
+        . q{array_to_string(user_name, ','), address, netmask, auth_method, error }
+        . q{FROM pg_hba_file_rules ORDER BY line_number},
+        q{\else}, q{SELECT 'pg_hba not read'}, q{\endif}],
+    settings => [q{SELECT name, setting, unit FROM pg_settings WHERE name IN }
+                 . q{('listen_addresses', 'ssl', 'max_connections', 'shared_buffers', }
+                 . q{'work_mem', 'log_min_duration_statement', 'password_encryption') ORDER BY 1}],
+    activity => [q{SELECT state, count(*) FROM pg_stat_activity GROUP BY 1 ORDER BY 1}],
+    replication_slots => [q{SELECT slot_name, slot_type, active, database }
+                          . q{FROM pg_replication_slots ORDER BY 1}],
+    statements => [
+        q{SELECT to_regclass('pg_stat_statements') IS NOT NULL AND }
+        . q{current_setting('pg_stat_statements.max', true) IS NOT NULL AS im_ok, }
+        . q{EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('pg_stat_statements') }
+        . q{AND attname = 'total_exec_time') AS im_exec \gset}, q{\if :im_ok}, q{\if :im_exec},
+        q{SELECT calls, round(total_exec_time::numeric, 3), round(mean_exec_time::numeric, 3), }
+        . q{left(regexp_replace(query, '[[:space:]]+', ' ', 'g'), 500) } . $PG_TOP
+        . q{ ORDER BY total_exec_time DESC LIMIT 20},
+        q{\else},
+        q{SELECT calls, round(total_time::numeric, 3), round(mean_time::numeric, 3), }
+        . q{left(regexp_replace(query, '[[:space:]]+', ' ', 'g'), 500) } . $PG_TOP
+        . q{ ORDER BY total_time DESC LIMIT 20},
+        q{\endif}, q{\else}, q{SELECT 'statements not read'}, q{\endif}],
+    # Per database: rows start with current_database(), see %PER_DB.
+    schemas => [q{SELECT current_database(), n.nspname, count(*), }
+                . q{sum(pg_total_relation_size(c.oid)) FROM pg_class c JOIN pg_namespace n }
+                . qq{ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'm') AND $PG_USER_NS }
+                . q{GROUP BY 2 ORDER BY 2}],
+    tables => [q{SELECT current_database(), schemaname, relname, pg_total_relation_size(relid), }
+               . q{n_live_tup, n_dead_tup, seq_scan, idx_scan, last_autovacuum, last_analyze }
+               . q{FROM pg_stat_user_tables ORDER BY 4 DESC, 2, 3 LIMIT 200}],
+    no_pk => [q{SELECT current_database(), n.nspname, c.relname FROM pg_class c }
+              . qq{JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND }
+              . qq{$PG_USER_NS AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE }
+              . q{k.conrelid = c.oid AND k.contype = 'p') ORDER BY 2, 3 LIMIT 200}],
+);
+@{$QUERIES{postgres}}{keys %PG_QUERIES} = values %PG_QUERIES;
+# Names read again in each other database the login can open: the 20 largest, at most 3
+# failures (each leaves a server log line), none opened 15 s after the start: a light
+# probe has 30 s, and a client 10 s.
+my %PER_DB = (postgres => [qw(schemas tables no_pk)]);
+my ($DB_MAX, $DB_FAILS, $DB_BUDGET) = (20, 3, 15);
+my $PG_NO_STATEMENTS = "statements not read\n";
 # Names sent as one statement of their list: the index a picker gives for the version row.
 my %PICK = (mysql => {accounts => \&mysql_accounts_pick, replica => \&mysql_replica_pick});
 my %LOGIN = (redis => ['AUTH']);    # followed by the source's user, if any, and secret
@@ -189,10 +250,10 @@ sub url_record {
                   postgres => 'postgres', postgresql => 'postgres', pgsql => 'postgres',
                   redis => 'redis', rediss => 'redis', amqp => 'rabbitmq', amqps => 'rabbitmq');
     return () unless $url =~ m{^([a-z0-9]+)://(?:([^:@/]*)(?::([^@/]*))?@)?
-                                (\[[^\]/]+\]|[^:/?\#]*)(?::([0-9]+))?}x;
+                                (\[[^\]/]+\]|[^:/?\#]*)(?::([0-9]+))?(?:/([^/?\#]+))?}x;
     my $engine = $scheme{$1} // return ();
     return {engine => $engine, user => unescape($2), pass => unescape($3), host => $4,
-            port => $5};
+            port => $5, db => unescape($6)};
 }
 
 # Records from KEY=value pairs: an app's .env keys, or a container's environment.
@@ -209,13 +270,16 @@ sub env_records {
                         pass => $kv->{"${p}_PASSWORD"}} if defined $kv->{"${p}_PASSWORD"};
         }
         push @out, {engine => 'postgres', user => $kv->{POSTGRES_USER} // 'postgres',
-                    pass => $kv->{POSTGRES_PASSWORD}} if defined $kv->{POSTGRES_PASSWORD};
+                    pass => $kv->{POSTGRES_PASSWORD},
+                    db => $kv->{POSTGRES_DB} // $kv->{POSTGRES_USER} // 'postgres'}
+            if defined $kv->{POSTGRES_PASSWORD};
         push @out, {engine => 'rabbitmq', user => $kv->{RABBITMQ_DEFAULT_USER} // 'guest',
                     pass => $kv->{RABBITMQ_DEFAULT_PASS}} if defined $kv->{RABBITMQ_DEFAULT_PASS};
     }
     push @out, {engine => $pg ? 'postgres' : 'mysql', user => $kv->{DB_USERNAME} // $kv->{DB_USER},
                 pass => $kv->{DB_PASSWORD} // $kv->{DB_PASS}, host => $kv->{DB_HOST},
-                port => $kv->{DB_PORT}, socket => $kv->{DB_SOCKET}};
+                port => $kv->{DB_PORT}, socket => $kv->{DB_SOCKET},
+                db => $kv->{DB_DATABASE} // $kv->{DB_NAME}};
     push @out, url_record($kv->{DATABASE_URL});
     push @out, {engine => 'redis', user => $kv->{REDIS_USERNAME},
                 pass => $kv->{REDIS_PASSWORD} // $kv->{REDIS_PASS}, host => $kv->{REDIS_HOST},
@@ -259,19 +323,20 @@ sub parse_drupal {
     my $text = shift;
     return () unless php_code($text) =~ /\$databases\b/;
     my %v = first_values($text,
-        qr/'(username|password|host|port|driver)'\s*=>\s*'([^']*)'/);
+        qr/'(username|password|host|port|driver|database)'\s*=>\s*'([^']*)'/);
     my $engine = ($v{driver} // 'mysql') =~ /pgsql/ ? 'postgres'
         : ($v{driver} // 'mysql') =~ /mysql/ ? 'mysql' : return ();
     return {engine => $engine, user => $v{username}, pass => $v{password}, host => $v{host},
-            port => $v{port}};
+            port => $v{port}, db => $v{database}};
 }
 
 sub parse_joomla {
     my $text = shift;
     return () unless $text =~ /class\s+JConfig\b/;
-    my %v = first_values($text, qr/public\s+\$(host|user|password|dbtype)\s*=\s*'([^']*)'/);
+    my %v = first_values($text, qr/public\s+\$(host|user|password|dbtype|db)\s*=\s*'([^']*)'/);
     my $engine = ($v{dbtype} // '') =~ /pgsql|postgres/ ? 'postgres' : 'mysql';
-    return {engine => $engine, user => $v{user}, pass => $v{password}, host => $v{host}};
+    return {engine => $engine, user => $v{user}, pass => $v{password}, host => $v{host},
+            db => $v{db}};
 }
 
 sub parse_pma {
@@ -779,7 +844,8 @@ sub pg_call {
     my ($src, $address) = @$try{qw(src address)};
     my ($host, $port) = $address =~ m{^(/.*)/\.s\.PGSQL\.([0-9]+)\z} ? ("$ROOT$1", $2)
         : split_address($address);
-    my %env = (base_env(), PGHOST => $host, PGPORT => $port, PGDATABASE => 'postgres',
+    my %env = (base_env(), PGHOST => $host, PGPORT => $port,
+               PGDATABASE => $try->{db} // 'postgres',
                PGCONNECT_TIMEOUT => 5,
                PGOPTIONS => '-c default_transaction_read_only=on -c statement_timeout=5s');
     my $user = $src->{kind} eq 'peer' ? 'postgres' : $src->{user};
@@ -871,7 +937,7 @@ sub sql_input {
     my $pick = $PICK{$ENGINE} // {};
     my ($at) = grep { $pick->{$names->[$_]} } 0 .. $#$names;
     my @now = defined $at ? @$names[0 .. $at - 1] : @$names;
-    my $rest = join '', map { "$_;\n" } @{$LIMITS{$ENGINE} // []},
+    my $rest = join '', map { sql_line($_) } @{$LIMITS{$ENGINE} // []},
         map({ ("SELECT '## $_'", @{$QUERIES{$ENGINE}{$_}}) } @now),
         defined $at ? "SELECT '## $names->[$at]'" : ();
     return [$gate, $rest] unless defined $at;
@@ -879,7 +945,7 @@ sub sql_input {
     my $later = sub {
         my ($row) = $_[0] =~ /^## version\n([^\n]*)/m;
         my @todo = @$names[$at .. $#$names];
-        return join '', map { "$_;\n" } map {
+        return join '', map { sql_line($_) } map {
             my $list = $QUERIES{$ENGINE}{$todo[$_]};
             ($_ ? "SELECT '## $todo[$_]'" : (),
              $pick->{$todo[$_]} ? $list->[$pick->{$todo[$_]}->($row // '')] : @$list)
@@ -887,6 +953,10 @@ sub sql_input {
     };
     return [$gate, $rest, [$names->[$at], $later]];
 }
+
+# One statement line on a client's stdin. A psql meta-command line (`\if`, or a query
+# ending in `\gset`) takes no `;`.
+sub sql_line { return $_[0] =~ m{^\\|\\gset\z} ? "$_[0]\n" : "$_[0];\n" }
 
 # The pickers' version row is the first line of `## version`: `8.0.36-...`, `10.6.2-MariaDB`.
 sub mysql_at_least {
@@ -926,8 +996,8 @@ sub sql_parts {
 # MySQL and PostgreSQL: one client per attempt, the first that reaches the markers wins.
 sub sql_session {
     my ($plan, $names, $client) = @_;
-    my $failed = 0;
-    for my $try (@$plan) {
+    my ($failed, @queue) = (0, @$plan);
+    while (my $try = shift @queue) {
         last if $failed >= $CAP;
         my @call = $ENGINE eq 'mysql' ? mysql_call($client, $try) : pg_call($client, $try);
         my ($status, $text) = run_client($call[0], $call[1], sql_input($names), @call[2, 3]);
@@ -940,8 +1010,73 @@ sub sql_session {
         }
         $failed++;
         return {failed => $failed, reason => 'timeout'} if $status eq 'timeout';
+        unshift @queue, {%$try, db => $try->{src}{db}} if pg_db_refused($try, $text);
     }
     return {failed => $failed, reason => $failed ? 'login failed' : 'no credential'};
+}
+
+# True when psql was refused the `postgres` database itself, and the source names its own:
+# that source is tried once more there. The text is read here only, never printed.
+sub pg_db_refused {
+    my ($try, $text) = @_;
+    my $db = $try->{src}{db} // '';
+    return 0 unless $ENGINE eq 'postgres' && !defined $try->{db} && length $db
+        && $db ne 'postgres';
+    return $text =~ /database "postgres" does not exist/
+        || $text =~ /permission denied for database/
+        || $text =~ /no pg_hba\.conf entry .*database "postgres"/;
+}
+
+# The databases to open after the main session: connectable, not templates, sized (CONNECT
+# granted), the 20 largest, the connection database left out. Unsafe names are refused.
+sub pg_other_dbs {
+    my $r = shift;
+    my ($part) = grep { $_->[0] eq 'databases' } @{$r->{parts}};
+    my $current = $r->{db} // 'postgres';
+    my @rows = grep { @$_ == 4 && $_->[1] =~ /^[0-9]+\z/ && $_->[2] eq 't' && $_->[3] eq 'f' }
+        map { [split /\t/, $_, -1] } split /\n/, $part ? $part->[1] : '';
+    my @top = grep { defined }
+        (sort { $b->[1] <=> $a->[1] || $a->[0] cmp $b->[0] } @rows)[0 .. $DB_MAX - 1];
+    return grep { $_ ne $current } map { $_->[0] } @top;
+}
+
+# The per-database names in each other database, one psql each with the working source;
+# rows are appended to the main session's parts. Returns [name, reason] of those not read.
+sub pg_databases {
+    my ($r, $names, $client) = @_;
+    my %want = map { $_ => 1 } @$names;
+    my @per = grep { $want{$_} } @{$PER_DB{postgres}};
+    return [] unless @per && $want{databases};
+    my %part = map { $_->[0] => $_ } @{$r->{parts}};
+    my ($fails, @not) = (0);
+    for my $db (pg_other_dbs($r)) {
+        if ($db =~ /[\x00-\x1f\x7f=]|:\/\//) { push @not, [$db, 'name refused']; next }
+        if ($fails >= $DB_FAILS || time - $^T >= $DB_BUDGET) {
+            push @not, [$db, 'not opened'];
+            next;
+        }
+        # pg_stat_statements covers the cluster: read from the first database that has it.
+        my @names = (@per, ($part{statements} // [0, ''])->[1] eq $PG_NO_STATEMENTS
+                     ? 'statements' : ());
+        my @call = pg_call($client, {%$r, db => $db});
+        my ($status, $text) = run_client($call[0], $call[1], sql_input(\@names), @call[2, 3]);
+        if ($status eq 'fail' || $text !~ /^## \Q$per[0]\E$/m) {
+            $fails++;
+            push @not, [$db, $status eq 'timeout' ? 'timeout' : 'connection failed'];
+            next;
+        }
+        for (@{sql_parts($text, \@names)}) {
+            if ($_->[0] ne 'statements') {
+                $part{$_->[0]}[1] .= $_->[1];
+            } elsif ($_->[1] ne $PG_NO_STATEMENTS) {
+                $part{statements}[1] = $_->[1];
+            }
+        }
+        next if $status eq 'done';
+        $fails++;
+        push @not, [$db, 'timeout'];
+    }
+    return \@not;
 }
 
 # Buffered socket reads: {sock, buf}. Each returns undef at end of stream or past the cap.
@@ -1234,7 +1369,9 @@ sub query {
             print "## $ENGINE not queried: $r->{reason}\n";
             next;
         }
-        print_parts($r->{parts}, $pattern);
+        my $not = $ENGINE eq 'postgres' && !$r->{cut} ? pg_databases($r, $names, $client) : [];
+        print_parts([@{$r->{parts}}, @$not ? ['database not read',
+                     join '', map { esc($_->[0]) . "\t$_->[1]\n" } @$not] : ()], $pattern);
         print "## rest not read: timeout\n" if $r->{cut};
     }
 }

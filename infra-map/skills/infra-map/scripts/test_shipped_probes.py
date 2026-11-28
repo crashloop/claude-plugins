@@ -84,6 +84,7 @@ SERVICES = {
     'svc.rabbitmq': ('both', 'prefer', 'full', ('perl',)),
     'svc.openvpn': ('both', 'prefer', 'full', ('openvpn',)),
     'svc.rsyncd': ('both', 'prefer', 'full', ()),
+    'svc.postgres': ('both', 'prefer', 'full', ('psql',)),
     'svc.supervisor': ('both', 'prefer', 'full', ()),
     'svc.redis': ('both', 'prefer', 'full', ('perl',)),
 }

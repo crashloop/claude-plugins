@@ -1266,6 +1266,265 @@ def test_every_sidecar_constant_is_in_its_reviewed_list(engine):
         assert listed == sent
 
 
+# PostgreSQL inventory (#32). A fake psql that also runs the meta-commands the sidecar sends
+# (`\gset`, `\if`, `\else`, `\endif`) and answers per database (`PGDATABASE`).
+
+FAKE_PSQL = r'''#!@PY@
+import json, os, re, sys
+with open(@CONF@, encoding='utf-8') as f:
+    conf = json.load(f)
+db, password = os.environ.get('PGDATABASE'), os.environ.get('PGPASSWORD')
+def log(stdin):
+    with open(@LOG@, 'a', encoding='utf-8') as f:
+        f.write(json.dumps({'argv': sys.argv, 'env': dict(os.environ), 'stdin': stdin}) + '\n')
+if password not in conf['accept']:
+    log('')
+    print('psql: error: FATAL:  password authentication failed for user', file=sys.stderr)
+    sys.exit(2)
+if db in conf['refuse']:
+    log('')
+    print('psql: error: FATAL:  ' + conf['refuse'][db], file=sys.stderr)
+    sys.exit(2)
+def answer(stmt):
+    return conf['answers'].get(f'{db}|{stmt}', conf['answers'].get(stmt))
+stdin, active, vars_ = '', [True], {}
+for line in sys.stdin:
+    stdin += line
+    stmt = line.strip()
+    if stmt.startswith('\\if '):
+        active.append(active[-1] and vars_.get(stmt.split(':', 1)[1]) == 't')
+    elif stmt == '\\else':
+        active[-1] = not active[-1] and active[-2]
+    elif stmt == '\\endif':
+        active.pop()
+    elif not active[-1]:
+        continue
+    elif stmt.endswith(' \\gset'):
+        values = (answer(stmt) or '').split('\t')
+        vars_.update(zip(re.findall(r' AS (\w+)', stmt), values))
+    elif re.fullmatch(r"SELECT '(## [a-z_]+)';", stmt):
+        print(stmt[8:-2])
+    elif re.fullmatch(r"SELECT '([a-z_ ]+ not read)';", stmt):
+        print(stmt[8:-2])
+    elif answer(stmt.rstrip(';')) is not None:
+        if answer(stmt.rstrip(';')):
+            print(answer(stmt.rstrip(';')))
+    else:
+        print('ERROR:  unknown statement', file=sys.stderr)
+log(stdin)
+'''
+
+
+def pg_stmt(prefix):
+    """The one listed postgres statement that starts with the prefix."""
+    listed = probecmds.read_statements(HERE / 'probes' / 'pg-statements.txt')
+    found = [s for s in listed if s.startswith(prefix)]
+    assert len(found) == 1, prefix
+    return found[0]
+
+
+PG_DATABASES = pg_stmt('SELECT datname,')
+PG_ROLES = pg_stmt('SELECT rolname, rolsuper')
+PG_AUTHID_OK = pg_stmt("SELECT coalesce(has_table_privilege(to_regclass('pg_catalog.pg_authid')")
+PG_AUTHID = pg_stmt('SELECT rolname, coalesce(rolpassword')
+PG_HBA_OK = pg_stmt("SELECT coalesce(has_table_privilege(to_regclass('pg_catalog.pg_hba")
+PG_HBA = pg_stmt('SELECT line_number,')
+PG_STATEMENTS_OK = pg_stmt("SELECT to_regclass('pg_stat_statements')")
+PG_TOP_EXEC = pg_stmt('SELECT calls, round(total_exec_time')
+PG_TOP_OLD = pg_stmt('SELECT calls, round(total_time')
+PG_SCHEMAS = pg_stmt('SELECT current_database(), n.nspname, count(*)')
+PG_TABLES = pg_stmt('SELECT current_database(), schemaname')
+PG_NO_PK = pg_stmt('SELECT current_database(), n.nspname, c.relname')
+PG_NAMES = ('databases', 'roles', 'role_passwords', 'hba', 'settings', 'activity',
+            'replication_slots', 'statements', 'schemas', 'tables', 'no_pk')
+
+
+def pg_answers(databases, **extra):
+    """Answers of a made-up cluster: the databases rows, then per-database rows."""
+    answers = {PG_VERSION: ANSWERS[PG_VERSION], PG_DATABASES: databases,
+               PG_ROLES: 'app\tf\tt\tf', PG_AUTHID_OK: 'f', PG_HBA_OK: 'f',
+               PG_STATEMENTS_OK: 'f\tf', PG_SCHEMAS: '', PG_TABLES: '', PG_NO_PK: ''}
+    for stmt in pg_stmt('SELECT name, setting'), pg_stmt('SELECT state'), \
+            pg_stmt('SELECT slot_name'):
+        answers[stmt] = ''
+    answers.update(extra)
+    return answers
+
+
+@contextlib.contextmanager
+def fake_psql(root, accept, answers, refuse=None):
+    """A bin folder holding the fake psql; yields a function that reads its calls."""
+    bin_ = root.parent / f'{root.name}.pgbin'
+    bin_.mkdir()
+    conf, log = bin_ / 'conf.json', bin_ / 'calls.jsonl'
+    conf.write_text(json.dumps({'accept': list(accept), 'answers': answers,
+                                'refuse': refuse or {}}), encoding='utf-8')
+    text = (FAKE_PSQL.replace('@PY@', sys.executable).replace('@CONF@', repr(str(conf)))
+            .replace('@LOG@', repr(str(log))))
+    (bin_ / 'psql').write_text(text, encoding='utf-8')
+    (bin_ / 'psql').chmod(0o755)
+
+    def calls():
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+    try:
+        yield bin_, calls
+    finally:
+        shutil.rmtree(bin_)
+
+
+def pg_app(root, extra=''):
+    fake_proc(root, **NET)
+    put(root, '/srv/a/.env', 'DB_CONNECTION=pgsql\nDB_HOST=127.0.0.1\nDB_DATABASE=shop\n'
+        f'DB_USERNAME=app\nDB_PASSWORD=PLANTED_pg\n{extra}')
+
+
+def test_postgres_guards_send_meta_commands_and_fixed_notes(tmp_path):
+    pg_app(tmp_path)
+    answers = pg_answers('postgres\t7000000\tt\tf')
+    with fake_psql(tmp_path, ['PLANTED_pg'], answers) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', *PG_NAMES, path=bin_)
+        got = calls()
+    no_secret('PLANTED', code, out, err, got)
+    assert len(got) == 1
+    stdin = got[0]['stdin'].splitlines()
+    # Meta-command lines take no `;`, statements do.
+    at = stdin.index("SELECT '## role_passwords';")
+    assert stdin[at:at + 7] == [
+        "SELECT '## role_passwords';", PG_AUTHID_OK, '\\if :im_ok', PG_AUTHID + ';', '\\else',
+        "SELECT 'role passwords not read';", '\\endif']
+    block = dict(servers(out)[0])
+    assert block['role_passwords'] == ['role passwords not read']
+    assert block['hba'] == ['pg_hba not read']
+    assert block['statements'] == ['statements not read']
+    assert block['roles'] == ['app\tf\tt\tf']
+    assert 'database not read' not in block
+
+
+def test_postgres_guards_read_when_allowed_and_pick_the_column(tmp_path):
+    pg_app(tmp_path)
+    answers = pg_answers('postgres\t7000000\tt\tf', **{
+        PG_AUTHID_OK: 't', PG_AUTHID: 'app\tt', PG_HBA_OK: 't',
+        PG_HBA: '1\tlocal\tall\tpostgres\t\t\tpeer\t', PG_STATEMENTS_OK: 't\tf',
+        PG_TOP_OLD: '9\t12.5\t1.389\tSELECT $1'})
+    with fake_psql(tmp_path, ['PLANTED_pg'], answers) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', *PG_NAMES, path=bin_)
+    assert code == 0, err
+    block = dict(servers(out)[0])
+    assert block['role_passwords'] == ['app\tt']
+    assert block['hba'] == ['1\tlocal\tall\tpostgres\t\t\tpeer\t']
+    assert block['statements'] == ['9\t12.5\t1.389\tSELECT $1']
+
+
+def test_postgres_opens_other_databases_and_appends_their_rows(tmp_path):
+    pg_app(tmp_path)
+    databases = '\n'.join(['postgres\t7000000\tt\tf', 'shop\t90000000\tt\tf',
+                           'blog\t20000000\tt\tf', 'template1\t7000000\tt\tt',
+                           'template0\t7000000\tf\tt', 'closed\t\tt\tf',
+                           'odd=name\t50000000\tt\tf'])
+    answers = pg_answers(databases, **{
+        f'postgres|{PG_TABLES}': 'postgres\tpublic\tt0\t8192\t1\t0\t0\t0\t\t',
+        f'shop|{PG_TABLES}': 'shop\tpublic\torders\t81920\t50\t2\t3\t4\t\t',
+        f'blog|{PG_NO_PK}': 'blog\tpublic\tlog',
+        f'blog|{PG_STATEMENTS_OK}': 't\tt', PG_TOP_EXEC: '3\t9.0\t3.0\tSELECT $1'})
+    with fake_psql(tmp_path, ['PLANTED_pg'], answers) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', *PG_NAMES, path=bin_)
+        got = calls()
+    no_secret('PLANTED', code, out, err, got)
+    # The connection database, then the others by size; templates, a database without
+    # CONNECT (no size) and a name with `=` are never opened.
+    assert [c['env']['PGDATABASE'] for c in got] == ['postgres', 'shop', 'blog']
+    markers = [re.findall(r"^SELECT '## (\w+)';$", c['stdin'], re.M) for c in got[1:]]
+    # pg_stat_statements is looked for until a database has it.
+    assert markers == [['schemas', 'tables', 'no_pk', 'statements']] * 2
+    block = dict(servers(out)[0])
+    assert block['tables'] == ['postgres\tpublic\tt0\t8192\t1\t0\t0\t0\t\t',
+                               'shop\tpublic\torders\t81920\t50\t2\t3\t4\t\t']
+    assert block['no_pk'] == ['blog\tpublic\tlog']
+    assert block['statements'] == ['3\t9.0\t3.0\tSELECT $1']
+    assert block['database not read'] == ['odd=name\tname refused']
+    assert [t for t, _ in servers(out)[0]][-2:] == ['database not read', 'scrubbed']
+
+
+def test_postgres_opens_the_20_largest_and_stops_after_3_failures(tmp_path):
+    pg_app(tmp_path)
+    databases = '\n'.join(f'db{n:02d}\t{1000 - n}\tt\tf' for n in range(25))
+    with fake_psql(tmp_path, ['PLANTED_pg'], pg_answers(databases)) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', *PG_NAMES, path=bin_)
+        got = calls()
+    assert code == 0, err
+    assert [c['env']['PGDATABASE'] for c in got[1:]] == [f'db{n:02d}' for n in range(20)]
+    assert 'database not read' not in dict(servers(out)[0])
+    refuse = {f'db{n:02d}': 'no pg_hba.conf entry' for n in (0, 1, 2)}
+    with fake_psql(tmp_path, ['PLANTED_pg'], pg_answers(databases), refuse) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', *PG_NAMES, path=bin_)
+        got = calls()
+    assert code == 0, err
+    assert len(got) == 4
+    block = dict(servers(out)[0])
+    assert block['login'] == ['app-env\t/srv/a/.env\t0\t127.0.0.1:5432']
+    assert block['database not read'] == (
+        [f'db{n:02d}\tconnection failed' for n in (0, 1, 2)]
+        + [f'db{n:02d}\tnot opened' for n in range(3, 20)])
+
+
+@pytest.mark.parametrize('refusal', ['database "postgres" does not exist',
+                                     'permission denied for database "postgres"'])
+def test_postgres_falls_back_to_the_source_database(tmp_path, refusal):
+    pg_app(tmp_path)
+    answers = pg_answers('shop\t9000\tt\tf')
+    with fake_psql(tmp_path, ['PLANTED_pg'], answers, {'postgres': refusal}) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', 'databases', path=bin_)
+        got = calls()
+    no_secret('PLANTED', code, out, err, got)
+    assert [c['env']['PGDATABASE'] for c in got] == ['postgres', 'shop']
+    assert refusal not in out
+    block = dict(servers(out)[0])
+    assert block['login'] == ['app-env\t/srv/a/.env\t1\t127.0.0.1:5432']
+    assert block['databases'] == ['shop\t9000\tt\tf']
+
+
+def test_postgres_no_fallback_on_a_wrong_password_or_without_a_database(tmp_path):
+    pg_app(tmp_path)
+    with fake_psql(tmp_path, ['other'], pg_answers('')) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', path=bin_)
+        assert [c['env']['PGDATABASE'] for c in calls()] == ['postgres']
+    assert code == 0 and 'login failed' in out, err
+    put(tmp_path, '/srv/a/.env', 'DB_CONNECTION=pgsql\nDB_HOST=127.0.0.1\nDB_PASSWORD=PLANTED_pg\n')
+    refuse = {'postgres': 'database "postgres" does not exist'}
+    with fake_psql(tmp_path, ['PLANTED_pg'], pg_answers(''), refuse) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', path=bin_)
+        assert [c['env']['PGDATABASE'] for c in calls()] == ['postgres']
+    assert code == 0 and 'login failed' in out, err
+
+
+@pytest.mark.parametrize('rel, text, db', [
+    ('/srv/a/.env', 'DATABASE_URL=postgres://u:PLANTED_pg@127.0.0.1:5432/fromurl\n',
+     'fromurl'),
+    ('/srv/a/.env', 'DB_CONNECTION=pgsql\nDB_HOST=127.0.0.1\nDB_NAME=fromname\n'
+     'DB_PASSWORD=PLANTED_pg\n', 'fromname'),
+    ('/var/www/cms/sites/default/settings.php',
+     "<?php\n$databases['default']['default'] = ['database' => 'drupaldb', 'username' => 'u',"
+     " 'password' => 'PLANTED_pg', 'host' => '127.0.0.1', 'driver' => 'pgsql'];\n",
+     'drupaldb'),
+    ('/var/www/j/configuration.php', "<?php\nclass JConfig {\npublic $dbtype = 'pgsql';\n"
+     "public $host = '127.0.0.1';\npublic $user = 'u';\npublic $password = 'PLANTED_pg';\n"
+     "public $db = 'joomladb';\n}\n", 'joomladb'),
+    ('/proc/1/environ', 'POSTGRES_USER=pgowner\0POSTGRES_PASSWORD=PLANTED_pg\0', 'pgowner'),
+])
+def test_each_config_shape_names_its_database(tmp_path, rel, text, db):
+    fake_proc(tmp_path, tcp=[('127.0.0.1', 5432, '0A')], **NET)
+    put(tmp_path, rel, text)
+    refuse = {'postgres': 'database "postgres" does not exist'}
+    with fake_psql(tmp_path, ['PLANTED_pg'], pg_answers(''), refuse) as (bin_, calls):
+        code, out, err = run_query(tmp_path, 'postgres', path=bin_)
+        got = calls()
+    no_secret('PLANTED', code, out, err, got)
+    assert db not in out
+    assert [c['env']['PGDATABASE'] for c in got] == ['postgres', db]
+
+
 # Redis inventory (#33): INFO all, CONFIG GET of named keys, SLOWLOG LEN.
 
 REDIS_KEYS = ('bind', 'protected-mode', 'maxmemory', 'maxmemory-policy', 'save', 'appendonly',

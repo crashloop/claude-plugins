@@ -83,11 +83,16 @@ session; PostgreSQL `default_transaction_read_only`) under a 10 s alarm per clie
 sends only constants listed in `probes/mysql-statements.txt`, `pg-statements.txt`,
 `redis-commands.txt` and `rabbitmq-paths.txt`. A name with several listed statements
 (MySQL `accounts` and `replica`) sends one, picked from the `## version` row: the sidecar
-waits for that name's marker before it sends it and the names after. Its `query` output: the discovery parts,
-then per server `## endpoint ENGINE ADDRESS`, `## login` (kind, file, failed logins,
+waits for that name's marker before it sends it and the names after. Its `query` output:
+the discovery parts, then per server `## endpoint ENGINE ADDRESS`, `## login` (kind, file, failed logins,
 address), an optional `## not tried`, one `## NAME` part per constant (Redis: `## NAME not
 read: COMMAND unavailable` when the server refuses one, with no error text) and `## scrubbed`;
-or `## ENGINE not queried: REASON`.
+or `## ENGINE not queried: REASON`. PostgreSQL logs in to database `postgres`, else (when
+that database is refused) to the one the source names. It then opens the 20 largest other
+databases, one psql each, none after 15 s and none after 3 failures, and appends their
+rows; `## database not read` lists the rest. Guarded reads (`pg_authid`,
+`pg_hba_file_rules`, `pg_stat_statements`) use psql `\gset` and `\if` (psql 10 or later),
+so a denied relation prints a fixed note and logs no server error.
 
 ## Stream protocol 1
 

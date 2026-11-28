@@ -200,10 +200,17 @@ files is keyed by its main file (`log_summary:S//var/log/auth.log`).
   maxmemory_policy, persistence {}, keyspace {db: {keys, expires}}, connected_clients,
   slowlog_len, config {}, requirepass_set, endpoint, identity (run_id), credential,
   failed_logins
+- `postgres:S`: the socket or loopback PostgreSQL server (`svc.postgres`): version, databases
+  [], total_bytes, largest [], tables_no_pk [], roles [], hba, settings {}, activity {},
+  replication_slots [], statements, plus endpoint, identity, credential and failed_logins
 - `db_remote:S/<engine>/<host>:<port>`: a database or broker reached over a docker network
   (any `## endpoint` of the `db.pl` sidecar that is not a socket or loopback address; those
   fill `<engine>:S`). The engine's data fields, plus endpoint, identity, credential
-  {kind, file} (never the secret) and failed_logins
+  {kind, file} (never the secret) and failed_logins. Key rule, the same for every engine
+  (`services._db_remote_key`): `<host>` is the host the config wrote for that endpoint
+  (`db`, so a container restart on a new address keeps the id), else the address's host
+  (IPv6 in brackets); a second local server keyed by its address, a socket by its path;
+  a second address under one key is a coverage note, not a second fact
 - `vpn:S//<config path>`: proto, port, dev, server, options {}, hooks {}, status, clients,
   bytes_received, bytes_sent, running
 - `rsyncd:S`: log_file, modules [{name, path, read_only, auth, hosts_allow}], secrets
@@ -336,7 +343,7 @@ One line per module: the probes it registers and the fields it fills.
   data_bytes, index_bytes}], remote_accounts [{user, host}], counters, settings,
   credentials_needed, credential_files {path: state} (queried fields null when
   credentials are needed); through the `db.pl` sidecar (the first socket or loopback
-  server; every other server fills `db_remote:S/mysql/<address>` with the same fields but
+  server; every other server fills `db_remote:S/mysql/<host>:<port>` with the same fields but
   credential_files) largest (200) adds free_bytes, collation, created, updated (server
   time, no offset), plus tables_no_pk [{schema, table, engine}], myisam [{schema, table}],
   accounts [{user, host, plugin, locked, password_expired, empty_password, super, grant,
@@ -345,7 +352,7 @@ One line per module: the probes it registers and the fields it fills.
   digests [{schema, text, calls, total_ms, mean_ms}] (top 20), endpoint, identity
   (`server_uuid`, MariaDB `server_uid`), credential {kind, file}, failed_logins and
   not_queried (the sidecar's reason); fields a server did not answer stay null;
-  `rabbitmq` (and `db_remote:S/rabbitmq/<address>` for a server
+  `rabbitmq` (and `db_remote:S/rabbitmq/<host>:<port>` for a server
   that is not local) from the `db.pl` management API output: queried (an API reply was
   read), reason (the `not queried` reason), version, vhosts [name], users (count),
   user_list [{name, tags []}], queues [{name, vhost, messages, consumers, durable, state,
@@ -359,8 +366,25 @@ One line per module: the probes it registers and the fields it fills.
   script}, status, certificates, clients, bytes_received, bytes_sent, running (null
   without pgrep); `rsyncd` log_file, modules [{name, path, read_only, auth, hosts_allow,
   secrets_file, file}], secrets [{path, mode, state}].
+  `svc.postgres` (the `db.pl` sidecar's query output) → `postgres:S` for the socket or
+  loopback server (the first queried one; other local ones in other_endpoints) and
+  `db_remote:S/postgres/<host>:<port>` for each other one: endpoint, identity
+  (`system_identifier`), credential {kind, file}, failed_logins, queried, reason (the
+  `not queried` text), partial (cut by a timeout), not_tried [{kind, file, reason}],
+  other_endpoints [{endpoint, queried, reason, failed_logins}], notes (fixed texts such as
+  `role passwords not read`, `pg_hba not read`, `statements not read`, `<part>: client
+  error`), scrubbed, version (`16.4`), databases [{name, bytes (null without CONNECT),
+  allow_connections, template}], total_bytes, roles [{name, superuser, login, replication,
+  password_set (null when not read)}], hba [{line, type, databases, users, address,
+  netmask, method, error}], settings {name: {setting, unit}}, activity {state or `none`:
+  count}, replication_slots [{name, type, active, database}], statements (top 20 by total
+  time) [{calls, total_ms, mean_ms, query}], schemas [{database, schema, tables, bytes}],
+  largest (200) [{database, schema, table, bytes, live_rows, dead_rows, seq_scan,
+  idx_scan, last_autovacuum, last_analyze (UTC `Z`)}], tables_no_pk (200) [{database,
+  schema, table}], databases_not_read [{name, reason}]; `db_remote` adds engine and name.
+  A field the sidecar did not print is null.
   `svc.redis` (db.pl output) → `redis:S` for the first socket or loopback server, else
-  `db_remote:S/redis/<address>` (+ engine, local): endpoint, name (as a config wrote it),
+  `db_remote:S/redis/<host>:<port>` (+ engine, local): endpoint, name (as a config wrote it),
   queried, reason (of `redis not queried`), identity (run_id), credential {kind, file},
   failed_logins, requirepass_set (true after `-NOAUTH`, false when `none` worked, null when
   unknown), version, run_id, mode, role, uptime_s, config_file, connected_clients,
