@@ -152,6 +152,29 @@ def test_tls_files_and_openvpn_merge_one_path():
     assert fact['data']['key_mode'] is None
 
 
+def test_openvpn_unreadable_certificate_leaves_tls_files_values():
+    path = '/etc/openvpn/server/ca.crt'
+    vpn = '\n'.join([f'## certificate {path}', 'Could not read certificate from <stdin>', ''])
+    tls = '\n'.join([
+        f'## certificate {path}', 'subject=CN = Example VPN CA',
+        'issuer=CN = Example VPN CA', 'notBefore=Jan  1 00:00:00 2025 GMT',
+        'notAfter=Dec 31 23:59:59 2034 GMT', ''])
+    fs = parse_sections([section('svc.openvpn', vpn), section('svc.tls_files', tls)])
+    fact = fs.get(f'certificate:web/{path}')
+    assert fact['src']['probes'] == ['svc.tls_files']
+    assert fact['data']['subject'] == 'CN = Example VPN CA'
+    assert fact['data']['not_after'] == '2034-12-31T23:59:59Z'
+
+
+def test_weblogs_repeated_log_path_first_wins_and_is_noted():
+    text = '\n'.join([
+        '## log /var/log/nginx/access.log', '1764230400 500 /var/log/nginx/access.log',
+        '## log /var/log/nginx/access.log', '1764230400 900 /var/log/nginx/access.log', ''])
+    fs = parse_sections([section('svc.weblogs', text)])
+    assert _data(fs, 'log_summary:web//var/log/nginx/access.log')['bytes'] == 500
+    assert 'repeated log path' in _data(fs, 'coverage:web/svc.weblogs')['notes']
+
+
 def test_weblogs_summary():
     fs = parse_sections([_sec('svc.weblogs')], identity='base.identity')
     access = _data(fs, 'log_summary:web//var/log/nginx/access.log')
@@ -196,6 +219,18 @@ def test_php_version_modules_settings_pools():
          'file': '/etc/php/8.2/fpm/pool.d/www.conf'},
         {'name': 'shop', 'listen': '127.0.0.1:9001', 'user': 'shop', 'ini': ini,
          'file': '/etc/php/8.2/fpm/pool.d/shop.conf'}]
+
+
+def test_php_startup_warnings_skip_version_and_modules():
+    warn = 'PHP Warning:  Module "mysqli" is already loaded in Unknown on line 0'
+    text = '\n'.join([
+        '## version', warn, 'PHP 8.2.7 (cli) (built: Jun  9 2026 10:00:00) (NTS)',
+        '## modules', warn, 'PHP Notice:  Something odd in Unknown on line 0',
+        'Warning: Module "curl" is already loaded in Unknown on line 0',
+        '[PHP Modules]', 'Core', 'mysqli', ''])
+    data = _data(parse_sections([section('svc.php', text)]), 'php:web')
+    assert data['version'] == '8.2.7'
+    assert data['modules'] == ['Core', 'mysqli']
 
 
 def test_php_pool_ini_of_docker_and_rpm_layouts():

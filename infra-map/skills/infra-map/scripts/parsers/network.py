@@ -278,13 +278,15 @@ def listener_ports(facts, scope):
 
 def _ss_connection(line, number, _ports):
     words = line.split()
-    if len(words) != 4 or not words[0].isdigit():
+    if len(words) < 4 or not words[0].isdigit():
         raise ParseError(number, 'connections: bad line')
-    side, _, port = words[3].partition(':')
+    side, _, port = words[-1].partition(':')
     if side not in ('local', 'remote') or not port.isdigit():
         raise ParseError(number, 'connections: bad port')
-    process = None if words[1] == '-' else words[1]
-    return process, _address(words[2]), side, int(port), int(words[0])
+    # The process name (ss users:) may hold spaces: it is every word between count and peer.
+    name = ' '.join(words[1:-2])
+    process = None if name == '-' else name
+    return process, _address(words[-2]), side, int(port), int(words[0])
 
 
 def _proc_connection(line, number, ports):

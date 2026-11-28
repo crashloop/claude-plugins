@@ -161,6 +161,23 @@ def test_connections_proc_use_listener_ports():
     assert len(fs.of_type('connection')) == 3
 
 
+def test_connections_process_name_with_spaces():
+    text = ('## count process peer port\n'
+            '     12 gunicorn: worke 10.0.0.9 local:8000\n'
+            '      2 a  b   c 10.0.0.8 remote:5432\n')
+    fs = parse_sections([section('base.connections', text)])
+    got = sorted((d['process'], d['peer'], d['side'], d['port'], d['count'])
+                 for _, d in ((f, x['data']) for f, x in fs.of_type('connection')))
+    assert got == [('a b c', '10.0.0.8', 'remote', 5432, 2),
+                   ('gunicorn: worke', '10.0.0.9', 'local', 8000, 12)]
+
+
+def test_connections_ss_line_too_short_raises():
+    text = '## count process peer port\n      1 10.0.0.9 local:8000\n'
+    with pytest.raises(ParseError):
+        parse_sections([section('base.connections', text)])
+
+
 def test_connections_cap_is_noted():
     line = '      1 app 198.51.100.20 remote:3306\n'
     text = '## count process peer port\n' + ''.join(

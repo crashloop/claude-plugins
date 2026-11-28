@@ -16,6 +16,7 @@ ACCESS_TIME = re.compile(r'^(\d{1,2})/([A-Z][a-z]{2})/(\d{4}):(\d\d):(\d\d):(\d\
 ERROR_TIME = re.compile(r'^(\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d)$')
 ISO_TIME = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$')
 OFFSET = re.compile(r'^([-+])(\d\d)(\d\d)$')
+PHP_STARTUP = re.compile(r'^(PHP Warning|PHP Notice|Warning:)')
 VPN_HOOKS = ('up', 'down', 'client-connect', 'client-disconnect', 'learn-address',
              'auth-user-pass-verify', 'tls-verify', 'ipchange')
 VPN_FLAGS = ('client-to-client', 'duplicate-cn')
@@ -293,9 +294,15 @@ def weblogs(section, ctx):
     """`log_summary:S//<path>`, kind `web`, per log the nginx config names."""
     if ctx.clock is None:
         ctx.note('no host clock: file times in UTC')
+    seen = set()
     for part in parts(section.text):
         if not part.title.startswith('log ') or not _read(part):
             continue
+        path = part.title[len('log '):]
+        if path in seen:
+            ctx.note('repeated log path')
+            continue
+        seen.add(path)
         files, times = [], {'first': None, 'last': None}
         for number, line in _numbered(part):
             word, _, rest = line.partition(' ')
@@ -309,7 +316,7 @@ def weblogs(section, ctx):
                 raise ParseError(number, 'weblogs: unexpected line')
             files.append({'path': m[3], 'bytes': int(m[2]),
                           'modified': _local_iso(int(m[1]), ctx.clock)})
-        ctx.add('log_summary', (part.title[len('log '):],), {
+        ctx.add('log_summary', (path,), {
             'kind': 'web', 'files': files, 'bytes': sum(f['bytes'] for f in files),
             'lines': None, 'counts': {}, 'traffic': {}, **times})
 
@@ -360,11 +367,12 @@ def php(section, ctx):
     data = {'version': None, 'modules': [], 'settings': {}, 'cli_ini': None, 'pools': []}
     for part in parts(section.text):
         if part.title == 'version':
-            m = re.match(r'^PHP (\S+)', part.lines[0]) if part.lines else None
+            m = next(filter(None, (re.match(r'^PHP (\d\S*)', ln) for ln in part.lines)), None)
             data['version'] = m[1] if m else None
         elif part.title == 'modules':
             data['modules'] = _unique(ln.strip() for ln in part.lines
-                                      if ln.strip() and not ln.startswith('['))
+                                      if ln.strip() and not ln.startswith('[')
+                                      and not PHP_STARTUP.match(ln))
         elif part.title == 'cli settings':
             cli = data['settings'].setdefault('cli', {})
             for line in part.lines:
@@ -543,9 +551,10 @@ def openvpn(section, ctx):
                         'clients': int(m[1]), 'bytes_received': int(m[2]),
                         'bytes_sent': int(m[3])}
         elif part.title.startswith('certificate ') and _read(part):
-            data = _x509(part.lines)
-            data.pop('sha256', None)
-            ctx.merge('certificate', (part.title[len('certificate '):],), data)
+            data = {k: v for k, v in _x509(part.lines).items()
+                    if v is not None and k != 'sha256'}
+            if set(data) - {'names'}:
+                ctx.merge('certificate', (part.title[len('certificate '):],), data)
     for file, lines in configs.items():
         ctx.add('vpn', (file,), _vpn(file, lines, statuses, procs))
 

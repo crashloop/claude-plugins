@@ -72,7 +72,9 @@ def _name(obj, key, number):
     name = obj.get(key)
     if not isinstance(name, str) or not name.strip('/'):
         raise ParseError(number, 'no container name')
-    return name.lstrip('/').split(',')[0]
+    # `docker ps` Names may list legacy link aliases (`app/db,db`); inspect uses `db`.
+    names = [n.lstrip('/') for n in name.split(',')]
+    return next((n for n in names if n and '/' not in n), names[0])
 
 
 @parser('docker.containers')

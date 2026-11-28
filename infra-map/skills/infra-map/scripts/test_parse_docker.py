@@ -34,6 +34,15 @@ def test_containers():
     assert _data(fs, 'container:web/job')['image'] == 'example.org/tools:2'
 
 
+def test_containers_link_aliases_use_the_plain_name():
+    lines = [{'Names': 'app/db,db', 'Image': 'postgres:16', 'State': 'running'},
+             {'Names': 'x/y,z/y', 'Image': 'busybox:1', 'State': 'exited'}]
+    fs = _one('docker.containers', ''.join(json.dumps(o) + '\n' for o in lines))
+    assert _data(fs, 'container:web/db')['image'] == 'postgres:16'
+    assert _data(fs, 'container:web/x%2Fy')['image'] == 'busybox:1'
+    assert len(fs.of_type('container')) == 2
+
+
 def test_inspect():
     fs = _one('docker.inspect')
     web = _data(fs, 'container:web/web')
