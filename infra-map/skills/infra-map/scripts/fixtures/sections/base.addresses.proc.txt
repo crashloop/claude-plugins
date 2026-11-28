@@ -1,0 +1,9 @@
+## proc route
+Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+eth0	00000000	010200C0	0003	0	0	0	00000000	0	0	0
+eth0	000200C0	00000000	0001	0	0	0	00FFFFFF	0	0	0
+## proc if_inet6
+20010db8000000000000000000000010 02 40 00 80     eth0
+00000000000000000000000000000001 01 80 10 80       lo
+## resolv
+/etc/resolv.conf:nameserver 192.0.2.53

@@ -296,3 +296,10 @@ One line per module: the probes it registers and the fields it fills.
   `deleted_exe` (+ pid, exe, args), `hidden_pids` (+ pid), `empty_pw` (+ user) →
   `check:S/<probe id>` {items, count, values}; `base.empty_pw` → `user:S/<name>`
   empty_password.
+- `network`: `base.addresses` → `interface` {addresses [cidr], state (null from /proc)},
+  `nameservers` and `default_route` {gateway, dev} on `host:H` (host) or `container:H/C`;
+  `base.listeners` → `listener` {proto, port, addresses, process, user (always null)};
+  `base.connections` → `connection` {process (null when unknown, key `-`), peer, side,
+  port, count}; `base.firewall` → `firewall` {tool, table, chain, policy, rules}, ufw adds
+  `active` (chain null, key `ufw/status/-`); counters are stripped from iptables and nft
+  text. `listener_ports(facts, scope)` gives sorted `(address, proto, port)` binds.
