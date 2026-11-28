@@ -1,0 +1,15 @@
+## loadavg
+0.52 0.41 0.30 2/345 67890
+## memory
+               total        used        free      shared  buff/cache   available
+Mem:      8254341120  2147483648  1073741824    52428800  5033164800  5872025600
+Swap:     2147479552           0  2147479552
+## by cpu
+    PID   UID %CPU %MEM   RSS     ELAPSED COMMAND
+   1201    33 12.5  3.1 262144    01:02:03 php-fpm8.2
+    901     0  2.0  0.5  40960  1-02:03:04 dockerd
+   1450   999  0.0  1.2 98304       12:34 Web Worker
+## by memory
+    PID   UID %CPU %MEM   RSS     ELAPSED COMMAND
+   1450   999  0.0  1.2 98304       12:34 Web Worker
+   1201    33 12.5  3.1 262144    01:02:03 php-fpm8.2

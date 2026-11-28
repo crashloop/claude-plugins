@@ -280,3 +280,19 @@ One line per module: the probes it registers and the fields it fills.
   [{name, size, free}], lvs [{name, size, attr}]; `metric:S/swap` values {total_bytes,
   free_bytes, devices [{name, size, used}], fstab []}; `host.swap_bytes`; `dir_size`
   bytes (the deeper start wins a shared path)
+- `system`: `base.identity` → `host:H` hostname, hostname_file, os {id, version_id, pretty},
+  kernel {release, version, machine}, boot, uptime_s, cores, zone, utc_offset, clock (in a
+  container `container:H/C` hostname, os, zone, utc_offset, clock); `base.tools` → tools;
+  `base.sysctl` → sysctl {dotted /proc/sys path: value, tcp_sockets}; `base.cpu_mem` → load,
+  mem_bytes (container: mem_total_bytes), `metric:S/top` {by_cpu, by_mem: [{pid, user, cpu,
+  mem, rss_bytes, command}]}; `base.proc_census` → `process:S/<user>/<command>` {user,
+  user_kind, command, count}, `metric:S/processes` {total}; `base.net_counters` →
+  `interface:S/<name>` rx_bytes, rx_packets, tx_bytes, tx_packets; `base.monitoring` →
+  `metric:S/time_sync` {services, synchronized, sources}, `metric:S/vnstat` (JSON),
+  `check:S/base.monitoring` items (+ name, running, path); `base.logs` →
+  `log_summary:S//<folder>` {kind folder, files, bytes, first, last (UTC)},
+  `metric:S/logrotate` {rotate, frequency, compress, files}, `metric:S/journald` {key: value};
+  `base.modules`, `pam`, `preload`, `startup`, `local_bin` (+ path), `tmp` (+ path),
+  `deleted_exe` (+ pid, exe, args), `hidden_pids` (+ pid), `empty_pw` (+ user) →
+  `check:S/<probe id>` {items, count, values}; `base.empty_pw` → `user:S/<name>`
+  empty_password.

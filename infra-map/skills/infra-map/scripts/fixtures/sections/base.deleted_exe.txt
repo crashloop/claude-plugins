@@ -1,0 +1,3 @@
+## pid exe args
+4321 /usr/sbin/nginx (deleted) nginx: worker process
+5678 /tmp/.x/run /tmp/.x/run --quiet

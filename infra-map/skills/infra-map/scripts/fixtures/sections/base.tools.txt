@@ -1,0 +1,6 @@
+awk /usr/bin/awk
+sed /usr/bin/sed
+python3 /usr/bin/python3
+pigz -
+docker /usr/bin/docker
+nft -

@@ -1,0 +1,6 @@
+## counts
+3 /tmp all
+## executables
+-rwxr-xr-x 0 512 2026-11-26 07:00:00.000000000 +0000 /tmp/tool
+## newest
+1795766000 f -rwxr-xr-x 0 512 /tmp/tool

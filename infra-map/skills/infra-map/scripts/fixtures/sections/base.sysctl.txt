@@ -1,0 +1,6 @@
+## switches
+/proc/sys/net/ipv4/ip_forward:1
+/proc/sys/net/ipv4/tcp_syncookies:1
+/proc/sys/net/mptcp/enabled:0
+## tcp sockets
+18

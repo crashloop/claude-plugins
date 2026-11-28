@@ -1,0 +1,7 @@
+## total
+212
+## per user and command
+     41 0 kworker/0:1-eve
+     12 33 php-fpm8.2
+      3 999 Web Worker
+      1 0 sshd

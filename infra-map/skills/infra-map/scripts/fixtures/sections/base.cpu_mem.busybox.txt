@@ -1,0 +1,12 @@
+## loadavg
+0.10 0.05 0.01 1/12 345
+## memory
+MemTotal:        8060880 kB
+MemFree:         1048576 kB
+MemAvailable:    5734400 kB
+## by cpu unsupported: this ps cannot sort
+## by memory unsupported: this ps cannot sort
+## processes
+PID   USER     VSZ  RSS  COMMAND
+    1 root      1636  1024 sh
+   17 nobody    9876  4096 nginx

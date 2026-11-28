@@ -1,0 +1,5 @@
+## in use
+     14 pam_unix.so
+      2 pam_extra.so
+## unowned
+unowned /lib/x86_64-linux-gnu/security/pam_extra.so
