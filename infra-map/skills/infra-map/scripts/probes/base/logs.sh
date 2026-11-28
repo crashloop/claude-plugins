@@ -21,4 +21,5 @@ find /var/log $IM_PRUNE -xdev -type f -print0 2>/dev/null \
         if (!(d in o) || $2 + 0 < o[d]) o[d] = $2 + 0
         if (w[d] < $2 + 0) w[d] = $2 + 0
     }
-    END {for (d in n) print d "\t" n[d] "\t" s[d] "\t" o[d] "\t" w[d]}' | sort
+    END {for (d in n) printf "%s\t%.0f\t%.0f\t%.0f\t%.0f\n", d, n[d], s[d], o[d], w[d]}' \
+    | sort
