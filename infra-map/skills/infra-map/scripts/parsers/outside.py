@@ -35,6 +35,9 @@ def parse(outside, target, facts):
     notes[:0] = [f'timeout: {label}: {n} name{"s" * (n > 1)}' for label, n in cut.items()]
     if outside.get('error'):
         notes.append(f'outside probes failed: {outside["error"]}')
+    _inside(outside.get('inside_ports') or {}, facts)
+    if outside.get('inside_ports_error'):
+        notes.append(f'inside ports failed: {outside["inside_ports_error"]}')
     facts.add('coverage', 'outside', ('outside',), {
         'status': 'error' if outside.get('error') else 'ok', 'reason': '-', 'rc': None,
         'ms': None, 'bytes': None, 'parsed': 'ok', 'partial': bool(cut), 'notes': notes}, SRC)
@@ -68,10 +71,21 @@ def _name(name, entry, target, facts):
             facts.add('http', None, (name, address, scheme), answer, SRC)
     for address, ports in (entry.get('ports') or {}).items():
         for port, state in ports.items():
-            got = ({'error': state.get('error')} if isinstance(state, dict)
-                   else {'state': state})
-            facts.merge('port', None, (address, 'tcp', port), {**got, 'source': 'listed'},
-                        SRC)
+            facts.merge('port', None, (address, 'tcp', port),
+                        {**_state(state), 'source': 'listed'}, SRC)
+
+
+def _state(state):
+    return {'error': state.get('error')} if isinstance(state, dict) else {'state': state}
+
+
+def _inside(ports, facts):
+    """`port` facts of the inside-found ports; each appears once, never as a listed port."""
+    for address, states in ports.items():
+        for key, state in states.items():
+            proto, _, port = key.partition('/')
+            facts.add('port', None, (address, proto, port), {**_state(state),
+                                                              'source': 'inside'}, SRC)
 
 
 def _values(answers, rtype):
