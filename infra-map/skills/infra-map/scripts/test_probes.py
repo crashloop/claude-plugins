@@ -191,9 +191,9 @@ def test_sidecar_hash_file_format(tmp_path):
     (tmp_path / 'sidecars.sha256').write_text('abc  x.pl\n', encoding='utf-8')
     with pytest.raises(probes.ProbeError):
         probes.read_sidecars(tmp_path / 'sidecars.sha256')
-    filelist = HERE / 'probes' / 'deep' / 'filelist.pl'
+    shipped = [HERE / 'probes' / 'deep' / 'filelist.pl', HERE / 'probes' / 'svc' / 'db.pl']
     assert probes.read_sidecars(probes.DEFAULT_SIDECARS) == {
-        filelist.resolve(): hashlib.sha256(filelist.read_bytes()).hexdigest()}
+        p.resolve(): hashlib.sha256(p.read_bytes()).hexdigest() for p in shipped}
     assert probes.read_sidecars(FIXTURES / 'sidecars.sha256') == {}
 
 

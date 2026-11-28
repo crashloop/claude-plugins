@@ -1,0 +1,455 @@
+#!/usr/bin/perl
+# Database sidecar: the endpoints of one engine a target reaches, and their credential sources.
+# Usage: perl db.pl ENGINE EXCLUDE discover   (ENGINE: mysql, postgres, redis or rabbitmq)
+# EXCLUDE holds excluded paths, one per line: nothing under them is read or followed.
+# Discovery makes no connection. Secrets stay in memory and are never printed.
+use strict;
+use warnings;
+use Fcntl qw(O_RDONLY O_NONBLOCK O_NOFOLLOW);
+use Socket qw(AF_INET AF_INET6 SOCK_STREAM inet_pton inet_ntop getaddrinfo
+              unpack_sockaddr_in unpack_sockaddr_in6);
+
+my %PORT = (mysql => 3306, postgres => 5432, redis => 6379, rabbitmq => 15672);
+my %SOCKETS = (
+    mysql => ['/run/mysqld/mysqld.sock', '/var/run/mysqld/mysqld.sock', '/tmp/mysql.sock'],
+    postgres => ['/var/run/postgresql/.s.PGSQL.5432'],
+    redis => ['/run/redis/redis-server.sock', '/var/run/redis/redis.sock'],
+    rabbitmq => [],
+);
+# The decided source order: admin access first, then the configs the services use.
+my @KINDS = qw(socket peer none debian-cnf root-my-cnf guest app-env wp-config drupal joomla
+               phpmyadmin rabbitmq-conf proc-environ);
+my %RANK = map { $KINDS[$_] => $_ } 0 .. $#KINDS;
+my ($MAX, $DEPTH) = (262144, 4);    # files under 256 KB, at most 4 levels below a base
+my @BASES = qw(/var/www /srv /opt);
+# Config file name: [source kind, engines it can name, parser].
+my %CONFIGS = (
+    '.env' => ['app-env', [qw(mysql postgres redis rabbitmq)], \&parse_env],
+    'wp-config.php' => ['wp-config', ['mysql'], \&parse_wp],
+    'settings.php' => ['drupal', [qw(mysql postgres)], \&parse_drupal],
+    'configuration.php' => ['joomla', [qw(mysql postgres)], \&parse_joomla],
+    'config.inc.php' => ['phpmyadmin', ['mysql'], \&parse_pma],
+);
+
+sub usage {
+    print STDERR "usage: $0 mysql|postgres|redis|rabbitmq EXCLUDE discover\n";
+    exit 2;
+}
+
+my ($ENGINE, $exclude, $mode) = @ARGV;
+usage() unless @ARGV == 3 && $PORT{$ENGINE} && $mode eq 'discover';
+# IM_DB_ROOT is for tests only: probes never set it, and sudo resets the environment.
+my $ROOT = ($ENV{IM_DB_ROOT} // '') =~ s{/+\z}{}r;
+my @EXCLUDE = grep { length } map { s{/+\z}{}r } split /\n/, $exclude;
+my (@notes, %seen);
+
+sub excluded {
+    my $p = shift;
+    for (@EXCLUDE) { return 1 if $p eq $_ || index($p, "$_/") == 0 }
+    return 0;
+}
+
+sub note { push @notes, [@_] }
+
+# A link target made absolute and normalised; undef when it climbs with `..`.
+sub link_target {
+    my ($path, $target) = @_;
+    $target = ($path =~ s{/[^/]*\z}{}r) . "/$target" unless $target =~ m{^/};
+    my @seg = grep { length && $_ ne '.' } split m{/}, $target;
+    return undef if grep { $_ eq '..' } @seg;
+    return '/' . join '/', @seg;
+}
+
+# The text of a regular file under 256 KB, or undef. Links are never followed.
+sub read_source {
+    my $path = shift;
+    return undef if excluded($path) || !lstat "$ROOT$path" || !-f _ || -s _ >= $MAX;
+    sysopen my $fh, "$ROOT$path", O_RDONLY | O_NONBLOCK | O_NOFOLLOW
+        or do { note('unreadable source', $path); return undef };
+    my ($text, $got) = ('', 1);
+    if (-f $fh && -s _ < $MAX) {
+        $got = sysread $fh, $text, $MAX - length $text, length $text
+            while $got && length $text < $MAX;
+    }
+    close $fh;
+    return defined $got ? $text : do { note('unreadable source', $path); undef };
+}
+
+sub kv_line {
+    my $line = shift;
+    return () unless $line =~ /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*\z/;
+    my ($key, $value) = ($1, $2);
+    if ($value =~ /^(["'])(.*?)\1/) {
+        $value = $2;
+    } else {
+        $value =~ s/\s+#.*\z//;
+    }
+    return ($key, $value);
+}
+
+sub unescape { my $s = shift // ''; $s =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge; $s }
+
+# DATABASE_URL, AMQP_URL or REDIS_URL as a record.
+sub url_record {
+    my $url = shift // return ();
+    my %scheme = (mysql => 'mysql', mariadb => 'mysql', mysql2 => 'mysql', mysqli => 'mysql',
+                  postgres => 'postgres', postgresql => 'postgres', pgsql => 'postgres',
+                  redis => 'redis', rediss => 'redis', amqp => 'rabbitmq', amqps => 'rabbitmq');
+    return () unless $url =~ m{^([a-z0-9]+)://(?:([^:@/]*)(?::([^@/]*))?@)?
+                                (\[[^\]/]+\]|[^:/?\#]*)(?::([0-9]+))?}x;
+    my $engine = $scheme{$1} // return ();
+    return {engine => $engine, user => unescape($2), pass => unescape($3), host => $4,
+            port => $5};
+}
+
+# Records from KEY=value pairs: an app's .env keys, or a container's environment.
+sub env_records {
+    my ($kv, $image) = @_;
+    my $pg = ($kv->{DB_CONNECTION} // $kv->{DB_DRIVER} // '') =~ /pgsql|postgres/
+        || ($kv->{DB_PORT} // '') eq '5432';
+    my @out;
+    if ($image) {
+        push @out, map { {engine => 'mysql', user => 'root', pass => $kv->{$_}} }
+            grep { defined $kv->{$_} } qw(MYSQL_ROOT_PASSWORD MARIADB_ROOT_PASSWORD);
+        for my $p (qw(MYSQL MARIADB)) {
+            push @out, {engine => 'mysql', user => $kv->{"${p}_USER"},
+                        pass => $kv->{"${p}_PASSWORD"}} if defined $kv->{"${p}_PASSWORD"};
+        }
+        push @out, {engine => 'postgres', user => $kv->{POSTGRES_USER} // 'postgres',
+                    pass => $kv->{POSTGRES_PASSWORD}} if defined $kv->{POSTGRES_PASSWORD};
+        push @out, {engine => 'rabbitmq', user => $kv->{RABBITMQ_DEFAULT_USER} // 'guest',
+                    pass => $kv->{RABBITMQ_DEFAULT_PASS}} if defined $kv->{RABBITMQ_DEFAULT_PASS};
+    }
+    push @out, {engine => $pg ? 'postgres' : 'mysql', user => $kv->{DB_USERNAME} // $kv->{DB_USER},
+                pass => $kv->{DB_PASSWORD} // $kv->{DB_PASS}, host => $kv->{DB_HOST},
+                port => $kv->{DB_PORT}, socket => $kv->{DB_SOCKET}};
+    push @out, url_record($kv->{DATABASE_URL});
+    push @out, {engine => 'redis', user => $kv->{REDIS_USERNAME},
+                pass => $kv->{REDIS_PASSWORD} // $kv->{REDIS_PASS}, host => $kv->{REDIS_HOST},
+                port => $kv->{REDIS_PORT}};
+    push @out, url_record($kv->{REDIS_URL});
+    push @out, {engine => 'rabbitmq', user => $kv->{RABBITMQ_USER} // $kv->{RABBITMQ_USERNAME},
+                pass => $kv->{RABBITMQ_PASSWORD} // $kv->{RABBITMQ_PASS},
+                host => $kv->{RABBITMQ_HOST}};
+    push @out, url_record($kv->{AMQP_URL});
+    return @out;
+}
+
+sub parse_env { my %kv = map { kv_line($_) } split /\n/, shift; return env_records(\%kv, 0) }
+
+sub parse_environ {
+    my %kv = map { /\A([A-Za-z_][A-Za-z0-9_]*)=(.*)\z/s ? ($1, $2) : () } split /\0/, shift;
+    return env_records(\%kv, 1);
+}
+
+sub parse_wp {
+    my %v = shift =~ /define\(\s*['"](DB_[A-Z]+)['"]\s*,\s*['"]([^'"]*)['"]\s*\)/g;
+    return {engine => 'mysql', user => $v{DB_USER}, pass => $v{DB_PASSWORD}, host => $v{DB_HOST}};
+}
+
+# First value of each key, as `'key' => 'value'` (Drupal) or `public $key = 'value'` (Joomla).
+sub first_values {
+    my ($text, $re) = @_;
+    my %v;
+    while ($text =~ /$re/g) { $v{$1} //= $2 }
+    return %v;
+}
+
+sub parse_drupal {
+    my $text = shift;
+    return () unless $text =~ /\$databases\b/;
+    my %v = first_values($text,
+        qr/'(username|password|host|port|driver)'\s*=>\s*'([^']*)'/);
+    my $engine = ($v{driver} // 'mysql') =~ /pgsql/ ? 'postgres'
+        : ($v{driver} // 'mysql') =~ /mysql/ ? 'mysql' : return ();
+    return {engine => $engine, user => $v{username}, pass => $v{password}, host => $v{host},
+            port => $v{port}};
+}
+
+sub parse_joomla {
+    my $text = shift;
+    return () unless $text =~ /class\s+JConfig\b/;
+    my %v = first_values($text, qr/public\s+\$(host|user|password|dbtype)\s*=\s*'([^']*)'/);
+    my $engine = ($v{dbtype} // '') =~ /pgsql|postgres/ ? 'postgres' : 'mysql';
+    return {engine => $engine, user => $v{user}, pass => $v{password}, host => $v{host}};
+}
+
+sub parse_pma {
+    my $text = shift;
+    return () unless $text =~ /\$cfg\['Servers'\]/;
+    my %v = first_values($text,
+        qr/\$cfg\['Servers'\]\[\$i\]\['(host|port|user|password|socket)'\]\s*=\s*'([^']*)'/);
+    return {engine => 'mysql', user => $v{user}, pass => $v{password}, host => $v{host},
+            port => $v{port}, socket => $v{socket}};
+}
+
+sub parse_cnf {
+    my ($section, %v) = ('');
+    for (split /\n/, shift) {
+        next if /^\s*[#;]/;
+        if (/^\s*\[\s*([^\]]+?)\s*\]/) { $section = $1; next }
+        next unless $section eq 'client' && /^\s*(user|password|host|port|socket)\s*=\s*(.*?)\s*\z/;
+        my ($key, $value) = ($1, $2);
+        $value = $2 if $value =~ /^(["'])(.*)\1\z/;
+        $v{$key} //= $value;
+    }
+    return {engine => 'mysql', user => $v{user}, pass => $v{password}, host => $v{host},
+            port => $v{port}, socket => $v{socket}};
+}
+
+sub parse_rabbit_conf {
+    my %v = map { /^\s*(default_user|default_pass)\s*=\s*(.*?)\s*\z/ ? ($1, $2) : () }
+        split /\n/, shift;
+    return {engine => 'rabbitmq', user => $v{default_user}, pass => $v{default_pass}};
+}
+
+# Records of one file, tagged with its kind and path.
+sub from_file {
+    my ($path, $kind, $parser) = @_;
+    my $text = read_source($path) // return ();
+    return map { {%$_, kind => $kind, file => $path} } $parser->($text);
+}
+
+# Config files below one base, depth first in name order; links are never followed,
+# except that the base itself may be one link.
+sub search {
+    my ($base, $depth, $out) = @_;
+    return if excluded($base) || !lstat "$ROOT$base";
+    if ($depth == 0 && -l _) {
+        $base = link_target($base, readlink "$ROOT$base" // return) // return;
+        return if excluded($base) || !lstat "$ROOT$base";
+    }
+    return if !-d _ || -l _ || $seen{"dir $base"}++;
+    opendir my $dh, "$ROOT$base" or return;
+    my @names = sort(grep { $_ ne '.' && $_ ne '..' } readdir $dh);
+    closedir $dh;
+    for my $name (@names) {
+        my $path = ($base eq '/' ? '' : $base) . "/$name";
+        next if excluded($path) || !lstat "$ROOT$path";
+        if (-d _) {
+            search($path, $depth + 1, $out) if $depth + 2 <= $DEPTH;
+        } elsif (my $c = $CONFIGS{$name}) {
+            push @$out, from_file($path, $c->[0], $c->[2])
+                if -f _ && grep { $_ eq $ENGINE } @{$c->[1]};
+        }
+    }
+}
+
+sub read_lines {
+    my $path = shift;
+    return () if excluded($path);
+    open my $fh, '<', "$ROOT$path" or return ();
+    my @lines = <$fh>;
+    close $fh;
+    chomp @lines;
+    return @lines;
+}
+
+sub hex4 { return inet_ntop(AF_INET, pack 'V', hex shift) }
+
+sub hex6 {
+    my ($hex, $words) = @_;
+    my $raw = $words ? pack('V4', map { hex } unpack '(A8)4', $hex) : pack 'H32', $hex;
+    return inet_ntop(AF_INET6, $raw);
+}
+
+# On-link prefixes: [family, packed network, prefix length].
+sub on_link {
+    my @nets;
+    for (read_lines('/proc/net/route')) {
+        my @f = split ' ';
+        next unless @f >= 8 && $f[1] =~ /^[0-9A-F]{8}\z/i && hex($f[2]) == 0;
+        next if hex($f[7]) == 0 || (hex($f[3]) & 2);
+        my $len = unpack '%32b*', pack 'V', hex $f[7];
+        push @nets, [AF_INET, pack('V', hex $f[1]), $len];
+    }
+    for (read_lines('/proc/net/if_inet6')) {
+        my @f = split ' ';
+        push @nets, [AF_INET6, pack('H32', $f[0]), hex $f[2]] if @f >= 6 && $f[5] ne 'lo';
+    }
+    for (read_lines('/proc/net/ipv6_route')) {
+        my @f = split ' ';
+        next unless @f >= 10 && $f[9] ne 'lo' && hex($f[1]) > 0 && $f[4] =~ /^0{32}\z/;
+        push @nets, [AF_INET6, pack('H32', $f[0]), hex $f[1]] unless hex($f[8]) & 2;
+    }
+    return @nets;
+}
+
+sub in_net {
+    my ($raw, $net, $len) = @_;
+    my $bits = length($raw) * 8;
+    my $mask = pack "B$bits", '1' x $len;
+    return ($raw & $mask) eq ($net & $mask);
+}
+
+my @NETS;
+
+sub loopback {
+    my ($family, $raw) = @_;
+    return $family == AF_INET ? substr($raw, 0, 1) eq "\x7f" : $raw eq inet_pton(AF_INET6, '::1');
+}
+
+# The reach rule: loopback, or a private address inside an on-link prefix.
+sub reached {
+    my ($family, $raw) = @_;
+    return 1 if loopback($family, $raw);
+    my @private = $family == AF_INET ? (['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16])
+        : (['fc00::', 7]);
+    return 0 unless grep { in_net($raw, inet_pton($family, $_->[0]), $_->[1]) } @private;
+    return scalar grep { $_->[0] == $family && in_net($raw, $_->[1], $_->[2]) } @NETS;
+}
+
+sub address {
+    my ($family, $raw, $port) = @_;
+    my $ip = inet_ntop($family, $raw);
+    return $family == AF_INET ? "$ip:$port" : "[$ip]:$port";
+}
+
+my (@endpoints, %endpoint);
+
+sub add_endpoint {
+    my ($address, $origin, $name) = @_;
+    push @endpoints, [$ENGINE, $address, $origin, $name] unless $endpoint{$address}++;
+    return $address;
+}
+
+# Listening TCP and unix sockets of this engine, sockets first, then loopback.
+sub listeners {
+    my ($unix, $port, @other) = (shift, $PORT{$ENGINE});
+    add_endpoint($_, 'listen', '-') for grep { $unix->{$_} } @{$SOCKETS{$ENGINE}};
+    my @found;
+    for my $v6 (0, 1) {
+        for (read_lines($v6 ? '/proc/net/tcp6' : '/proc/net/tcp')) {
+            my @f = split ' ';
+            next unless @f > 3 && $f[3] eq '0A' && $f[1] =~ /^([0-9A-F]+):([0-9A-F]{4})\z/i;
+            next unless hex($2) == $port;
+            my $ip = $v6 ? hex6($1, 1) : hex4($1);
+            $ip = $1 if $ip =~ /^::ffff:([0-9.]+)\z/i;
+            push @found, $ip;
+        }
+    }
+    for my $ip (@found) {
+        my $family = $ip =~ /:/ ? AF_INET6 : AF_INET;
+        my $raw = inet_pton($family, $ip);
+        if ($ip eq '0.0.0.0' || $ip eq '127.0.0.1') {
+            add_endpoint("127.0.0.1:$port", 'listen', '-');
+        } elsif ($ip eq '::' || $ip eq '::1') {
+            add_endpoint("[::1]:$port", 'listen', '-') unless $endpoint{"127.0.0.1:$port"};
+        } elsif (reached($family, $raw)) {
+            push @other, address($family, $raw, $port);
+        } else {
+            note('outside reach', 'listen');
+        }
+    }
+    add_endpoint($_, 'listen', '-') for @other;
+}
+
+# Addresses a config host names: literals as written, `localhost` as 127.0.0.1, others
+# through the target's resolver (docker DNS inside a container).
+sub resolve {
+    my $host = shift;
+    return [AF_INET, inet_pton(AF_INET, '127.0.0.1')] if $host eq 'localhost';
+    for my $family (AF_INET, AF_INET6) {
+        my $raw = inet_pton($family, $host);
+        return [$family, $raw] if defined $raw;
+    }
+    return () unless $host =~ /^[A-Za-z0-9][A-Za-z0-9.-]*\z/;
+    my ($err, @res) = getaddrinfo($host, '', {socktype => SOCK_STREAM});
+    return () if $err;
+    return map {
+        $_->{family} == AF_INET ? [AF_INET, (unpack_sockaddr_in($_->{addr}))[1]]
+            : [AF_INET6, (unpack_sockaddr_in6($_->{addr}))[1]]
+    } grep { $_->{family} == AF_INET || $_->{family} == AF_INET6 } @res;
+}
+
+# The endpoint a record names, added to the list; '-' when it names none that is kept.
+sub record_endpoint {
+    my ($rec, $unix) = @_;
+    my ($host, $port, $socket) = ($rec->{host} // '', $rec->{port}, $rec->{socket});
+    ($host, $socket) = ('', $1) if $host =~ m{^[^/]*:(/.+)\z};
+    if (defined $socket && length $socket) {
+        return add_endpoint($socket, $rec->{kind}, '-') if $unix->{$socket};
+        note('outside reach', $rec->{file});
+        return '-';
+    }
+    return '-' unless length $host;
+    ($host, $port) = ($1, $2 // $port) if $host =~ /^\[([^\]]+)\](?::([0-9]+))?\z/
+        || $host =~ /^([^:]+):([0-9]+)\z/;
+    $port = $PORT{$ENGINE} if $ENGINE eq 'rabbitmq' || !defined $port || $port !~ /^[0-9]{1,5}\z/
+        || $port < 1 || $port > 65535;
+    my @addrs = resolve($host);
+    return do { note('unresolved name', $rec->{file}); '-' } unless @addrs;
+    my @kept = map { address(@$_, $port) } grep { reached(@$_) } @addrs;
+    return do { note('outside reach', $rec->{file}); '-' } unless @kept;
+    add_endpoint($_, $rec->{kind}, $host) for @kept;
+    return $kept[0];
+}
+
+sub records {
+    my @recs;
+    if ($ENGINE eq 'mysql') {
+        push @recs, from_file('/etc/mysql/debian.cnf', 'debian-cnf', \&parse_cnf);
+        push @recs, from_file('/root/.my.cnf', 'root-my-cnf', \&parse_cnf);
+    }
+    push @recs, from_file('/etc/rabbitmq/rabbitmq.conf', 'rabbitmq-conf', \&parse_rabbit_conf)
+        if $ENGINE eq 'rabbitmq';
+    my @bases = @BASES;
+    if (!excluded('/home') && opendir my $dh, "$ROOT/home") {
+        push @bases, map { "/home/$_" } sort(grep { $_ ne '.' && $_ ne '..' } readdir $dh);
+        closedir $dh;
+    }
+    my $cwd = excluded('/proc/1/cwd') ? undef : readlink "$ROOT/proc/1/cwd";
+    push @bases, $cwd if defined $cwd && $cwd =~ m{^/.} && $cwd !~ m{\n};
+    search($_, 0, \@recs) for @bases;
+    push @recs, from_file('/proc/1/environ', 'proc-environ', \&parse_environ);
+    my $n = 0;
+    $_->{order} = $n++ for @recs;
+    return sort { $RANK{$a->{kind}} <=> $RANK{$b->{kind}} || $a->{file} cmp $b->{file}
+                  || $a->{order} <=> $b->{order} }
+        grep { $_->{engine} eq $ENGINE && (length($_->{user} // '') || length($_->{pass} // '')) }
+        @recs;
+}
+
+# Endpoints and sources; each source keeps its secret in memory for the login half.
+sub discover {
+    my %unix;
+    for (read_lines('/proc/net/unix')) {
+        my @f = split ' ';
+        $unix{$f[7]} = 1 if @f >= 8 && $f[3] eq '00010000';
+    }
+    @NETS = on_link();
+    listeners(\%unix);
+    my (@sources, %dup);
+    for my $rec (records()) {
+        $rec->{address} = record_endpoint($rec, \%unix);
+        my $key = join "\0", map { $_ // '' } @$rec{qw(kind file user pass address)};
+        push @sources, $rec unless $dup{$key}++;
+    }
+    my @socket = grep { $_->[1] =~ m{^/} } @endpoints;
+    my @loop = grep { $_->[1] =~ /^(127\.0\.0\.1|\[::1\]):/ } @endpoints;
+    my @admin;
+    push @admin, {kind => 'socket', address => $socket[0][1]} if $ENGINE eq 'mysql' && @socket;
+    push @admin, {kind => 'peer', address => $socket[0][1]} if $ENGINE eq 'postgres' && @socket;
+    push @admin, {kind => 'none'} if $ENGINE eq 'redis';
+    push @admin, {kind => 'guest', user => 'guest', pass => 'guest', address => $loop[0][1]}
+        if $ENGINE eq 'rabbitmq' && @loop;
+    my @first = grep { $RANK{$_->{kind}} < $RANK{'guest'} } @sources;
+    my @rest = grep { $RANK{$_->{kind}} >= $RANK{'guest'} } @sources;
+    return (\@endpoints, [@admin[grep { $admin[$_]{kind} ne 'guest' } 0 .. $#admin], @first,
+                          (grep { $_->{kind} eq 'guest' } @admin), @rest]);
+}
+
+sub esc { my $s = shift // '-'; $s =~ s/([\\\t\n\r])/sprintf '\\x%02x', ord $1/ge; $s }
+
+sub print_discovery {
+    my ($endpoints, $sources) = @_;
+    print "## endpoints\n";
+    print join("\t", map { esc($_) } @$_), "\n" for @$endpoints;
+    print "## sources\n";
+    print join("\t", $_->{kind}, esc($_->{file}), length($_->{user} // '') ? 'yes' : 'no',
+               esc($_->{address})), "\n" for @$sources;
+    print "## notes\n";
+    print join("\t", $_->[0], esc($_->[1])), "\n" for @notes;
+}
+
+print_discovery(discover());
