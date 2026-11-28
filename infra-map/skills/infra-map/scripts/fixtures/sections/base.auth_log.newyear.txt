@@ -1,0 +1,8 @@
+## range
+first Dec 30 06:25:13
+last Jan 2 09:59:58
+lines 1200
+## accepted
+accepted 1 publickey deploy 192.0.2.10
+## failed
+sources 0

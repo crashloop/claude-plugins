@@ -1,0 +1,16 @@
+## files
+0 2048 2026-11-27 09:00:00.000000000 +0100 /root/.bash_history
+1000 512 2026-11-20 18:00:00.000000000 +0100 /home/deploy/.zsh_history
+1000 0 2026-01-01 00:00:00.000000000 +0100 /home/deploy/.python_history
+## top commands
+count 2
+ls
+count 1
+cd /var/www
+## file /root/.bash_history
+ls
+cd /var/www
+mysql -u app -pSECRET:0123456789ab
+export API_TOKEN=REDACTED
+## file /home/deploy/.zsh_history
+: 1795000000:0;ls

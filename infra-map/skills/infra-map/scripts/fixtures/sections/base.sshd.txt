@@ -1,0 +1,15 @@
+## sshd -T
+acceptenv LANG
+acceptenv LC_*
+hostkey /etc/ssh/ssh_host_ecdsa_key
+hostkey /etc/ssh/ssh_host_ed25519_key
+listenaddress 0.0.0.0:22
+listenaddress [::]:22
+passwordauthentication no
+permitrootlogin without-password
+port 22
+pubkeyauthentication yes
+subsystem sftp /usr/lib/openssh/sftp-server
+x11forwarding yes
+## running
+812 sshd

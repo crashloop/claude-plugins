@@ -1,0 +1,6 @@
+## dpkg
+adduser	3.134	adduser	3.134	ii
+libc6:amd64	2.36-9+deb12u4	glibc	2.36-9+deb12u4	ii
+libssl3:amd64	3.0.11-1~deb12u2	openssl	3.0.11-1~deb12u2	ii
+libfoo1:amd64	1.2-3+b1	foo	1.2-3	ii
+oldtool	1.0-1	oldtool	1.0-1	rc

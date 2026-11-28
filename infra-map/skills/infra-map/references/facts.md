@@ -322,3 +322,22 @@ One line per module: the probes it registers and the fields it fills.
   script}, status, certificates, clients, bytes_received, bytes_sent, running (null
   without pgrep); `rsyncd` log_file, modules [{name, path, read_only, auth, hosts_allow,
   secrets_file, file}], secrets [{path, mode, state}].
+- `packages`: `base.packages` → `package:S/<name>` (arch suffix kept) {version, source,
+  source_version, status, manager (`dpkg`, `apk`)}; `base.pkg_history` → `pkg_history:S`
+  {files, events [{start, end (null when cut), command, requested_by, install, upgrade,
+  remove, purge, downgrade, reinstall (entry counts), error (bool)}]}.
+- `access`: `base.accounts` → `user:S/<name>` {uid, gid, home, shell, can_login, groups
+  (printed groups by member or primary gid)}, `empty_password` only from `base.empty_pw`;
+  `base.sudoers` → `sudoers:S` {rules [{file, line (rule text)}], changed {file: time},
+  modes {file: {uid, gid, mode}}}; `base.ssh_keys` → `key:S/<fingerprint or ->/<file#line>`
+  {file, line, owner_uid, user, type, bits, fingerprint, options} (note `unknown key
+  line`); `base.sshd` → `sshd:S` {installed, running (null without pgrep), settings
+  (lowercase keys, repeated keys as lists)} (note `unread sshd -T line`); `base.auth_log` →
+  `login:S/<user>/<method>/<source>` {user, method, source, count},
+  `log_summary:S//var/log/auth.log` {kind `auth`, files and bytes null, first, last,
+  first_format and last_format (`syslog`, `raw`), lines, counts {failed {"<result>
+  <method>": n}, sources, top_sources [{source, count}], top_users [{user, count}]},
+  traffic {}}; `base.sessions` → `sessions:S` {files [{path, bytes, modified}], logins
+  [{user, tty, source, start, end, end_state}], current [{user, tty, start, idle, pid,
+  source}]} (notes `no last`, `unread last line`, `unread who line`); `base.histories` →
+  `history:S//<path>` {owner_uid, bytes, modified, lines}.

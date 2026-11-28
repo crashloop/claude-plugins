@@ -1,0 +1,15 @@
+## files
+0 600 409 2026-03-01 10:00:00.000000000 +0100 /root/.ssh/authorized_keys
+1000 600 820 2026-11-02 14:30:05.123456789 +0100 /home/deploy/.ssh/authorized_keys
+1000 644 409 2026-05-05 09:00:00.000000000 +0200 /home/deploy/.ssh/authorized_keys2
+## keys
+key /root/.ssh/authorized_keys#1 ssh-ed25519 -
+key /home/deploy/.ssh/authorized_keys#1 ssh-rsa from="192.0.2.0/24",no-pty
+key /home/deploy/.ssh/authorized_keys#3 ssh-ed25519 command="/usr/local/bin/pull SECRET:0123456789ab"
+unknown /home/deploy/.ssh/authorized_keys#4
+key /home/deploy/.ssh/authorized_keys2#1 ssh-ed25519 -
+## fingerprints
+256 SHA256:aB3+dE5/fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7bC /root/.ssh/authorized_keys#1 (ED25519)
+3072 SHA256:Zz9yX8wV7uT6sR5qP4oN3mL2kJ1iH0gF9eD8cB7aA6b /home/deploy/.ssh/authorized_keys#1 (RSA)
+256 SHA256:Mm1nN2oO3pP4qQ5rR6sS7tT8uU9vV0wW1xX2yY3zZ4a /home/deploy/.ssh/authorized_keys#3 (ED25519)
+256 SHA256:aB3+dE5/fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7bC /home/deploy/.ssh/authorized_keys2#1 (ED25519)
