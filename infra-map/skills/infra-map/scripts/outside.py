@@ -5,6 +5,7 @@ the configured public resolver and the zone's authoritative server (`dig @SERVER
 the system resolver or `/etc/hosts`; TLS, HTTP and ports use the addresses those answers give.
 A redirect is recorded, never followed. Cookie values and response bodies are not kept.
 """
+import functools
 import hashlib
 import http.client
 import ipaddress
@@ -22,7 +23,10 @@ DEFAULT_RESOLVER = '1.1.1.1'
 DEFAULT_PORTS = (22, 80, 443)
 HTTP_PORTS = {'http': 80, 'https': 443}
 USER_AGENT = 'infra-map-outside-probe/1'
-HTTP_TIMEOUT = 35
+# Cloudflare answers 522 when the origin sends no SYN+ACK within 19 s (page error-522 under
+# developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/).
+CDN_ORIGIN_TIMEOUT_S = 19
+HTTP_TIMEOUT = 35  # above CDN_ORIGIN_TIMEOUT_S, so a CDN's 522 is read, not cut
 CONNECT_TIMEOUT = 5
 DIG_TIMEOUT = 5  # dig itself waits 3 s for one try: a dead name costs seconds
 OPENSSL_TIMEOUT = 20
@@ -309,36 +313,57 @@ class _Prober:
         Ports are probed only at addresses listed under a host. TLS and HTTP go to every
         resolved address of a `listed` or `domain` name, and only to the listed addresses
         of an `address` name. Each address left out is in `skipped`, reason `not listed`.
+        Every contact of the name runs at once, so the name costs its slowest call.
         """
         done = self.partial.setdefault(name, {'complete': set()})
         dns = done['dns'] = _guard(self.dns, name)
         done['complete'] = {'dns'}
-        tls, web, ports, skipped = {}, {}, {}, []
+        calls, skipped = self._contacts(name, rule, dns)
+        done['skipped'] = skipped
+        got = {}
+
+        def call(key):
+            result = _guard(calls[key])
+            if key[0] == 'http':
+                self._see_location(result)
+            with self.lock:  # a name cut at the deadline keeps every call that finished
+                got[key] = result
+                done.update(_gather(calls, got))
+        threads = [threading.Thread(target=call, args=(k,), daemon=True) for k in calls]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, self.deadline + GRACE_S - time.monotonic()))
+        if any(thread.is_alive() for thread in threads):
+            return self.unfinished(name)
+        entry = {'dns': dns, **_gather(calls, got), 'skipped': skipped}
+        done.update(entry, complete=set(PARTS))
+        return entry
+
+    def _contacts(self, name, rule, dns):
+        """`({(part, address, scheme): call}, skipped)` of a name, in address order."""
+        calls, skipped = {}, []
         for address in _addresses(dns):
-            # Copies after each address: a name cut at the deadline keeps what it finished.
-            done.update(tls=dict(tls), http=dict(web), ports=dict(ports),
-                        skipped=list(skipped))
             mine = _ip(address) in self.listed
             parts = [] if mine or rule != 'address' else ['tls', 'http']
             if not parts:
                 if self.tools['openssl']:
-                    tls[address] = _guard(self._timed, tls_info, OPENSSL_TIMEOUT, address,
-                                          name, run=self.run)
-                web[address] = {scheme: _guard(self._timed, http_info, HTTP_TIMEOUT, address,
-                                               name, scheme, until=self.deadline)
-                                for scheme in HTTP_PORTS}
-                for result in web[address].values():
-                    self._see_location(result)
+                    calls['tls', address, None] = functools.partial(
+                        self._timed, tls_info, OPENSSL_TIMEOUT, address, name, run=self.run)
+                for scheme in HTTP_PORTS:
+                    calls['http', address, scheme] = functools.partial(
+                        self._timed, http_info, HTTP_TIMEOUT, address, name, scheme,
+                        until=self.deadline)
             if mine:  # an address shared by names: once, its ports one after another
-                ports[address] = self._once(self.port_states, address, lambda a=address: {
-                    str(p): _guard(self._timed, port_state, CONNECT_TIMEOUT, a, p)
-                    for p in self.ports})
+                calls['ports', address, None] = functools.partial(
+                    self._once, self.port_states, address, lambda a=address: {
+                        str(p): _guard(self._timed, port_state, CONNECT_TIMEOUT, a, p)
+                        for p in self.ports})
             else:
                 parts.append('ports')
             if parts:
                 skipped.append({'address': address, 'parts': parts, 'reason': 'not listed'})
-        done.update(tls=tls, http=web, ports=ports, skipped=skipped, complete=set(PARTS))
-        return {'dns': dns, 'tls': tls, 'http': web, 'ports': ports, 'skipped': skipped}
+        return calls, skipped
 
     def _timed(self, part, cap, *args, **kwargs):
         """Runs one contact with a timeout that ends at the deadline at the latest."""
@@ -346,7 +371,8 @@ class _Prober:
 
     def unfinished(self, name):
         """A name the deadline cut: its finished parts, and the others under `timeout`."""
-        done = dict(self.partial.get(name, {}))
+        with self.lock:
+            done = dict(self.partial.get(name, {}))
         complete = done.pop('complete', set())
         entry = {'dns': {}, 'tls': {}, 'http': {}, 'ports': {}, 'skipped': [], **done}
         entry['timeout'] = [p for p in PARTS if p not in complete]
@@ -359,6 +385,18 @@ class _Prober:
             return
         if host:
             self.see(host)
+
+
+def _gather(calls, got):
+    """`{tls, http, ports}` of the finished calls, in the order the calls were made."""
+    out = {'tls': {}, 'http': {}, 'ports': {}}
+    for key in (k for k in calls if k in got):
+        part, address, scheme = key
+        if scheme is None:
+            out[part][address] = got[key]
+        else:
+            out[part].setdefault(address, {})[scheme] = got[key]
+    return out
 
 
 def _addresses(dns):
