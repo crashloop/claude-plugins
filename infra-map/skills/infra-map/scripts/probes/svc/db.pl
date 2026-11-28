@@ -26,7 +26,15 @@ my %LIMITS = (mysql => ['SET SESSION max_execution_time=5000',
 my %QUERIES = (
     mysql => {version => ['SELECT VERSION(), @@server_uuid']},
     postgres => {version => ['SELECT version(), system_identifier FROM pg_control_system()']},
-    redis => {version => ['INFO server']},
+    redis => {
+        version => ['INFO server'],
+        info => ['INFO all'],
+        # One key per call: CONFIG GET takes several keys only from Redis 7 on.
+        config => ['CONFIG GET bind', 'CONFIG GET protected-mode', 'CONFIG GET maxmemory',
+                   'CONFIG GET maxmemory-policy', 'CONFIG GET save', 'CONFIG GET appendonly',
+                   'CONFIG GET port', 'CONFIG GET tls-port'],
+        slowlog => ['SLOWLOG LEN'],
+    },
     rabbitmq => {version => ['/api/overview']},
 );
 my %LOGIN = (redis => ['AUTH']);    # followed by the source's user, if any, and secret
@@ -919,13 +927,19 @@ sub redis_session {
             $cache{$QUERIES{redis}{version}[0]} = $reply if $src->{kind} eq 'none';
             $result = {%$try, address => $address, failed => $failed, parts => []};
             for my $name (@$names) {
-                my $body = '';
+                my ($title, $body) = ($name, '');
                 for my $command (@{$QUERIES{redis}{$name}}) {
                     my $r = $cache{$command} // resp($io, split ' ', $command)
                         // return $result->{cut} = 1;
+                    # Renamed, disabled or not allowed: the name's part says so, no error text.
+                    if ($r->{type} eq '-') {
+                        ($title, $body) = ("$name not read: " . (split ' ', $command)[0]
+                                           . ' unavailable', '');
+                        last;
+                    }
                     $body .= render($r);
                 }
-                push @{$result->{parts}}, [$name, $body];
+                push @{$result->{parts}}, [$title, $body];
             }
             return;
         }

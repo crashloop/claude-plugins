@@ -5,3 +5,13 @@
 
 AUTH
 INFO server
+INFO all
+CONFIG GET bind
+CONFIG GET protected-mode
+CONFIG GET maxmemory
+CONFIG GET maxmemory-policy
+CONFIG GET save
+CONFIG GET appendonly
+CONFIG GET port
+CONFIG GET tls-port
+SLOWLOG LEN

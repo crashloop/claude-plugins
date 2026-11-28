@@ -820,16 +820,28 @@ def test_a_source_naming_an_unreached_host_is_never_sent(tmp_path):
 
 # Fake Redis and RabbitMQ servers, bound to loopback only.
 
+# The made-up `INFO all` and `CONFIG GET` answers of the fake Redis; no `tls-port` (Redis 5).
+REDIS_INFO = ('# Server\nredis_version:7.2.4\nredis_mode:standalone\nrun_id:' + 'b' * 40
+              + '\nuptime_in_seconds:86400\n\n# Clients\nconnected_clients:3\n\n# Memory\n'
+              'used_memory:1048576\nused_memory_peak:2097152\nmaxmemory:0\n'
+              'maxmemory_policy:noeviction\n\n# Persistence\nrdb_last_save_time:1764237600\n'
+              'rdb_last_bgsave_status:ok\naof_enabled:0\n\n# Replication\nrole:master\n\n'
+              '# Keyspace\ndb0:keys=12,expires=2,avg_ttl=0\n')
+REDIS_CONFIG = {'bind': '127.0.0.1 -::1', 'protected-mode': 'yes', 'maxmemory': '0',
+                'maxmemory-policy': 'noeviction', 'save': '3600 1 300 100', 'appendonly': 'no',
+                'port': '6379'}
+
 class FakeRedis(socketserver.ThreadingTCPServer):
     """Speaks just enough RESP: INFO, AUTH; records every command it receives."""
 
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, password=None, user=None, refuse=None):
+    def __init__(self, password=None, user=None, refuse=None, config=True):
         super().__init__(('127.0.0.1', 0), RedisHandler)
         self.password, self.user, self.commands, self.connections = password, user, [], 0
         self.refuse = refuse  # an error line every command gets, such as `-NOPERM`
+        self.config = config  # False: CONFIG is renamed away, as `rename-command` does
 
 
 class RedisHandler(socketserver.StreamRequestHandler):
@@ -858,6 +870,15 @@ class RedisHandler(socketserver.StreamRequestHandler):
                 body = (f'# Server\r\nredis_version:7.2.4\r\nrun_id:{"a" * 40}\r\n'
                         f'echo:{self.server.password}\r\n').encode()
                 self.wfile.write(b'$%d\r\n%s\r\n' % (len(body), body))
+            elif args == ['INFO', 'all']:
+                body = REDIS_INFO.replace('\n', '\r\n').encode()
+                self.wfile.write(b'$%d\r\n%s\r\n' % (len(body), body))
+            elif args[:2] == ['CONFIG', 'GET'] and len(args) == 3 and self.server.config:
+                pair = [args[2], REDIS_CONFIG[args[2]]] if args[2] in REDIS_CONFIG else []
+                self.wfile.write(b'*%d\r\n' % len(pair) + b''.join(
+                    b'$%d\r\n%s\r\n' % (len(v), v.encode()) for v in pair))
+            elif args == ['SLOWLOG', 'LEN']:
+                self.wfile.write(b':4\r\n')
             else:
                 self.wfile.write(b'-ERR unknown command\r\n')
 
@@ -1084,3 +1105,67 @@ def test_every_sidecar_constant_is_in_its_reviewed_list(engine):
     assert sent and sent <= listed
     if engine != 'mysql':  # the mysql list also holds the probe bodies' statements
         assert listed == sent
+
+
+# Redis inventory (#33): INFO all, CONFIG GET of named keys, SLOWLOG LEN.
+
+REDIS_KEYS = ('bind', 'protected-mode', 'maxmemory', 'maxmemory-policy', 'save', 'appendonly',
+              'port', 'tls-port')
+REDIS_SH = HERE / 'probes' / 'svc' / 'redis.sh'
+
+
+def redis_env(root, port, password='PLANTED_inv'):
+    fake_proc(root, **NET)
+    put(root, '/srv/a/.env', f'REDIS_HOST=127.0.0.1\nREDIS_PORT={port}\n'
+        f'REDIS_PASSWORD={password}\n')
+
+
+def test_redis_inventory_sends_only_the_listed_commands(tmp_path):
+    fake = FakeRedis(password='PLANTED_inv')
+    with serving(fake) as port:
+        redis_env(tmp_path, port)
+        code, out, err = run_query(tmp_path, 'redis', 'info', 'config', 'slowlog')
+    assert code == 0 and 'PLANTED' not in out and 'PLANTED' not in err, err
+    assert fake.connections == 1
+    assert fake.commands == [['INFO', 'server'], ['AUTH', 'PLANTED_inv'], ['INFO', 'server'],
+                             ['INFO', 'all'], *(['CONFIG', 'GET', k] for k in REDIS_KEYS),
+                             ['SLOWLOG', 'LEN']]
+    got = dict(servers(out)[0])
+    assert 'db0:keys=12,expires=2,avg_ttl=0' in got['info']
+    assert got['config'] == ['bind', '127.0.0.1 -::1', 'protected-mode', 'yes', 'maxmemory', '0',
+                             'maxmemory-policy', 'noeviction', 'save', '3600 1 300 100',
+                             'appendonly', 'no', 'port', '6379']
+    assert got['slowlog'] == ['4']
+
+
+def test_redis_config_unavailable_keeps_the_rest(tmp_path):
+    fake = FakeRedis(password='PLANTED_inv', config=False)
+    with serving(fake) as port:
+        redis_env(tmp_path, port)
+        code, out, err = run_query(tmp_path, 'redis', 'info', 'config', 'slowlog')
+    assert code == 0 and 'PLANTED' not in out, err
+    assert [c for c in fake.commands if c[0] == 'CONFIG'] == [['CONFIG', 'GET', 'bind']]
+    titles = [title for title, _ in servers(out)[0]]
+    assert titles[2:] == ['version', 'info', 'config not read: CONFIG unavailable', 'slowlog',
+                          'scrubbed']
+    assert 'unknown command' not in out
+
+
+def test_redis_probe_body_feeds_the_parser(tmp_path):
+    from conftest import parse_sections, section
+    fake = FakeRedis(password='PLANTED_inv')
+    with serving(fake) as port:
+        redis_env(tmp_path, port)
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LC_ALL': 'C',
+               'IM_DB_ROOT': str(tmp_path), 'IM_SIDECAR': str(DB_PL), 'IM_EXCLUDE': EXCLUDE}
+        proc = subprocess.run(['sh', str(REDIS_SH)], capture_output=True, timeout=60,
+                              check=False, env=env)
+    assert proc.returncode == 0 and b'PLANTED' not in proc.stdout, proc.stderr
+    assert not [c for c in fake.commands if 'requirepass' in c or c[0] in ('KEYS', 'SCAN', 'GET')]
+    data = parse_sections([section('svc.redis', proc.stdout)]).get('redis:web')['data']
+    assert (data['version'], data['identity'], data['run_id']) == ('7.2.4', 'b' * 40, 'b' * 40)
+    assert data['endpoint'] == f'127.0.0.1:{port}'
+    assert data['credential'] == {'kind': 'app-env', 'file': '/srv/a/.env'}
+    assert (data['failed_logins'], data['requirepass_set']) == (1, True)
+    assert data['keyspace'] == {'db0': {'keys': 12, 'expires': 2}}
+    assert data['config']['tls-port'] is None and data['slowlog_len'] == 4

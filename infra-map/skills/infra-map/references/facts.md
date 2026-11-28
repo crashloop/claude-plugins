@@ -192,6 +192,10 @@ files is keyed by its main file (`log_summary:S//var/log/auth.log`).
 - `mysql:S`: version, schemas {name: bytes}, total_bytes, engines {}, largest [],
   remote_accounts [], counters {}, credentials_needed
 - `rabbitmq:S`: version, vhosts [], users, queried
+- `redis:S`: version, run_id, role, used_memory, used_memory_peak, maxmemory,
+  maxmemory_policy, persistence {}, keyspace {db: {keys, expires}}, connected_clients,
+  slowlog_len, config {}, requirepass_set, endpoint, identity (run_id), credential,
+  failed_logins
 - `db_remote:S/<engine>/<host>:<port>`: a database or broker reached over a docker network
   (any `## endpoint` of the `db.pl` sidecar that is not a socket or loopback address; those
   fill `<engine>:S`). The engine's data fields, plus endpoint, identity, credential
@@ -332,6 +336,18 @@ One line per module: the probes it registers and the fields it fills.
   script}, status, certificates, clients, bytes_received, bytes_sent, running (null
   without pgrep); `rsyncd` log_file, modules [{name, path, read_only, auth, hosts_allow,
   secrets_file, file}], secrets [{path, mode, state}].
+  `svc.redis` (db.pl output) → `redis:S` for the first socket or loopback server, else
+  `db_remote:S/redis/<address>` (+ engine, local): endpoint, name (as a config wrote it),
+  queried, reason (of `redis not queried`), identity (run_id), credential {kind, file},
+  failed_logins, requirepass_set (true after `-NOAUTH`, false when `none` worked, null when
+  unknown), version, run_id, mode, role, uptime_s, config_file, connected_clients,
+  used_memory, used_memory_peak, maxmemory, maxmemory_policy, persistence {save,
+  appendonly, aof_enabled, rdb_last_save (host-local), rdb_last_bgsave_status,
+  rdb_changes_since_last_save, aof_last_write_status}, keyspace {db: {keys, expires}},
+  stats {blocked_clients, connected_slaves, evicted_keys, expired_keys, keyspace_hits,
+  keyspace_misses, rejected_connections, total_connections_received}, slowlog_len, config
+  {the 8 CONFIG GET keys; null when `config not read`}, not_tried [{kind, file, reason}],
+  scrubbed. Unread fields are null.
 - `packages`: `base.packages` → `package:S/<name>` (arch suffix kept) {version, source,
   source_version, status, manager (`dpkg`, `apk`)}, a row the mask cut skipped with a
   note; `base.pkg_history` → `pkg_history:S`
