@@ -3,3 +3,8 @@
 # every addition.
 
 /api/overview
+/api/vhosts
+/api/users?columns=name,tags
+/api/queues?columns=name,vhost,messages,consumers,durable,state,memory&sort=messages&sort_reverse=true&page=1&page_size=500
+/api/nodes
+/api/connections?columns=name&page=1&page_size=1

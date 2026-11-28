@@ -1,1 +1,4 @@
-## rabbitmq not queried: epmd is not running, and rabbitmqctl would start it
+## endpoints
+## sources
+## notes
+## rabbitmq not queried: management API on TLS only

@@ -310,18 +310,85 @@ def test_mysql_malformed_row_raises():
     assert err.value.line == 4
 
 
-def test_rabbitmq_queried():
+RABBIT_UNREAD = {'version': None, 'vhosts': None, 'users': None, 'user_list': None,
+                 'queues': None, 'queues_total': None, 'nodes': None, 'connections': None,
+                 'identity': None, 'credential': None}
+
+
+def test_rabbitmq_local_server_through_the_management_api():
     fs = parse_sections([_sec('svc.rabbitmq')])
-    assert _data(fs, 'rabbitmq:web') == {'queried': True, 'version': '3.12.1',
-                                          'vhosts': ['/', 'shop'], 'users': 3}
+    assert _data(fs, 'rabbitmq:web') == {
+        'queried': True, 'reason': None, 'version': '3.12.1', 'vhosts': ['/', 'shop'],
+        'users': 3,
+        'user_list': [{'name': 'guest', 'tags': ['administrator']},
+                      {'name': 'shop', 'tags': []},
+                      {'name': 'watch', 'tags': ['monitoring', 'management']}],
+        'queues': [{'name': 'orders', 'vhost': 'shop', 'messages': 4, 'consumers': 1,
+                    'durable': True, 'state': 'running', 'memory': 55000},
+                   {'name': 'mail', 'vhost': '/', 'messages': 0, 'consumers': 0,
+                    'durable': False, 'state': 'idle', 'memory': 14000}],
+        'queues_total': 2,
+        'nodes': [{'name': 'rabbit@mq', 'running': True, 'mem_used': 104857600,
+                   'mem_limit': 1073741824, 'mem_alarm': False, 'fd_used': 45,
+                   'fd_total': 1048576, 'disk_free': 21474836480,
+                   'disk_free_limit': 50000000, 'disk_free_alarm': False,
+                   'uptime': 86400000}],
+        'connections': 2, 'endpoint': '127.0.0.1:15672',
+        'identity': {'cluster_name': 'rabbit@mq.example.org', 'node': 'rabbit@mq'},
+        'credential': {'kind': 'guest', 'file': None}, 'failed_logins': 0}
 
 
-def test_rabbitmq_not_queried():
-    fs = parse_sections([_sec('svc.rabbitmq', 'not_queried')])
-    assert _data(fs, 'rabbitmq:web') == {'queried': False, 'version': None, 'vhosts': [],
-                                          'users': None}
+def test_rabbitmq_docker_network_server_is_db_remote():
+    fs = parse_sections([_sec('svc.rabbitmq')])
+    data = _data(fs, 'db_remote:web/rabbitmq/172.18.0.9:15672')
+    assert data == {
+        'queried': True, 'reason': None, 'version': '3.8.9', 'vhosts': ['/'],
+        'users': None, 'user_list': None,
+        'queues': [{'name': 'jobs', 'vhost': '/', 'messages': 0, 'consumers': 2,
+                    'durable': False, 'state': 'running', 'memory': 12000}],
+        'queues_total': 1, 'nodes': None, 'connections': 0, 'endpoint': '172.18.0.9:15672',
+        'identity': {'cluster_name': 'rabbit@mq2.example.org', 'node': 'rabbit@mq2'},
+        'credential': {'kind': 'app-env', 'file': '/srv/shop/.env'}, 'failed_logins': 1}
     notes = _data(fs, 'coverage:web/svc.rabbitmq')['notes']
-    assert notes == ['rabbitmq not queried: epmd is not running, and rabbitmqctl would start it']
+    assert notes == ['users not read: http 403', 'nodes not read: http 403']
+
+
+def test_rabbitmq_tls_only_is_not_queried():
+    fs = parse_sections([_sec('svc.rabbitmq', 'not_queried')])
+    assert _data(fs, 'rabbitmq:web') == {
+        **RABBIT_UNREAD, 'queried': False, 'reason': 'management API on TLS only',
+        'endpoint': None, 'failed_logins': None}
+    notes = _data(fs, 'coverage:web/svc.rabbitmq')['notes']
+    assert notes == ['rabbitmq not queried: management API on TLS only']
+
+
+def test_rabbitmq_login_failed_keeps_the_count():
+    fs = parse_sections([_sec('svc.rabbitmq', 'login_failed')])
+    assert _data(fs, 'rabbitmq:web') == {
+        **RABBIT_UNREAD, 'queried': False, 'reason': 'login failed',
+        'endpoint': '127.0.0.1:15672', 'failed_logins': 2}
+
+
+def test_rabbitmq_absent_adds_no_fact():
+    fs = parse_sections([_sec('svc.rabbitmq', 'absent')])
+    assert fs.of_type('rabbitmq') == [] and fs.of_type('db_remote') == []
+
+
+def test_rabbitmq_unreadable_reply_is_a_note():
+    text = ('## endpoint rabbitmq 127.0.0.1:15672\n## login\nguest\t-\t0\t127.0.0.1:15672\n'
+            '## version\n{"rabbitmq_version":"3.12.1"}\n## vhosts\n[{"name":"/"},{"na\n')
+    fs = parse_sections([section('svc.rabbitmq', text)])
+    data = _data(fs, 'rabbitmq:web')
+    assert data['version'] == '3.12.1' and data['vhosts'] is None
+    assert _data(fs, 'coverage:web/svc.rabbitmq')['notes'] == [
+        'rabbitmq: vhosts reply unreadable']
+
+
+def test_rabbitmq_bad_login_row_raises():
+    text = '## endpoint rabbitmq 127.0.0.1:15672\n## login\nguest\t-\tmany\n'
+    with pytest.raises(facts.ParseError) as err:
+        parse_sections([section('svc.rabbitmq', text)])
+    assert err.value.line == 3
 
 
 def test_openvpn_isolation_options_and_hooks():

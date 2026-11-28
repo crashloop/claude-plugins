@@ -191,7 +191,9 @@ files is keyed by its main file (`log_summary:S//var/log/auth.log`).
 - `php:S`: version, modules [], settings {}, pools [{name, listen, user}]
 - `mysql:S`: version, schemas {name: bytes}, total_bytes, engines {}, largest [],
   remote_accounts [], counters {}, credentials_needed
-- `rabbitmq:S`: version, vhosts [], users, queried
+- `rabbitmq:S`: version, vhosts [], users, queried, reason, user_list [{name, tags}],
+  queues [], queues_total, nodes [], connections, endpoint, identity {cluster_name, node},
+  credential {kind, file}, failed_logins
 - `redis:S`: version, run_id, role, used_memory, used_memory_peak, maxmemory,
   maxmemory_policy, persistence {}, keyspace {db: {keys, expires}}, connected_clients,
   slowlog_len, config {}, requirepass_set, endpoint, identity (run_id), credential,
@@ -331,7 +333,16 @@ One line per module: the probes it registers and the fields it fills.
   total_bytes, engines {engine: tables}, largest [{schema, table, engine, rows,
   data_bytes, index_bytes}], remote_accounts [{user, host}], counters, settings,
   credentials_needed, credential_files {path: state} (queried fields null when
-  credentials are needed); `rabbitmq` queried, version, vhosts, users; `vpn` proto, port,
+  credentials are needed); `rabbitmq` (and `db_remote:S/rabbitmq/<address>` for a server
+  that is not local) from the `db.pl` management API output: queried (an API reply was
+  read), reason (the `not queried` reason), version, vhosts [name], users (count),
+  user_list [{name, tags []}], queues [{name, vhost, messages, consumers, durable, state,
+  memory}] (top 500 by messages), queues_total, nodes [{name, running, mem_used,
+  mem_limit, mem_alarm, fd_used, fd_total, disk_free, disk_free_limit, disk_free_alarm,
+  uptime}], connections (count), endpoint, identity {cluster_name, node}, credential
+  {kind, file} or null, failed_logins; a field is null when its part was not read
+  (`## users not read: http 403`), and no fact is made when RabbitMQ is absent; `vpn`
+  proto, port,
   dev, server, options {client-to-client, duplicate-cn, topology}, hooks {directive:
   script}, status, certificates, clients, bytes_received, bytes_sent, running (null
   without pgrep); `rsyncd` log_file, modules [{name, path, read_only, auth, hosts_allow,
