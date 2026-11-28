@@ -27,7 +27,17 @@ my %QUERIES = (
     mysql => {version => ['SELECT VERSION(), @@server_uuid']},
     postgres => {version => ['SELECT version(), system_identifier FROM pg_control_system()']},
     redis => {version => ['INFO server']},
-    rabbitmq => {version => ['/api/overview']},
+    # users: name and tags only (the sidecar drops any other field); connections: one paged
+    # row, for total_count.
+    rabbitmq => {
+        version => ['/api/overview'],
+        vhosts => ['/api/vhosts'],
+        users => ['/api/users?columns=name,tags'],
+        queues => ['/api/queues?columns=name,vhost,messages,consumers,durable,state,memory'
+                   . '&sort=messages&sort_reverse=true&page=1&page_size=500'],
+        nodes => ['/api/nodes'],
+        connections => ['/api/connections?columns=name&page=1&page_size=1'],
+    },
 );
 my %LOGIN = (redis => ['AUTH']);    # followed by the source's user, if any, and secret
 my %CLIENT = (mysql => 'mysql', postgres => 'psql');
@@ -486,15 +496,37 @@ sub records {
 
 sub secret_less { return !length($_[0]{user} // '') && !length($_[0]{pass} // '') }
 
-# The management port: rabbitmq.conf `management.tcp.port` (or the legacy
-# `management.listener.port`), else 15672.
+# A port of rabbitmq.conf: the first of KEYS set, else DEFAULT. The management port is
+# `management.tcp.port` (or the legacy `management.listener.port`), else 15672.
 sub rabbit_port {
-    my $text = read_source('/etc/rabbitmq/rabbitmq.conf') // return 15672;
-    for my $key ('management.tcp.port', 'management.listener.port') {
+    my ($default, @keys) = @_;
+    my $text = read_source('/etc/rabbitmq/rabbitmq.conf') // return $default;
+    for my $key (@keys) {
         next unless $text =~ /^\s*\Q$key\E\s*=\s*([0-9]{1,5})\s*$/m;
         return $1 if $1 >= 1 && $1 <= 65535;
     }
-    return 15672;
+    return $default;
+}
+
+# True when this target listens on one of these TCP ports, on any address.
+sub listening {
+    my %want = map { $_ => 1 } @_;
+    for my $file ('/proc/net/tcp', '/proc/net/tcp6') {
+        for (read_lines($file)) {
+            my @f = split ' ';
+            return 1 if @f > 3 && $f[3] eq '0A' && $f[1] =~ /:([0-9A-F]{4})\z/i && $want{hex $1};
+        }
+    }
+    return 0;
+}
+
+# Why no management endpoint was found: TLS only (core perl has no TLS), or AMQP without
+# the management plugin; undef when RabbitMQ does not listen here.
+sub rabbit_absent {
+    return undef if listening($PORT{rabbitmq});    # out of reach: the notes say so
+    return 'management API on TLS only' if listening(rabbit_port(15671, 'management.ssl.port'));
+    return 'management API absent' if listening(5672, 5671);
+    return undef;
 }
 
 sub is_loop { return $_[0] =~ /^(?:127\.[0-9.]+|\[::1\]):[0-9]+\z/ }
@@ -546,7 +578,8 @@ sub discover {
         my @f = split ' ';
         $unix{$f[7]} = $f[6] if @f >= 8 && $f[3] eq '00010000';
     }
-    $PORT{rabbitmq} = rabbit_port() if $ENGINE eq 'rabbitmq';
+    $PORT{rabbitmq} = rabbit_port(15672, 'management.tcp.port', 'management.listener.port')
+        if $ENGINE eq 'rabbitmq';
     @NETS = on_link();
     listeners(\%unix);
     my (@sources, %dup);
@@ -945,7 +978,8 @@ sub timed_out {
 # One HTTP/1.1 GET on a kept connection, reconnecting when the server closed it.
 sub http_get {
     my ($http, $path, $auth) = @_;
-    $http->{io} //= connect_to($http->{address}) // return ();
+    $http->{io} //= connect_to($http->{address})
+        // do { $http->{refused} = $! == POSIX::ECONNREFUSED(); return () };
     my $request = "GET $path HTTP/1.1\r\nHost: $http->{address}\r\nAuthorization: Basic $auth"
         . "\r\nAccept: application/json\r\n\r\n";
     send_all($http->{io}{sock}, $request) or return ();
@@ -978,6 +1012,17 @@ sub http_get {
     return ($status, $body);
 }
 
+# A RabbitMQ reply as printed. Users keep only name and tags, whatever the server sent, so
+# no password hash is printed; undef when the users reply is not a list of objects.
+sub rabbit_reply {
+    my ($name, $body) = @_;
+    return $body unless $name eq 'users';
+    my $json = JSON::PP->new->utf8->canonical;
+    my $users = eval { $json->decode($body) };
+    return undef unless ref $users eq 'ARRAY' && !grep { ref $_ ne 'HASH' } @$users;
+    return $json->encode([map { +{name => $_->{name}, tags => $_->{tags}} } @$users]) . "\n";
+}
+
 # RabbitMQ: the management API with Basic auth. 401 or 403 is a failed attempt; 404 on the
 # first path means the management plugin is off.
 sub rabbit_session {
@@ -992,23 +1037,31 @@ sub rabbit_session {
             my $src = $try->{src};
             my $auth = encode_base64(($src->{user} // '') . ':' . ($src->{pass} // ''), '');
             my ($status, $body) = http_get($http, $first, $auth);
-            return $result = {failed => $failed, reason => 'connection failed'}
+            return $result = {failed => $failed, reason => $http->{refused}
+                                  ? 'management API absent' : 'connection failed'}
                 unless defined $status;
             return $result = {failed => $failed, reason => 'management API absent'}
                 if $status eq '404';
             if ($status ne '200') { $failed++; next }
             $cache{$first} = $body;
             $result = {%$try, failed => $failed, parts => []};
+            # A refused or unusable reply after the login is `## NAME not read: WHY`.
             for my $name (@$names) {
-                my $text = '';
+                my ($title, $text) = ($name, '');
                 for my $path (@{$QUERIES{rabbitmq}{$name}}) {
                     my ($code, $got) = defined $cache{$path} ? ('200', $cache{$path})
                         : http_get($http, $path, $auth);
                     return $result->{cut} = 1 unless defined $code;
-                    $text .= $code eq '200' ? $got : "http $code";
+                    $got = rabbit_reply($name, $got) if $code eq '200';
+                    if ($code ne '200' || !defined $got) {
+                        ($title, $text) = ("$name not read: "
+                                           . ($code ne '200' ? "http $code" : 'bad reply'), '');
+                        last;
+                    }
+                    $text .= $got;
                     $text .= "\n" unless $text =~ /\n\z/;
                 }
-                push @{$result->{parts}}, [$name, $text];
+                push @{$result->{parts}}, [$title, $text];
             }
             return;
         }
@@ -1055,6 +1108,8 @@ sub query {
     my ($servers, $sources, $names) = @_;
     my $client = $CLIENT{$ENGINE} ? find_client($CLIENT{$ENGINE}) : '';
     my $pattern = secret_pattern($sources);
+    my $absent = $ENGINE eq 'rabbitmq' && !@$servers ? rabbit_absent() : undef;
+    print "## rabbitmq not queried: $absent\n" if defined $absent;
     for my $srv (@$servers) {
         print "## endpoint $ENGINE ", esc($srv->{addresses}[0]), "\n";
         if (!defined $client) {

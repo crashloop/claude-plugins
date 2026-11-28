@@ -2,6 +2,7 @@
 OpenVPN and the rsync daemon (`svc.supervisor` belongs to the job parsers).
 """
 import hashlib
+import json
 import posixpath
 import re
 import shlex
@@ -476,23 +477,120 @@ def mysql(section, ctx):
 # RabbitMQ
 
 
+RABBIT_QUEUE = ('name', 'vhost', 'messages', 'consumers', 'durable', 'state', 'memory')
+RABBIT_NODE = ('name', 'running', 'mem_used', 'mem_limit', 'mem_alarm', 'fd_used', 'fd_total',
+               'disk_free', 'disk_free_limit', 'disk_free_alarm', 'uptime')
+RABBIT_PARTS = ('version', 'vhosts', 'users', 'queues', 'nodes', 'connections')
+
+
+def _rabbit_server(endpoint):
+    """A server's data before its parts are read: every queried field null."""
+    return {'queried': False, 'reason': None, 'version': None, 'vhosts': None, 'users': None,
+            'user_list': None, 'queues': None, 'queues_total': None, 'nodes': None,
+            'connections': None, 'endpoint': endpoint, 'identity': None, 'credential': None,
+            'failed_logins': None}
+
+
+def _rabbit_page(value):
+    """`(items, total)` of a paged reply (`items`, `total_count`) or of a plain list."""
+    if isinstance(value, list):
+        return value, len(value)
+    if isinstance(value, dict) and isinstance(value.get('items'), list):
+        total = value.get('total_count')
+        return value['items'], total if isinstance(total, int) else len(value['items'])
+    raise ValueError('not a list')
+
+
+def _rabbit_rows(items, keys):
+    if not all(isinstance(item, dict) for item in items):
+        raise ValueError('not a list of objects')
+    return [{key: item.get(key) for key in keys} for item in items]
+
+
+def _rabbit_tags(tags):
+    """Tags as a list: the API gives a list (3.9 on) or one comma-separated string."""
+    if isinstance(tags, list):
+        return [str(t) for t in tags]
+    return [t.strip() for t in str(tags or '').split(',') if t.strip()]
+
+
+def _rabbit_part(data, name, value):
+    """Fills the fields of one API reply; ValueError when its shape is not the API's."""
+    if name == 'version':
+        if not isinstance(value, dict):
+            raise ValueError('not an object')
+        data['version'] = value.get('rabbitmq_version')
+        data['identity'] = {'cluster_name': value.get('cluster_name'),
+                            'node': value.get('node')}
+    elif name == 'vhosts':
+        data['vhosts'] = [row['name'] for row in _rabbit_rows(_rabbit_page(value)[0], ('name',))]
+    elif name == 'users':
+        rows = _rabbit_rows(_rabbit_page(value)[0], ('name', 'tags'))
+        data['user_list'] = [{'name': r['name'], 'tags': _rabbit_tags(r['tags'])} for r in rows]
+        data['users'] = len(rows)
+    elif name == 'queues':
+        items, data['queues_total'] = _rabbit_page(value)
+        data['queues'] = _rabbit_rows(items, RABBIT_QUEUE)
+    elif name == 'nodes':
+        data['nodes'] = _rabbit_rows(_rabbit_page(value)[0], RABBIT_NODE)
+    else:
+        data['connections'] = _rabbit_page(value)[1]
+
+
+def _rabbit_login(data, part):
+    """The `## login` row: kind, file, failed logins, address used (`-` when none)."""
+    rows = [(n, ln.split('\t')) for n, ln in _numbered(part) if ln.strip()]
+    if len(rows) != 1 or len(rows[0][1]) != 4 or not rows[0][1][2].isdigit():
+        raise ParseError(rows[0][0] if rows else part.line, 'rabbitmq: bad login row')
+    kind, file, failed, _ = rows[0][1]
+    data['failed_logins'] = int(failed)
+    data['credential'] = None if kind == '-' else {
+        'kind': kind, 'file': None if file == '-' else file}
+
+
+def _rabbit_local(endpoint):
+    return endpoint.startswith(('/', '127.', '[::1]:'))
+
+
 @parser('svc.rabbitmq')
 def rabbitmq(section, ctx):
-    """`rabbitmq:S`; `queried` false when the probe did not run rabbitmqctl."""
-    data = {'queried': True, 'version': None, 'vhosts': [], 'users': None}
+    """`rabbitmq:S` for the local server and `db_remote:S/rabbitmq/<address>` for others.
+
+    Reads the db.pl sidecar output. No fact when no endpoint and no `not queried` header.
+    """
+    servers, top, cur = [], None, None
     for part in parts(section.text):
-        lines = [ln.strip() for ln in part.lines if ln.strip()]
-        if not _read(part):
-            data['queried'] = False
-        elif part.title == 'version':
-            m = re.match(r'^\d+(\.\d+)+\S*$', lines[0]) if lines else None
-            data['version'] = m[0] if m else None
-        elif part.title == 'virtual hosts':
-            data['vhosts'] = lines[1:] if lines[:1] == ['name'] else lines
-        elif part.title == 'users':
-            m = re.match(r'^count (\d+)$', lines[0]) if lines else None
-            data['users'] = int(m[1]) if m else None
-    ctx.add('rabbitmq', (), data)
+        title = part.title
+        if title.startswith('endpoint rabbitmq '):
+            cur = _rabbit_server(title[len('endpoint rabbitmq '):])
+            servers.append(cur)
+        elif title.startswith('rabbitmq not queried: '):
+            reason = title[len('rabbitmq not queried: '):]
+            if cur is None:
+                top = reason
+            else:
+                cur['reason'] = reason
+        elif cur is not None and title == 'login':
+            _rabbit_login(cur, part)
+        elif cur is not None and title in RABBIT_PARTS:
+            cur['queried'] = True
+            try:
+                _rabbit_part(cur, title, json.loads('\n'.join(part.lines)))
+            except ValueError:
+                ctx.note(f'rabbitmq: {title} reply unreadable')
+    if not servers and top is not None:
+        data = _rabbit_server(None)
+        data['reason'] = top
+        ctx.add('rabbitmq', (), data)
+    local = False
+    for data in servers:
+        if _rabbit_local(data['endpoint']) and not local:
+            local = True
+            ctx.add('rabbitmq', (), data)
+        elif _rabbit_local(data['endpoint']):
+            ctx.note('rabbitmq: a second local server left out')
+        else:
+            ctx.add('db_remote', ('rabbitmq', data['endpoint']), data)
 
 
 # OpenVPN

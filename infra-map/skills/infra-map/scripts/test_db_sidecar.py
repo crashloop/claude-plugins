@@ -867,9 +867,10 @@ class FakeRabbit(http.server.ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, user, password, status=200):
+    def __init__(self, user, password, status=200, routes=None):
         super().__init__(('127.0.0.1', 0), RabbitHandler)
         self.user, self.password, self.status, self.requests = user, password, status, []
+        self.routes = routes or {}  # path: (status, JSON value) once logged in
 
 
 class RabbitHandler(http.server.BaseHTTPRequestHandler):
@@ -883,6 +884,9 @@ class RabbitHandler(http.server.BaseHTTPRequestHandler):
         status = self.server.status if ok else 401
         body = json.dumps({'rabbitmq_version': '3.13.1', 'cluster_name': 'rabbit@example.org',
                            'echo': password, 'auth': auth[6:]}).encode()
+        if ok and self.path in self.server.routes:
+            status, value = self.server.routes[self.path]
+            body = json.dumps(value).encode()
         body = body if status == 200 else b'{}'
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
@@ -1047,6 +1051,101 @@ def test_rabbitmq_404_means_no_management_api(tmp_path):
     assert code == 0, err
     assert servers(out)[0][1:] == [('login', ['-\t-\t0\t-']),
                                    ('rabbitmq not queried: management API absent', [])]
+
+
+# RabbitMQ inventory (#34): the management API paths after the login.
+RABBIT_NAMES = ('vhosts', 'users', 'queues', 'nodes', 'connections')
+RABBIT_PATHS = {
+    'vhosts': '/api/vhosts',
+    'users': '/api/users?columns=name,tags',
+    'queues': '/api/queues?columns=name,vhost,messages,consumers,durable,state,memory'
+              '&sort=messages&sort_reverse=true&page=1&page_size=500',
+    'nodes': '/api/nodes',
+    'connections': '/api/connections?columns=name&page=1&page_size=1',
+}
+RABBIT_USERS = [{'name': 'guest', 'tags': ['administrator'], 'password_hash': 'PLANTED_h1',
+                 'hashing_algorithm': 'rabbit_password_hashing_sha256'},
+                {'name': 'shop', 'tags': [], 'password_hash': 'PLANTED_h2', 'limits': {}}]
+
+
+def rabbit_run(tmp_path, routes, *, tcp=None):
+    """A loopback management API with `routes`, queried for every inventory name by guest."""
+    fake = FakeRabbit('guest', 'guest', routes=routes)
+    with serving(fake) as port:
+        fake_proc(tmp_path, tcp=tcp or [('0.0.0.0', port, '0A')], **NET)
+        put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', f'management.tcp.port = {port}\n')
+        code, out, err = run_query(tmp_path, 'rabbitmq', *RABBIT_NAMES)
+    assert code == 0, err
+    return fake, out, port
+
+
+def test_rabbitmq_reads_each_path_once_and_users_without_hashes(tmp_path):
+    routes = {RABBIT_PATHS['vhosts']: (200, [{'name': '/'}, {'name': 'shop'}]),
+              RABBIT_PATHS['users']: (200, RABBIT_USERS),
+              RABBIT_PATHS['queues']: (200, {'items': [], 'total_count': 0}),
+              RABBIT_PATHS['nodes']: (200, [{'name': 'rabbit@mq', 'mem_alarm': False}]),
+              RABBIT_PATHS['connections']: (200, {'items': [], 'total_count': 7})}
+    fake, out, port = rabbit_run(tmp_path, routes)
+    assert 'PLANTED' not in out and 'password_hash' not in out
+    assert [r[0] for r in fake.requests] == ['/api/overview'] + [
+        RABBIT_PATHS[n] for n in RABBIT_NAMES]
+    got = dict(servers(out)[0])
+    assert got['login'] == [f'guest\t-\t0\t127.0.0.1:{port}']
+    assert json.loads(got['users'][0]) == [{'name': 'guest', 'tags': ['administrator']},
+                                           {'name': 'shop', 'tags': []}]
+    assert json.loads(got['connections'][0]) == {'items': [], 'total_count': 7}
+    assert json.loads(got['vhosts'][0]) == [{'name': '/'}, {'name': 'shop'}]
+    assert json.loads(got['version'][0])['rabbitmq_version'] == '3.13.1'
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_rabbitmq_users_refused_is_users_not_read(tmp_path, status):
+    fake, out, port = rabbit_run(tmp_path, {RABBIT_PATHS['users']: (status, {})})
+    titles = [t for t, _ in servers(out)[0]]
+    assert f'users not read: http {status}' in titles and 'users' not in titles
+    assert 'queues' in titles and 'connections' in titles
+    # A refused path after the login is no failed login.
+    assert dict(servers(out)[0])['login'] == [f'guest\t-\t0\t127.0.0.1:{port}']
+
+
+def test_rabbitmq_users_reply_that_is_not_json_is_not_printed(tmp_path):
+    fake, out, _ = rabbit_run(tmp_path, {RABBIT_PATHS['users']: (200, 'PLANTED_x')})
+    assert 'PLANTED' not in out
+    assert 'users not read: bad reply' in [t for t, _ in servers(out)[0]]
+
+
+def test_rabbitmq_refused_connection_means_no_management_api(tmp_path):
+    with serving(FakeRabbit('guest', 'guest')) as port:
+        pass
+    fake_proc(tmp_path, tcp=[('0.0.0.0', port, '0A')], **NET)
+    put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', f'management.tcp.port = {port}\n')
+    code, out, err = run_query(tmp_path, 'rabbitmq')
+    assert code == 0, err
+    assert servers(out)[0][1:] == [('login', ['-\t-\t0\t-']),
+                                   ('rabbitmq not queried: management API absent', [])]
+
+
+@pytest.mark.parametrize('conf,port', [('', 15671), ('management.ssl.port = 15699\n', 15699)])
+def test_rabbitmq_tls_only_management_port(tmp_path, conf, port):
+    fake_proc(tmp_path, tcp=[('0.0.0.0', 5671, '0A'), ('0.0.0.0', port, '0A')], **NET)
+    put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', conf)
+    code, out, err = run_query(tmp_path, 'rabbitmq', *RABBIT_NAMES)
+    assert code == 0, err
+    assert out.endswith('## notes\n## rabbitmq not queried: management API on TLS only\n')
+
+
+def test_rabbitmq_amqp_without_management_port(tmp_path):
+    fake_proc(tmp_path, tcp=[('127.0.0.1', 5672, '0A')], **NET)
+    code, out, err = run_query(tmp_path, 'rabbitmq')
+    assert code == 0, err
+    assert out.endswith('## notes\n## rabbitmq not queried: management API absent\n')
+
+
+def test_no_rabbitmq_prints_only_discovery(tmp_path):
+    fake_proc(tmp_path, tcp=[('0.0.0.0', 5432, '0A'), ('0.0.0.0', 5673, '01')], **NET)
+    code, out, err = run_query(tmp_path, 'rabbitmq')
+    assert code == 0, err
+    assert out == '## endpoints\n## sources\n## notes\n'
 
 
 def test_refused_connection(tmp_path):

@@ -81,7 +81,7 @@ SERVICES = {
     'svc.tls_files': ('both', 'yes', 'named', ('nginx', 'openssl')),
     'svc.php': ('both', 'no', 'full', ('php',)),
     'svc.mysql': ('both', 'prefer', 'full', ('mysql',)),
-    'svc.rabbitmq': ('both', 'prefer', 'full', ('rabbitmqctl',)),
+    'svc.rabbitmq': ('both', 'prefer', 'full', ('perl',)),
     'svc.openvpn': ('both', 'prefer', 'full', ('openvpn',)),
     'svc.rsyncd': ('both', 'prefer', 'full', ()),
     'svc.supervisor': ('both', 'prefer', 'full', ()),
@@ -381,41 +381,24 @@ def test_imenv_names_with_spaces_and_bare_entries_are_masked():
     assert 'IMENV web A B=SECRET:' in got and 'IMENV web PATH=SECRET:' in got
 
 
-RABBIT_BINS = ('/usr/sbin/rabbitmqctl', '/usr/bin/rabbitmqctl', '/sbin/rabbitmqctl',
-               '/usr/local/sbin/rabbitmqctl', '/usr/local/bin/rabbitmqctl')
-
-
-@pytest.mark.parametrize('wrapper,cookie,want', [
-    ('#!/bin/sh\nsu rabbitmq -s /bin/sh -c "/usr/lib/rabbitmq/bin/rabbitmqctl"\n', True,
-     '## rabbitmq skipped: wrapper would open a PAM session'),
-    ('#!/bin/sh\nexec runuser -u rabbitmq -- /usr/lib/rabbitmq/bin/rabbitmqctl "$@"\n', True,
-     '## rabbitmq skipped: wrapper would open a PAM session'),
-    ('#!/bin/sh\nexec "$ESCRIPT_DIR/rabbitmqctl" "$@"\n', True, 'ran 0 -q version'),
-    ('#!/bin/sh\nexec "$ESCRIPT_DIR/rabbitmqctl" "$@"\n', False, 'rabbitmqctl would create'),
-])
-def test_rabbitmq_runs_only_without_su_and_with_a_cookie(shipped, tmp_path, wrapper, cookie,
-                                                         want):
+def test_rabbitmq_runs_the_db_sidecar_and_never_rabbitmqctl(shipped, tmp_path):
     probe = next(p for p in shipped if p.id == 'svc.rabbitmq')
-    body = probe.body
-    assert all(b in body for b in RABBIT_BINS)
-    for num, path in enumerate(RABBIT_BINS):
-        body = body.replace(path, str(tmp_path / f'w{num}'))
-    (tmp_path / 'w0').write_text(wrapper, encoding='utf-8')
-    fake = tmp_path / 'bin'
-    fake.mkdir()
-    for name, text in (('id', 'echo 0'), ('pgrep', 'exit 0'),
-                       ('rabbitmqctl', 'echo "ran $ERL_CRASH_DUMP_SECONDS $*"')):
-        (fake / name).write_text(f'#!/bin/sh\n{text}\n', encoding='utf-8')
-        (fake / name).chmod(0o755)
-    if cookie:
-        (tmp_path / '.erlang.cookie').write_text('x', encoding='utf-8')
-    item = dataclasses.replace(probe, body=body)
-    proc = subprocess.run(['dash', '-c', stream.probe_script(item, EXCLUDE)],
-                          env={'PATH': f'{fake}:/usr/bin:/bin', 'HOME': str(tmp_path)},
-                          cwd='/', capture_output=True, timeout=60, check=False)
-    out = proc.stdout.decode()
-    assert proc.returncode == 0 and want in out, out
-    assert ('ran' in out) == want.startswith('ran')
+    assert probe.sidecar == SHIPPED / 'svc' / 'db.pl'
+    assert 'rabbitmqctl' not in re.sub(r'(?m)^#.*$', '', probe.body)
+    # A made-up root where only AMQP listens: the sidecar runs in query mode from fd 3.
+    net = tmp_path / 'proc' / 'net'
+    net.mkdir(parents=True)
+    (net / 'tcp').write_text('  sl  local_address rem_address   st\n'
+                             '   0: 0100007F:1628 00000000:0000 0A 0 0 0 0 0 1 1 0\n',
+                             encoding='utf-8')
+    with open(probe.sidecar, 'rb') as sidecar:
+        proc = subprocess.run(['dash', '-c', stream.probe_script(probe, EXCLUDE)],
+                              env={'PATH': '/usr/bin:/bin', 'IM_DB_ROOT': str(tmp_path)},
+                              stdin=sidecar, cwd='/', capture_output=True, timeout=60,
+                              check=False)
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert proc.stdout.decode() == ('## endpoints\n## sources\n## notes\n'
+                                    '## rabbitmq not queried: management API absent\n')
 
 
 def test_docker_env_lines_are_always_masked(shipped, tmp_path):

@@ -1,0 +1,10 @@
+## endpoints
+rabbitmq	127.0.0.1:15672	listen	-
+## sources
+guest	-	yes	127.0.0.1:15672
+rabbitmq-conf	/etc/rabbitmq/rabbitmq.conf	yes	-
+## notes
+## endpoint rabbitmq 127.0.0.1:15672
+## login
+-	-	2	-
+## rabbitmq not queried: login failed
