@@ -135,8 +135,21 @@ runs/<stamp>/             stamp: UTC, YYYYMMDDTHHMMSSZ
                   skipped: [{address, parts: ["tls" | "http" | "ports"],
                              reason: "not listed"}],
                   timeout?: ["dns" | "tls" | "http" | "ports"]}},
- not_probed: [{name, reason}], elapsed_s, error?}
+ not_probed: [{name, reason}], elapsed_s, error?,
+ inside_ports?: {<address>: {"<proto>/<port>": "open" | "closed" | "filtered"
+                             | "not tested" | {error}}},
+ inside_ports_error?: class}
 ```
+
+- `inside_ports`: after the hosts are collected and the outside probes end, the ports each
+  reached host listens on (`base.listeners` of the host target, not of containers) or
+  publishes through docker are connected to, on that host's listed `addresses` only. A
+  bind to `*`, `::` or docker's empty host IP is tested on every listed address, `0.0.0.0`
+  on every listed IPv4 address, any other bind only when it is a listed address. Loopback
+  and unlisted binds, and ports the outside probes already tested, are left out. Only TCP
+  is connected, at most 8 at once, under a 30 s deadline; UDP, and a TCP port not begun by
+  the deadline, read `not tested`. Absent with `--only`, `--no-outside`, or when host
+  collection failed; `inside_ports_error` names the class when the pass itself failed.
 
 - `timeout` lists the parts still open at the deadline; the parts it does not list are
   whole. A call cut at the deadline reads `{error: "Timeout"}`.

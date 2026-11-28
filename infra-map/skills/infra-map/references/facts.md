@@ -243,8 +243,9 @@ One line per module: the probes it registers and the fields it fills.
   server, address}, addresses, allowed, not_probed, skipped, timeout, error?; `dns` values,
   resolver, nameserver, agree; `certificate:<name>/<address>` the TLS fields with key_mode
   and key_owner null, or {error}; `http` every `outside.json` field, or {error}; `port`
-  state or error, source `listed`; `coverage:outside/outside` notes hold timeouts by part
-  and a whole-run error class.
+  state or error, source `listed` (outside probes) or `inside` (`inside_ports`, any proto,
+  state may be `not tested`); `coverage:outside/outside` notes hold timeouts by part, a
+  whole-run error class and an inside-port pass error class.
 - `jobs`: `base.cron` → `job:S/cron/<12 hex of file and line>` (kind, schedule verbatim,
   user, command, file, copies), `check:S/base.cron` items (variables: file, name; unread
   lines: file; listings: mode, uid, bytes, modified, path; access: uid, mode, bytes, path);

@@ -177,6 +177,29 @@ def test_a_failed_port_probe_keeps_its_error():
                                                            'source': 'listed'}
 
 
+def test_inside_ports_become_port_facts():
+    outside = {**OUTSIDE, 'inside_ports': {
+        '192.0.2.10': {'tcp/8443': 'open', 'tcp/5672': 'filtered', 'udp/1194': 'not tested',
+                       'tcp/9000': {'error': 'ValueError'}},
+        '2001:db8::10': {'tcp/8443': 'closed'}}}
+    fs = _parse(outside)
+    assert _data(fs, 'port', '192.0.2.10', 'tcp', '8443') == {'state': 'open',
+                                                             'source': 'inside'}
+    assert _data(fs, 'port', '192.0.2.10', 'tcp', '5672')['state'] == 'filtered'
+    assert _data(fs, 'port', '192.0.2.10', 'udp', '1194')['state'] == 'not tested'
+    assert _data(fs, 'port', '192.0.2.10', 'tcp', '9000') == {'error': 'ValueError',
+                                                             'source': 'inside'}
+    assert _data(fs, 'port', '2001:db8::10', 'tcp', '8443')['state'] == 'closed'
+    assert _data(fs, 'port', '192.0.2.10', 'tcp', '80')['source'] == 'listed'
+    assert len(fs.of_type('port')) == 8
+
+
+def test_a_failed_inside_port_pass_is_a_coverage_note():
+    fs = _parse({**OUTSIDE, 'inside_ports': {}, 'inside_ports_error': 'RuntimeError'})
+    assert _coverage(fs)['notes'][-1] == 'inside ports failed: RuntimeError'
+    assert len(fs.of_type('port')) == 3
+
+
 def test_timeouts_become_coverage_notes():
     cover = _coverage(_parse())
     assert cover == {'status': 'ok', 'reason': '-', 'rc': None, 'ms': None, 'bytes': None,

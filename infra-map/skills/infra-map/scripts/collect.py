@@ -26,6 +26,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 
 import bundle  # noqa: E402
+import inside_ports  # noqa: E402
 import mask  # noqa: E402
 import outside as outside_probes  # noqa: E402
 import probes  # noqa: E402
@@ -465,11 +466,24 @@ def _collect_hosts(run, meta, doc, hosts, chosen, transport, nonce):
     return results, hits
 
 
-def _keep_outside(run, side, later):
-    """Waits for the outside probes, then writes and scans their result; [] when not run."""
+def _inside(doc, results, result):
+    """Adds `inside_ports` to the outside result; an error leaves it empty with its class."""
+    try:
+        result['inside_ports'] = inside_ports.probe(doc, results, result)
+    except Exception as exc:  # noqa: BLE001 (the pass must not fail the host run)
+        result['inside_ports'], result['inside_ports_error'] = {}, type(exc).__name__
+
+
+def _keep_outside(run, side, later, doc=None, results=None):
+    """Waits for the outside probes, then writes and scans their result; [] when not run.
+
+    With the hosts' `results`, the inside-found ports are tested first (`inside_ports`).
+    """
     if later is None:
         return []
     side.join()  # bounded by the outside probes' own deadline
+    if results is not None:
+        _inside(doc, results, later['out'])
     return _outside(run, later['out'])
 
 
@@ -489,7 +503,7 @@ def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
         # The caller quarantines the run; the outside probes' result is still kept.
         _keep_outside(run, side, later)
         raise
-    hits += _keep_outside(run, side, later)
+    hits += _keep_outside(run, side, later, outside_doc, results)
     meta['elapsed_s'] = round(time.monotonic() - start, 1)
     meta['quarantined'], meta['quarantine_reason'] = bool(hits), 'hits' if hits else None
     if hits:
