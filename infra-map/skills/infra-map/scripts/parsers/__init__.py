@@ -54,4 +54,5 @@ def parse_outside(outside, target, facts):
         target: The parsed `target.json`.
         facts: The run's `facts.FactSet`.
     """
-    # Filled by the outside parser item; no outside facts yet.
+    from parsers import outside as outside_parser  # registers no probe; imported on use
+    outside_parser.parse(outside, target, facts)
