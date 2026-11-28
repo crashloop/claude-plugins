@@ -192,6 +192,9 @@ files is keyed by its main file (`log_summary:S//var/log/auth.log`).
 - `mysql:S`: version, schemas {name: bytes}, total_bytes, engines {}, largest [],
   remote_accounts [], counters {}, credentials_needed
 - `rabbitmq:S`: version, vhosts [], users, queried
+- `postgres:S`: the socket or loopback PostgreSQL server (`svc.postgres`): version, databases
+  [], total_bytes, largest [], tables_no_pk [], roles [], hba, settings {}, activity {},
+  replication_slots [], statements, plus endpoint, identity, credential and failed_logins
 - `db_remote:S/<engine>/<host>:<port>`: a database or broker reached over a docker network
   (any `## endpoint` of the `db.pl` sidecar that is not a socket or loopback address; those
   fill `<engine>:S`). The engine's data fields, plus endpoint, identity, credential
@@ -332,6 +335,23 @@ One line per module: the probes it registers and the fields it fills.
   script}, status, certificates, clients, bytes_received, bytes_sent, running (null
   without pgrep); `rsyncd` log_file, modules [{name, path, read_only, auth, hosts_allow,
   secrets_file, file}], secrets [{path, mode, state}].
+  `svc.postgres` (the `db.pl` sidecar's query output) → `postgres:S` for the socket or
+  loopback server (the first queried one; other local ones in other_endpoints) and
+  `db_remote:S/postgres/<written host>:<port>` for each other one: endpoint, identity
+  (`system_identifier`), credential {kind, file}, failed_logins, queried, reason (the
+  `not queried` text), partial (cut by a timeout), not_tried [{kind, file, reason}],
+  other_endpoints [{endpoint, queried, reason, failed_logins}], notes (fixed texts such as
+  `role passwords not read`, `pg_hba not read`, `statements not read`, `<part>: client
+  error`), scrubbed, version (`16.4`), databases [{name, bytes (null without CONNECT),
+  allow_connections, template}], total_bytes, roles [{name, superuser, login, replication,
+  password_set (null when not read)}], hba [{line, type, databases, users, address,
+  netmask, method, error}], settings {name: {setting, unit}}, activity {state or `none`:
+  count}, replication_slots [{name, type, active, database}], statements (top 20 by total
+  time) [{calls, total_ms, mean_ms, query}], schemas [{database, schema, tables, bytes}],
+  largest (200) [{database, schema, table, bytes, live_rows, dead_rows, seq_scan,
+  idx_scan, last_autovacuum, last_analyze (UTC `Z`)}], tables_no_pk (200) [{database,
+  schema, table}], databases_not_read [{name, reason}]; `db_remote` adds engine and name.
+  A field the sidecar did not print is null.
 - `packages`: `base.packages` → `package:S/<name>` (arch suffix kept) {version, source,
   source_version, status, manager (`dpkg`, `apk`)}, a row the mask cut skipped with a
   note; `base.pkg_history` → `pkg_history:S`

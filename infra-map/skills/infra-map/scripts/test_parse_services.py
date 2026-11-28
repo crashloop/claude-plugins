@@ -380,6 +380,103 @@ def test_rsync_modules_with_auth_and_hosts_allow():
         {'path': '/etc/rsyncd.other.secrets', 'mode': None, 'state': 'absent'}]
 
 
+PG_SOCKET = '/var/run/postgresql/.s.PGSQL.5432'
+
+
+def test_postgres_local_server_inventory():
+    fs = parse_sections([_sec('svc.postgres')])
+    data = _data(fs, 'postgres:web')
+    assert {k: data[k] for k in ('endpoint', 'identity', 'credential', 'failed_logins',
+                                 'queried', 'reason', 'partial', 'version', 'not_tried',
+                                 'other_endpoints', 'notes', 'scrubbed')} == {
+        'endpoint': PG_SOCKET, 'identity': '7300000000000000001',
+        'credential': {'kind': 'peer', 'file': None}, 'failed_logins': 0, 'queried': True,
+        'reason': None, 'partial': False, 'version': '16.4', 'not_tried': [],
+        'other_endpoints': [], 'notes': [], 'scrubbed': 0}
+    assert data['databases'][:2] == [
+        {'name': 'postgres', 'bytes': 7631663, 'allow_connections': True, 'template': False},
+        {'name': 'shop', 'bytes': 91234567, 'allow_connections': True, 'template': False}]
+    assert data['databases'][3]['template'] is True
+    assert data['total_bytes'] == 7631663 + 91234567 + 20480000 + 7471104 + 7553027
+    assert data['roles'][:2] == [
+        {'name': 'postgres', 'superuser': True, 'login': True, 'replication': True,
+         'password_set': False},
+        {'name': 'shop', 'superuser': False, 'login': True, 'replication': False,
+         'password_set': True}]
+    assert data['hba'][0] == {'line': 89, 'type': 'local', 'databases': ['all'],
+                              'users': ['postgres'], 'address': None, 'netmask': None,
+                              'method': 'peer', 'error': None}
+    assert data['hba'][2]['method'] == 'md5'
+    assert data['settings']['shared_buffers'] == {'setting': '16384', 'unit': '8kB'}
+    assert data['settings']['ssl'] == {'setting': 'on', 'unit': None}
+    assert data['activity'] == {'none': 5, 'active': 1, 'idle': 7, 'idle in transaction': 1}
+    assert data['replication_slots'] == [
+        {'name': 'standby1', 'type': 'physical', 'active': True, 'database': None}]
+    assert data['statements'][0] == {'calls': 120, 'total_ms': 5321.25, 'mean_ms': 44.344,
+                                     'query': 'SELECT * FROM orders WHERE customer_id = $1'}
+    assert data['schemas'][1] == {'database': 'shop', 'schema': 'public', 'tables': 12,
+                                  'bytes': 88000000}
+    assert [t['table'] for t in data['largest']] == ['orders', 'order_items', 'posts',
+                                                     'scratch']
+    assert data['largest'][0] == {
+        'database': 'shop', 'schema': 'public', 'table': 'orders', 'bytes': 52428800,
+        'live_rows': 180000, 'dead_rows': 2400, 'seq_scan': 3, 'idx_scan': 9100,
+        'last_autovacuum': '2026-11-26T03:10:00Z', 'last_analyze': '2026-11-26T03:10:01Z'}
+    assert data['largest'][1]['last_autovacuum'] is None
+    assert data['largest'][1]['last_analyze'] == '2026-11-25T21:00:00Z'
+    assert data['largest'][2]['last_autovacuum'] == '2026-11-19T22:30:00Z'
+    assert data['tables_no_pk'] == [{'database': 'shop', 'schema': 'audit', 'table': 'events'},
+                                    {'database': 'blog', 'schema': 'public',
+                                     'table': 'legacy_hits'}]
+    assert data['databases_not_read'] == [{'name': 'blog_archive', 'reason': 'not opened'}]
+
+
+def test_postgres_docker_network_server_is_db_remote_keyed_by_written_name():
+    fs = parse_sections([_sec('svc.postgres')])
+    data = _data(fs, 'db_remote:web/postgres/pgdb:5432')
+    assert data['engine'] == 'postgres' and data['name'] == 'pgdb'
+    assert data['endpoint'] == '198.51.100.7:5432'
+    assert data['credential'] == {'kind': 'app-env', 'file': '/srv/api/.env'}
+    assert data['failed_logins'] == 1 and data['version'] == '15.8'
+    assert data['notes'] == ['role passwords not read', 'pg_hba not read',
+                             'statements not read']
+    assert data['hba'] is None and data['statements'] is None
+    assert [r['password_set'] for r in data['roles']] == [None]
+    assert data['databases'][2] == {'name': 'closed', 'bytes': None,
+                                    'allow_connections': True, 'template': False}
+    assert data['total_bytes'] == 10500000
+    assert data['settings'] == {'ssl': {'setting': 'off', 'unit': None}}
+    assert data['replication_slots'] == [] and data['tables_no_pk'] == []
+
+
+def test_postgres_servers_not_queried():
+    fs = parse_sections([_sec('svc.postgres', 'not_queried')])
+    data = _data(fs, 'postgres:web')
+    assert {k: data[k] for k in ('endpoint', 'queried', 'reason', 'credential',
+                                 'failed_logins', 'not_tried', 'other_endpoints',
+                                 'databases', 'total_bytes')} == {
+        'endpoint': PG_SOCKET, 'queried': False, 'reason': 'no credential',
+        'credential': None, 'failed_logins': 0,
+        'not_tried': [{'kind': 'peer', 'file': None, 'reason': 'needs root'}],
+        'other_endpoints': [{'endpoint': '127.0.0.1:5432', 'queried': False,
+                             'reason': 'login failed', 'failed_logins': 3}],
+        'databases': None, 'total_bytes': None}
+    remote = _data(fs, 'db_remote:web/postgres/%5B2001:db8::5%5D:5432')
+    assert remote['partial'] is True and remote['queried'] is True
+    assert remote['databases'] == [{'name': 'postgres', 'bytes': 7500000,
+                                    'allow_connections': True, 'template': False}]
+    assert remote['roles'] is None
+    assert remote['notes'] == ['databases: client error']
+
+
+def test_postgres_without_perl_and_in_a_container():
+    fs = parse_sections([section('svc.postgres', '## postgres not queried: no perl\n',
+                                 target='container:db')])
+    data = _data(fs, 'postgres:web/db')
+    assert data['queried'] is False and data['reason'] == 'no perl'
+    assert data['endpoint'] is None and data['databases'] is None
+
+
 def test_service_facts_in_container_scope():
     fs = parse_sections([_sec('svc.php', target='container:app')])
     assert fs.get('php:web/app')['src'] == {'host': 'web', 'target': 'container:app',

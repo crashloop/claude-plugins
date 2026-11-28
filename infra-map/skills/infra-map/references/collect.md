@@ -84,7 +84,12 @@ sends only constants listed in `probes/mysql-statements.txt`, `pg-statements.txt
 `redis-commands.txt` and `rabbitmq-paths.txt`. Its `query` output: the discovery parts,
 then per server `## endpoint ENGINE ADDRESS`, `## login` (kind, file, failed logins,
 address), an optional `## not tried`, one `## NAME` part per constant and `## scrubbed`;
-or `## ENGINE not queried: REASON`.
+or `## ENGINE not queried: REASON`. PostgreSQL logs in to database `postgres`, else (when
+that database is refused) to the one the source names. It then opens the 20 largest other
+databases, one psql each, none after 15 s and none after 3 failures, and appends their
+rows; `## database not read` lists the rest. Guarded reads (`pg_authid`,
+`pg_hba_file_rules`, `pg_stat_statements`) use psql `\gset` and `\if` (psql 10 or later),
+so a denied relation prints a fixed note and logs no server error.
 
 ## Stream protocol 1
 

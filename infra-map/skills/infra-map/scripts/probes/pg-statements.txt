@@ -2,5 +2,33 @@
 # Each must be read-only by inspection. A reviewer judges every addition.
 # Each part is preceded by the marker `SELECT '## NAME'`, NAME in [a-z_]+.
 # The session is read-only from its start: PGOPTIONS sets default_transaction_read_only=on.
+# Lines starting with a backslash, and `\gset`, are psql meta-commands (psql 10 or later):
+# a guard sets im_ok with a check that cannot fail, so a denied relation logs no ERROR.
 
 SELECT version(), system_identifier FROM pg_control_system()
+
+# Connection database, once per server.
+SELECT datname, CASE WHEN has_database_privilege(oid, 'CONNECT') THEN pg_database_size(oid) END, datallowconn, datistemplate FROM pg_database ORDER BY 1
+SELECT rolname, rolsuper, rolcanlogin, rolreplication FROM pg_roles ORDER BY 1
+SELECT coalesce(has_table_privilege(to_regclass('pg_catalog.pg_authid'), 'SELECT'), false) AS im_ok \gset
+SELECT rolname, coalesce(rolpassword, '') <> '' FROM pg_authid ORDER BY 1
+SELECT 'role passwords not read'
+SELECT coalesce(has_table_privilege(to_regclass('pg_catalog.pg_hba_file_rules'), 'SELECT') AND has_function_privilege(to_regprocedure('pg_catalog.pg_hba_file_rules()'), 'EXECUTE'), false) AS im_ok \gset
+SELECT line_number, type, array_to_string(database, ','), array_to_string(user_name, ','), address, netmask, auth_method, error FROM pg_hba_file_rules ORDER BY line_number
+SELECT 'pg_hba not read'
+SELECT name, setting, unit FROM pg_settings WHERE name IN ('listen_addresses', 'ssl', 'max_connections', 'shared_buffers', 'work_mem', 'log_min_duration_statement', 'password_encryption') ORDER BY 1
+SELECT state, count(*) FROM pg_stat_activity GROUP BY 1 ORDER BY 1
+SELECT slot_name, slot_type, active, database FROM pg_replication_slots ORDER BY 1
+SELECT to_regclass('pg_stat_statements') IS NOT NULL AND current_setting('pg_stat_statements.max', true) IS NOT NULL AS im_ok, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('pg_stat_statements') AND attname = 'total_exec_time') AS im_exec \gset
+SELECT calls, round(total_exec_time::numeric, 3), round(mean_exec_time::numeric, 3), left(regexp_replace(query, '[[:space:]]+', ' ', 'g'), 500) FROM pg_stat_statements WHERE query !~* 'passw' ORDER BY total_exec_time DESC LIMIT 20
+SELECT calls, round(total_time::numeric, 3), round(mean_time::numeric, 3), left(regexp_replace(query, '[[:space:]]+', ' ', 'g'), 500) FROM pg_stat_statements WHERE query !~* 'passw' ORDER BY total_time DESC LIMIT 20
+SELECT 'statements not read'
+\if :im_ok
+\if :im_exec
+\else
+\endif
+
+# Every opened database (the 20 largest), one connection each.
+SELECT current_database(), n.nspname, count(*), sum(pg_total_relation_size(c.oid)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'm') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' GROUP BY 2 ORDER BY 2
+SELECT current_database(), schemaname, relname, pg_total_relation_size(relid), n_live_tup, n_dead_tup, seq_scan, idx_scan, last_autovacuum, last_analyze FROM pg_stat_user_tables ORDER BY 4 DESC, 2, 3 LIMIT 200
+SELECT current_database(), n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p') ORDER BY 2, 3 LIMIT 200

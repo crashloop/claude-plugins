@@ -631,3 +631,211 @@ def rsyncd(section, ctx):
                     path, _, state = line.rpartition(' ')
                     data['secrets'].append({'path': path, 'mode': None, 'state': state})
     ctx.add('rsyncd', (), data)
+
+
+# PostgreSQL (the db.pl sidecar's query output)
+
+PG_COLUMNS = {'version': 2, 'databases': 4, 'roles': 4, 'role_passwords': 2, 'hba': 8,
+              'settings': 3, 'activity': 2, 'replication_slots': 4, 'statements': 4,
+              'schemas': 4, 'tables': 10, 'no_pk': 3, 'database not read': 2}
+PG_NOTES = ('role passwords not read', 'pg_hba not read', 'statements not read')
+PG_ERROR = re.compile(r'^(psql:|ERROR: |FATAL: |WARNING: |NOTICE: |DETAIL: |HINT: )')
+PG_TIME = re.compile(r'^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)(?:\.\d+)?([-+]\d\d)(?::?(\d\d))?$')
+PG_VERSION = re.compile(r'^PostgreSQL (\d+(?:\.\d+)*)')
+PG_LOOPBACK = re.compile(r'^(127\.[\d.]+|\[::1\]):\d+$')
+PG_LIMIT = 200
+
+
+def _pg_bool(text):
+    return {'t': True, 'f': False}.get(text)
+
+
+def _pg_int(text):
+    return int(text) if re.fullmatch(r'-?\d+', text) else None
+
+
+def _pg_float(text):
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _pg_time(text):
+    """psql's `2026-11-20 03:12:45.5+01` as UTC `2026-11-20T02:12:45Z`; None when empty."""
+    m = PG_TIME.match(text)
+    if not m:
+        return None
+    sign = -1 if m[3][0] == '-' else 1
+    offset = timedelta(hours=int(m[3][1:]), minutes=int(m[4] or 0)) * sign
+    local = datetime.fromisoformat(f'{m[1]}T{m[2]}')
+    return (local - offset).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _pg_rows(part, notes):
+    """The tab-separated rows of a part; client errors and odd rows become one note each."""
+    rows, odd = [], None
+    for line in part.lines:
+        line = line[1:] if line.startswith('\\## ') else line
+        fields, want = line.split('\t'), PG_COLUMNS[part.title]
+        if 1 < len(fields) < want:  # trailing empty fields may have lost their tabs
+            fields += [''] * (want - len(fields))
+        if PG_ERROR.match(line):
+            odd = 'client error'
+        elif len(fields) != want:
+            odd = odd or 'unexpected row'
+        else:
+            rows.append(fields)
+    if odd:
+        notes.append(f'{part.title}: {odd}')
+    return rows
+
+
+def _pg_empty():
+    """An engine fact before any part: every queried field null (not read)."""
+    data = {'endpoint': None, 'identity': None, 'credential': None, 'failed_logins': 0,
+            'queried': False, 'reason': None, 'partial': False, 'not_tried': [],
+            'other_endpoints': [], 'notes': [], 'scrubbed': None, 'version': None,
+            'total_bytes': None}
+    for name in ('databases', 'roles', 'hba', 'settings', 'activity', 'replication_slots',
+                 'statements', 'schemas', 'largest', 'tables_no_pk', 'databases_not_read'):
+        data[name] = None
+    return data
+
+
+def _pg_part(data, part, roles):
+    """Fills `data` from one queried part; `roles` maps names to their role dicts."""
+    if part.lines in ([n] for n in PG_NOTES):
+        data['notes'].append(part.lines[0])
+        return
+    rows = _pg_rows(part, data['notes'])
+    title = part.title
+    if title == 'version':
+        data['queried'] = True
+        if rows:
+            m = PG_VERSION.match(rows[0][0])
+            data['version'], data['identity'] = (m[1] if m else None), rows[0][1]
+    elif title == 'databases':
+        data['databases'] = [{'name': f[0], 'bytes': _pg_int(f[1]),
+                              'allow_connections': _pg_bool(f[2]),
+                              'template': _pg_bool(f[3])} for f in rows]
+        sizes = [d['bytes'] for d in data['databases'] if d['bytes'] is not None]
+        data['total_bytes'] = sum(sizes) if sizes else None
+    elif title == 'roles':
+        data['roles'] = [{'name': f[0], 'superuser': _pg_bool(f[1]), 'login': _pg_bool(f[2]),
+                          'replication': _pg_bool(f[3]), 'password_set': None} for f in rows]
+        roles.update((r['name'], r) for r in data['roles'])
+    elif title == 'role_passwords':
+        for name, set_ in rows:
+            if name in roles:
+                roles[name]['password_set'] = _pg_bool(set_)
+    elif title == 'hba':
+        data['hba'] = [{'line': _pg_int(f[0]), 'type': f[1],
+                        'databases': f[2].split(',') if f[2] else [],
+                        'users': f[3].split(',') if f[3] else [], 'address': f[4] or None,
+                        'netmask': f[5] or None, 'method': f[6] or None,
+                        'error': f[7] or None} for f in rows]
+    elif title == 'settings':
+        data['settings'] = {f[0]: {'setting': f[1], 'unit': f[2] or None} for f in rows}
+    elif title == 'activity':
+        data['activity'] = {f[0] or 'none': _pg_int(f[1]) for f in rows}
+    elif title == 'replication_slots':
+        data['replication_slots'] = [{'name': f[0], 'type': f[1], 'active': _pg_bool(f[2]),
+                                      'database': f[3] or None} for f in rows]
+    elif title == 'statements':
+        data['statements'] = [{'calls': _pg_int(f[0]), 'total_ms': _pg_float(f[1]),
+                               'mean_ms': _pg_float(f[2]), 'query': f[3]} for f in rows]
+    elif title == 'schemas':
+        data['schemas'] = [{'database': f[0], 'schema': f[1], 'tables': _pg_int(f[2]),
+                            'bytes': _pg_int(f[3])} for f in rows]
+    elif title == 'tables':
+        tables = [{'database': f[0], 'schema': f[1], 'table': f[2], 'bytes': _pg_int(f[3]),
+                   'live_rows': _pg_int(f[4]), 'dead_rows': _pg_int(f[5]),
+                   'seq_scan': _pg_int(f[6]), 'idx_scan': _pg_int(f[7]),
+                   'last_autovacuum': _pg_time(f[8]), 'last_analyze': _pg_time(f[9])}
+                  for f in rows]
+        tables.sort(key=lambda t: -(t['bytes'] or 0))
+        data['largest'] = tables[:PG_LIMIT]
+    elif title == 'no_pk':
+        data['tables_no_pk'] = [{'database': f[0], 'schema': f[1], 'table': f[2]}
+                                for f in rows][:PG_LIMIT]
+    elif title == 'database not read':
+        data['databases_not_read'] = [{'name': f[0], 'reason': f[1]} for f in rows]
+
+
+def _pg_blocks(section):
+    """(endpoint names {address: written name}, [(address, [Part])]) of the sidecar output."""
+    names, blocks, lead = {}, [], []
+    for part in parts(section.text):
+        if part.title.startswith('endpoint postgres '):
+            blocks.append((part.title[len('endpoint postgres '):], []))
+        elif blocks:
+            blocks[-1][1].append(part)
+        elif part.title == 'endpoints':
+            for line in part.lines:
+                f = line.split('\t')
+                if len(f) == 4 and f[3] != '-':
+                    names[f[1]] = f[3]
+        else:
+            lead.append(part)
+    return names, blocks, lead
+
+
+def _pg_block(address, block):
+    data = _pg_empty()
+    data['endpoint'] = address
+    roles = {}
+    for part in block:
+        title = part.title
+        if title == 'login' and part.lines:
+            f = part.lines[0].split('\t')
+            if len(f) == 4:
+                if f[0] != '-':
+                    data['credential'] = {'kind': f[0], 'file': None if f[1] == '-' else f[1]}
+                data['failed_logins'] = _pg_int(f[2]) or 0
+        elif title == 'not tried':
+            data['not_tried'] = [{'kind': f[0], 'file': None if f[1] == '-' else f[1],
+                                  'reason': f[2]}
+                                 for f in (ln.split('\t') for ln in part.lines) if len(f) == 3]
+        elif title.startswith('postgres not queried: '):
+            data['reason'] = title.split(': ', 1)[1]
+        elif title == 'rest not read: timeout':
+            data['partial'] = True
+        elif title == 'scrubbed':
+            data['scrubbed'] = _pg_int(part.lines[0]) if part.lines else None
+        elif title in PG_COLUMNS:
+            _pg_part(data, part, roles)
+    return data
+
+
+@parser('svc.postgres')
+def postgres(section, ctx):
+    """`postgres:S` for the socket or loopback server, `db_remote:S/postgres/<name>:<port>`
+    for each other one; fields not read stay null."""
+    names, blocks, lead = _pg_blocks(section)
+    local, remote = [], []
+    for address, block in blocks:
+        data = _pg_block(address, block)
+        (local if address.startswith('/') or PG_LOOPBACK.match(address) else remote).append(data)
+    for part in lead:
+        if part.title.startswith('postgres not queried: '):
+            data = _pg_empty()
+            data['reason'] = part.title.split(': ', 1)[1]
+            local.insert(0, data)
+    if local:
+        main = next((d for d in local if d['queried']), local[0])
+        main['other_endpoints'] = [
+            {k: d[k] for k in ('endpoint', 'queried', 'reason', 'failed_logins')}
+            for d in local if d is not main]
+        ctx.add('postgres', (), main)
+    seen = set()
+    for data in remote:
+        address = data['endpoint']
+        host, _, port = address.rpartition(':')
+        name = names.get(address, host.strip('[]'))
+        key = f'[{name}]:{port}' if ':' in name else f'{name}:{port}'
+        if key in seen:
+            ctx.note('postgres: one server name at two addresses')
+            continue
+        seen.add(key)
+        ctx.add('db_remote', ('postgres', key), {'engine': 'postgres', 'name': name, **data})

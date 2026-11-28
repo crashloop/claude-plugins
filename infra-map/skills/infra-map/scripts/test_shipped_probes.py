@@ -84,6 +84,7 @@ SERVICES = {
     'svc.rabbitmq': ('both', 'prefer', 'full', ('rabbitmqctl',)),
     'svc.openvpn': ('both', 'prefer', 'full', ('openvpn',)),
     'svc.rsyncd': ('both', 'prefer', 'full', ()),
+    'svc.postgres': ('both', 'prefer', 'full', ('psql',)),
     'svc.supervisor': ('both', 'prefer', 'full', ()),
 }
 CONFIGS = HERE / 'fixtures' / 'configs'
