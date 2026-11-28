@@ -205,4 +205,9 @@ id>[.<variant>].txt` (made-up data in the probe's output shape), with the confte
 
 One line per module: the probes it registers and the fields it fills.
 
-(none yet)
+- `outside` (no probe; `net/outside.json` via `parse_outside`): `hostname` zone {name,
+  server, address}, addresses, allowed, not_probed, skipped, timeout, error?; `dns` values,
+  resolver, nameserver, agree; `certificate:<name>/<address>` the TLS fields with key_mode
+  and key_owner null, or {error}; `http` every `outside.json` field, or {error}; `port`
+  state or error, source `listed`; `coverage:outside/outside` notes hold timeouts by part
+  and a whole-run error class.
