@@ -52,7 +52,8 @@ python3 -I scripts/expect.py FACTS_JSON EXPECT_JSON [--json OUT]
 ```
 {schema: 1, baseline: "YYYY-MM-DD", items: [{id: slug, label, fact?: fact id |
  select?: {type, scope?, where?: {data path: value}}, field?: dotted data path, expect,
- match?: "equal" (default) | "prefix" | "contains" | "at_least", reach?: "out", reason?}]}
+ match?: "equal" (default) | "prefix" | "contains" | "at_least" | "count_equal" |
+ "count_at_least", reach?: "out", reason?}]}
 ```
 
 - Each item has exactly one of `fact` or `select`, except `reach: "out"` (never checked,
@@ -62,13 +63,15 @@ python3 -I scripts/expect.py FACTS_JSON EXPECT_JSON [--json OUT]
   (`web`, `web/app`); a fact without `src.host` has none. `where` values are equal.
 - Without `field` the compared value is the number of selected facts (`equal` or
   `at_least`, number `expect`); 0 selected with `expect` above 0 is `missing`.
-- With `field`: nothing selected, or a selected fact without the field, is `missing`;
-  every selected value matching is `matched`; any other is `drifted`. `prefix` needs a
-  string `expect` and a string value; `contains` holds an equal element (list) or a
-  substring (string); `at_least` compares numbers. Booleans never equal numbers.
+- With `field`: nothing selected, or a selected fact without the field or with it null,
+  is `missing`; every selected value matching is `matched`; any other is `drifted`.
+  `expect` must not be null. `prefix` needs a string `expect` and a string value;
+  `contains` holds an equal element (list) or a substring (string); `at_least` compares
+  numbers; `count_equal` and `count_at_least` compare the length of a list value with a
+  number `expect` (any other value drifts). Booleans never equal numbers.
 - Result per item `{id, label, status, found, expect}`, status `matched`, `drifted`,
   `missing` or `out of reach`; `found` is the value (`fact`), the list of values in id
-  order (`select`), the count (no `field`) or null.
+  order (`select`), the count (no `field`) or null; a count match shows list lengths.
 - The printed table shows status, id and label (and the reason when out of reach), then
   counts per status; never `found`. `--json OUT` writes the results, mode 0600: secret,
   keep it under `runs/`. Exit 0 checked; 1 an item is `missing`; 2 bad arguments, an
