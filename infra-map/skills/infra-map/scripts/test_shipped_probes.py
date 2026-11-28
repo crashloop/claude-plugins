@@ -558,6 +558,14 @@ def test_log_readers_are_bounded(shipped, allowed):
     assert LOG_PROBES <= flagged
 
 
+def test_weblogs_zcat_pipelines_discard_their_stderr(shipped):
+    # `head -n 1` closing the pipe makes xargs report SIGPIPE on stderr, which the stream keeps.
+    body = next(p for p in shipped if p.id == 'svc.weblogs').body
+    zcats = re.findall(r'xargs -0 -r zcat -f --[^|]*\|', body)
+    assert len(zcats) == 2
+    assert all('2>/dev/null' in z for z in zcats), zcats
+
+
 def test_rsyncd_config_has_room_for_a_long_module_list(shipped):
     assert next(p for p in shipped if p.id == 'svc.rsyncd').limit == 1024
 

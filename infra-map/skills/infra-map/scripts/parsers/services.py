@@ -16,6 +16,8 @@ ACCESS_TIME = re.compile(r'^(\d{1,2})/([A-Z][a-z]{2})/(\d{4}):(\d\d):(\d\d):(\d\
 ERROR_TIME = re.compile(r'^(\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d)$')
 ISO_TIME = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$')
 OFFSET = re.compile(r'^([-+])(\d\d)(\d\d)$')
+# A tool's own stderr line (`xargs: zcat: terminated by signal 13`) the stream mixed in.
+TOOL_MESSAGE = re.compile(r'^[a-z][\w.-]*: ')
 PHP_STARTUP = re.compile(r'^(PHP Warning|PHP Notice|Warning:)')
 VPN_HOOKS = ('up', 'down', 'client-connect', 'client-disconnect', 'learn-address',
              'auth-user-pass-verify', 'tls-verify', 'ipchange')
@@ -294,7 +296,7 @@ def weblogs(section, ctx):
     """`log_summary:S//<path>`, kind `web`, per log the nginx config names."""
     if ctx.clock is None:
         ctx.note('no host clock: file times in UTC')
-    seen = set()
+    seen, skipped = set(), False
     for part in parts(section.text):
         if not part.title.startswith('log ') or not _read(part):
             continue
@@ -312,6 +314,9 @@ def weblogs(section, ctx):
                 times[word] = _log_time(rest)
                 continue
             m = re.match(r'^(\d+) (\d+) (/.*)$', line)
+            if not m and TOOL_MESSAGE.match(line):
+                skipped = True
+                continue
             if not m:
                 raise ParseError(number, 'weblogs: unexpected line')
             files.append({'path': m[3], 'bytes': int(m[2]),
@@ -319,6 +324,8 @@ def weblogs(section, ctx):
         ctx.merge('log_summary', (path,), {
             'kind': 'web', 'files': files, 'bytes': sum(f['bytes'] for f in files),
             'lines': None, 'counts': {}, 'traffic': {}, **times})
+    if skipped:
+        ctx.note('weblogs: tool message skipped')
 
 
 # PHP

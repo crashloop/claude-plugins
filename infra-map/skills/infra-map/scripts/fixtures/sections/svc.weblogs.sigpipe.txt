@@ -1,0 +1,13 @@
+## log /var/log/nginx/access.log
+files 2 bytes 5500
+1795600800 4000 /var/log/nginx/access.log.1.gz
+1795766400 1500 /var/log/nginx/access.log
+xargs: zcat: terminated by signal 13
+first 25/Nov/2026:00:00:05 +0100
+last 27/Nov/2026:09:59:58 +0100
+## log /var/log/nginx/error.log
+files 1 bytes 90
+1795766400 90 /var/log/nginx/error.log.1.gz
+xargs: zcat: terminated by signal 13
+first 2026/11/26 08:15:00
+last 2026/11/27 09:00:00

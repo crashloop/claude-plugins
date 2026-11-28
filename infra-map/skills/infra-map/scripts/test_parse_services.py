@@ -195,6 +195,25 @@ def test_weblogs_summary():
     assert fs.get('log_summary:web//srv/logs/app.log') is None
 
 
+def test_weblogs_skips_tool_messages_with_one_note():
+    fs = parse_sections([_sec('svc.weblogs', 'sigpipe')], identity='base.identity')
+    access = _data(fs, 'log_summary:web//var/log/nginx/access.log')
+    assert [f['path'] for f in access['files']] == [
+        '/var/log/nginx/access.log.1.gz', '/var/log/nginx/access.log']
+    assert (access['bytes'], access['first'], access['last']) == (
+        5500, '2026-11-25T00:00:05', '2026-11-27T09:59:58')
+    error = _data(fs, 'log_summary:web//var/log/nginx/error.log')
+    assert (error['bytes'], error['last']) == (90, '2026-11-27T09:00:00')
+    notes = _data(fs, 'coverage:web/svc.weblogs')['notes']
+    assert notes.count('weblogs: tool message skipped') == 1
+
+
+def test_weblogs_other_unexpected_lines_still_raise():
+    text = '## log /var/log/nginx/access.log\nZcat: not a tool message\n'
+    with pytest.raises(facts.ParseError, match='weblogs: unexpected line'):
+        parse_sections([section('svc.weblogs', text)])
+
+
 def test_weblogs_without_clock_gives_utc_times_and_a_note():
     fs = parse_sections([_sec('svc.weblogs')])
     access = _data(fs, 'log_summary:web//var/log/nginx/access.log')
