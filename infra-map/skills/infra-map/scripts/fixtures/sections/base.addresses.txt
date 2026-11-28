@@ -1,0 +1,13 @@
+## addr
+[{"ifindex":1,"ifname":"lo","flags":["LOOPBACK","UP","LOWER_UP"],"mtu":65536,"operstate":"UNKNOWN","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8,"scope":"host","label":"lo"},{"family":"inet6","local":"::1","prefixlen":128,"scope":"host"}]},{"ifindex":2,"ifname":"eth0","flags":["BROADCAST","MULTICAST","UP","LOWER_UP"],"mtu":1500,"operstate":"UP","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24,"scope":"global","label":"eth0"},{"family":"inet6","local":"2001:db8::10","prefixlen":64,"scope":"global"}]},{"ifindex":3,"ifname":"docker0","flags":["NO-CARRIER","BROADCAST","MULTICAST","UP"],"mtu":1500,"operstate":"DOWN","addr_info":[{"family":"inet","local":"198.51.100.1","prefixlen":24,"scope":"global","label":"docker0"}]}]
+## route
+[{"dst":"default","gateway":"192.0.2.1","dev":"eth0","protocol":"static","metric":100,"flags":[]},{"dst":"192.0.2.0/24","dev":"eth0","protocol":"kernel","scope":"link","prefsrc":"192.0.2.10","flags":[]}]
+## route6
+[{"dst":"2001:db8::/64","dev":"eth0","protocol":"kernel","metric":256,"flags":[]}]
+## resolv
+/etc/resolv.conf:nameserver 127.0.0.53
+/etc/resolv.conf:options edns0 trust-ad
+/etc/resolv.conf:search example.org
+/run/systemd/resolve/resolv.conf:nameserver 192.0.2.53
+/run/systemd/resolve/resolv.conf:nameserver 2001:db8::53
+/run/systemd/resolve/resolv.conf:search example.org

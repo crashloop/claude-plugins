@@ -1,0 +1,65 @@
+## backend nft
+## iptables filter
+# Warning: iptables-legacy tables present, use iptables-legacy to see them
+-P INPUT DROP -c 1520 98304
+-P FORWARD DROP -c 0 0
+-P OUTPUT ACCEPT -c 8800 1048576
+-N DOCKER
+-N DOCKER-USER
+-A INPUT -i lo -c 120 7680 -j ACCEPT
+-A INPUT -p tcp -m tcp --dport 22 -c 300 19200 -j ACCEPT
+-A FORWARD -c 51 4096 -j DOCKER-USER
+-A DOCKER -d 198.51.100.2/32 ! -i docker0 -o docker0 -p tcp -m tcp --dport 80 -c 7 448 -j ACCEPT
+-A DOCKER-USER -c 51 4096 -j RETURN
+## iptables nat
+-P PREROUTING ACCEPT -c 40 2560
+-P POSTROUTING ACCEPT -c 12 768
+-N DOCKER
+-A PREROUTING -m addrtype --dst-type LOCAL -c 9 576 -j DOCKER
+-A DOCKER ! -i docker0 -p tcp -m tcp --dport 8080 -c 3 192 -j DNAT --to-destination 198.51.100.2:80
+## ip6tables filter
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+## ip6tables nat
+ip6tables nat table not loaded
+## ufw
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere
+443                        ALLOW IN    203.0.113.0/24
+22/tcp (v6)                ALLOW IN    Anywhere (v6)
+
+## nft
+# Warning: table ip filter is managed by iptables-nft, do not touch!
+table inet guard {
+	set blocked {
+		type ipv4_addr
+		elements = { 203.0.113.66, 203.0.113.67 }
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state established,related counter packets 4410 bytes 551200 accept
+		tcp dport { 22, 443 } accept
+		ip saddr @blocked drop
+		tcp dport vmap {
+			80 : accept,
+			8080 : drop
+		}
+	}
+
+	chain helper {
+	}
+}
+table ip nat {
+	chain POSTROUTING {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname != "docker0" ip saddr 198.51.100.0/24 counter packets 5 bytes 300 masquerade
+	}
+}

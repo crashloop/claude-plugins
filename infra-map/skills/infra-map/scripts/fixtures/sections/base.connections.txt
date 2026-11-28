@@ -1,0 +1,6 @@
+## count process peer port
+     12 nginx 203.0.113.5 local:443
+      3 nginx [2001:db8::99] local:443
+      2 sshd [::ffff:203.0.113.7] local:22
+      1 app 198.51.100.20 remote:3306
+      1 - 203.0.113.9 remote:443
