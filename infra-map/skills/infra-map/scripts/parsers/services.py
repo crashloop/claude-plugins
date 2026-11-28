@@ -25,6 +25,14 @@ VPN_HOOKS = ('up', 'down', 'client-connect', 'client-disconnect', 'learn-address
 VPN_FLAGS = ('client-to-client', 'duplicate-cn')
 MYSQL_COLUMNS = {'version': 2, 'size per schema': 2, 'tables by engine': 3,
                  'largest tables': 6, 'remote accounts': 2, 'counters': 2, 'settings': 2}
+# The db.pl sidecar's mysql parts (#31) and their columns; `replica` has 33 or more.
+MYSQL_SIDECAR = {'sizes': 2, 'engines': 3, 'largest': 10, 'no_pk': 3, 'myisam': 2,
+                 'status': 2, 'variables': 2, 'digests': 5, 'accounts': 9}
+MYSQL_LOCAL_HOSTS = ('localhost', '127.0.0.1', '::1')
+MYSQL_LOCAL = re.compile(r'^(/|127\.|\[::1\]:)')
+MYSQL_ESCAPE = re.compile(r'\\([\\tn0])')
+MYSQL_NEW = ('tables_no_pk', 'myisam', 'accounts', 'replica', 'digests', 'endpoint',
+             'identity', 'credential', 'failed_logins', 'not_queried')
 FPM_INI = ((re.compile(r'^(/etc/php/[^/]+/fpm)/pool\.d/'), r'\1/php.ini'),
            (re.compile(r'^/usr/local/etc/php-fpm\.d/'), '/usr/local/etc/php/php.ini'),
            (re.compile(r'^/etc/php-fpm\.d/'), '/etc/php.ini'))
@@ -413,15 +421,19 @@ def _int(text, number, null=None):
         raise ParseError(number, 'mysql: not a number') from None
 
 
-def _mysql_rows(part, ctx):
-    """Tab-separated rows of a part with their line numbers; a failed query is a note."""
+def _mysql_rows(part, ctx, columns=None):
+    """Tab-separated rows of a part with their line numbers; a failed query is a note.
+
+    `columns` is the exact count (default: MYSQL_COLUMNS of the title), or minus a minimum.
+    """
+    want = columns or MYSQL_COLUMNS[part.title]
     rows = []
     for number, line in _numbered(part):
         if line.startswith('ERROR '):
             ctx.note(f'mysql: {part.title} query failed')
             return []
         fields = line.split('\t')
-        if len(fields) != MYSQL_COLUMNS[part.title]:
+        if len(fields) != want and not (want < 0 and len(fields) >= -want):
             raise ParseError(number, 'mysql: unexpected row')
         rows.append((number, fields))
     return rows
@@ -450,22 +462,155 @@ def _mysql_part(data, part, ctx):
         data['settings'] = {f[0]: f[1] for _, f in rows}
 
 
+def _mysql_text(text):
+    """A `mysql -B` field: escapes undone, `NULL` as None."""
+    if text == 'NULL':
+        return None
+    return MYSQL_ESCAPE.sub(lambda m: {'t': '\t', 'n': '\n', '0': '\0'}.get(m[1], m[1]), text)
+
+
+def _mysql_flag(text, yes):
+    return None if text == 'NULL' else text == yes
+
+
+def _mysql_time(text):
+    return None if text == 'NULL' else text.replace(' ', 'T', 1)
+
+
+def _mysql_ms(text, number):
+    value = _int(text, number)
+    return None if value is None else round(value / 1e9, 3)  # picoseconds
+
+
+def _mysql_server(address):
+    """The data of one sidecar server, every field null until a part fills it."""
+    data = dict.fromkeys(('version', 'schemas', 'total_bytes', 'engines', 'largest',
+                          'remote_accounts', 'counters', 'settings') + MYSQL_NEW)
+    data.update(endpoint=address, credentials_needed=False)
+    return data
+
+
+def _mysql_sidecar_part(data, part, ctx):
+    """Fills `data` from one named sidecar part."""
+    title = part.title
+    if title == 'version':
+        lines = [ln for ln in part.lines if ln and not ln.startswith('ERROR ')]
+        data['version'] = lines[0] if lines else None
+        ident = [ln.split('\t', 1)[1] for ln in lines[1:] if '\t' in ln]
+        data['identity'] = ident[0] if ident else None
+        return
+    if title == 'replica':
+        if any(ln.startswith('ERROR ') for ln in part.lines):
+            ctx.note('mysql: replica not read')
+            return
+        data['replica'] = [{'source_host': f[1], 'source_port': _int(f[3], n),
+                            'io_running': f[10], 'sql_running': f[11],
+                            'last_errno': _int(f[18], n), 'seconds_behind': _int(f[32], n)}
+                           for n, f in _mysql_rows(part, ctx, -33)]
+        return
+    rows = _mysql_rows(part, ctx, MYSQL_SIDECAR[title])
+    t = _mysql_text
+    if title == 'sizes':
+        data['schemas'] = {t(f[0]): _int(f[1], n, 0) for n, f in rows}
+        data['total_bytes'] = sum(data['schemas'].values())
+    elif title == 'engines':
+        data['engines'] = {}
+        for n, (_, engine, count) in rows:
+            if engine != 'NULL':
+                data['engines'][engine] = data['engines'].get(engine, 0) + _int(count, n, 0)
+    elif title == 'largest':
+        data['largest'] = [
+            {'schema': t(f[0]), 'table': t(f[1]), 'engine': t(f[2]), 'rows': _int(f[3], n),
+             'data_bytes': _int(f[4], n, 0), 'index_bytes': _int(f[5], n, 0),
+             'free_bytes': _int(f[6], n, 0), 'collation': t(f[7]),
+             'created': _mysql_time(f[8]), 'updated': _mysql_time(f[9])} for n, f in rows]
+    elif title == 'no_pk':
+        data['tables_no_pk'] = [{'schema': t(f[0]), 'table': t(f[1]), 'engine': t(f[2])}
+                                for _, f in rows]
+    elif title == 'myisam':
+        data['myisam'] = [{'schema': t(f[0]), 'table': t(f[1])} for _, f in rows]
+    elif title == 'status':
+        data['counters'] = {f[0]: _int(f[1], n) for n, f in rows}
+    elif title == 'variables':
+        data['settings'] = {f[0]: t(f[1]) for _, f in rows}
+    elif title == 'digests':
+        data['digests'] = [{'schema': t(f[0]), 'text': t(f[1]), 'calls': _int(f[2], n),
+                            'total_ms': _mysql_ms(f[3], n), 'mean_ms': _mysql_ms(f[4], n)}
+                           for n, f in rows]
+    else:
+        data['accounts'] = [
+            {'user': t(f[0]), 'host': t(f[1]), 'plugin': t(f[2]),
+             'locked': _mysql_flag(f[3], 'Y'), 'password_expired': _mysql_flag(f[4], 'Y'),
+             'empty_password': _mysql_flag(f[5], '1'), 'super': f[6] == 'Y',
+             'grant': f[7] == 'Y', 'file': f[8] == 'Y'} for _, f in rows]
+        data['remote_accounts'] = [{'user': a['user'], 'host': a['host']}
+                                   for a in data['accounts']
+                                   if a['host'] not in MYSQL_LOCAL_HOSTS]
+
+
+def _mysql_servers(section, ctx):
+    """The servers of the sidecar's output, in order: [data]."""
+    servers = []
+    for part in parts(section.text):
+        title = part.title
+        if title.startswith('endpoint mysql '):
+            servers.append(_mysql_server(title[len('endpoint mysql '):]))
+        elif not servers:
+            continue
+        elif title == 'login':
+            fields = part.lines[0].split('\t') if part.lines else []
+            if len(fields) != 4 or not fields[2].isdigit():
+                raise ParseError(part.line + 1, 'mysql: unexpected login row')
+            servers[-1]['failed_logins'] = int(fields[2])
+            if fields[0] != '-':
+                servers[-1]['credential'] = {'kind': fields[0],
+                                             'file': None if fields[1] == '-' else fields[1]}
+        elif title.startswith('mysql not queried: '):
+            reason = title[len('mysql not queried: '):]
+            servers[-1]['not_queried'] = reason
+            servers[-1]['credentials_needed'] = reason in ('login failed', 'no credential')
+        elif title == 'rest not read: timeout':
+            ctx.note('mysql: rest not read: timeout')
+        elif title == 'version' or title in MYSQL_SIDECAR or title == 'replica':
+            _mysql_sidecar_part(servers[-1], part, ctx)
+    return servers
+
+
 @parser('svc.mysql')
 def mysql(section, ctx):
-    """`mysql:S`; with `## mysql credentials needed` every queried field is null."""
+    """`mysql:S` for the server the target hosts, `db_remote:S/mysql/<address>` for others.
+
+    Without perl the probe's passwordless queries fill `mysql:S`; with
+    `## mysql credentials needed` every queried field is null.
+    """
     data = {'version': None, 'schemas': {}, 'total_bytes': None, 'engines': {},
             'largest': [], 'remote_accounts': [], 'counters': {}, 'settings': {},
             'credentials_needed': False, 'credential_files': {}}
-    for part in parts(section.text):
+    data.update(dict.fromkeys(MYSQL_NEW))
+    found = parts(section.text)
+    sidecar = any(p.title.startswith('endpoint mysql ') for p in found)
+    for part in found:
         if part.title == 'credential files':
             for line in part.lines:
                 path, _, state = line.rpartition(' ')
                 data['credential_files'][path] = state
+        elif part.title == 'mysql not queried: no perl':
+            ctx.note('mysql: no perl, passwordless queries')
+        elif sidecar:
+            continue
         elif part.title == 'mysql credentials needed':
             data['credentials_needed'] = True
         elif part.title in MYSQL_COLUMNS:
             _mysql_part(data, part, ctx)
-    if data['credentials_needed']:
+    if sidecar:
+        local = None
+        for server in _mysql_servers(section, ctx):
+            if local is None and MYSQL_LOCAL.match(server['endpoint']):
+                local = server
+            else:
+                ctx.add('db_remote', ('mysql', server['endpoint']), server)
+        data.update(local or _mysql_server(None))
+    elif data['credentials_needed']:
         for name in ('schemas', 'engines', 'largest', 'remote_accounts', 'counters',
                      'settings'):
             data[name] = None

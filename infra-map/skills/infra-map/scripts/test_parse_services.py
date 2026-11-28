@@ -303,6 +303,128 @@ def test_mysql_failed_query_is_a_note():
         fs, 'coverage:web/svc.mysql')['notes']
 
 
+MYSQL_NEW = ('tables_no_pk', 'myisam', 'accounts', 'replica', 'digests', 'endpoint',
+             'identity', 'credential', 'failed_logins', 'not_queried')
+
+
+def test_mysql_fallback_has_the_sidecar_fields_null():
+    fs = parse_sections([_sec('svc.mysql')])
+    data = _data(fs, 'mysql:web')
+    assert {k: data[k] for k in MYSQL_NEW} == dict.fromkeys(MYSQL_NEW)
+    assert 'mysql: no perl, passwordless queries' in _data(
+        fs, 'coverage:web/svc.mysql')['notes']
+
+
+def test_mysql_sidecar_local_server():
+    fs = parse_sections([_sec('svc.mysql', 'sidecar')])
+    data = _data(fs, 'mysql:web')
+    assert data['version'] == '8.0.36-0ubuntu0.22.04.1'
+    assert data['identity'] == '3e11fa47-71ca-11e1-9e33-c80aa9429562'
+    assert data['endpoint'] == '/run/mysqld/mysqld.sock'
+    assert data['credential'] == {'kind': 'debian-cnf', 'file': '/etc/mysql/debian.cnf'}
+    assert data['failed_logins'] == 1
+    assert data['not_queried'] is None and data['credentials_needed'] is False
+    assert data['credential_files']['/etc/mysql/debian.cnf'] == 'exists'
+    assert data['schemas'] == {'information_schema': 0, 'mysql': 2654208,
+                               'shop': 104857600, 'views_only': 0}
+    assert data['total_bytes'] == 2654208 + 104857600
+    assert data['engines'] == {'InnoDB': 50, 'CSV': 2, 'MyISAM': 1}
+    assert data['largest'] == [
+        {'schema': 'shop', 'table': 'orders', 'engine': 'InnoDB', 'rows': 120000,
+         'data_bytes': 73400320, 'index_bytes': 10485760, 'free_bytes': 4194304,
+         'collation': 'utf8mb4_0900_ai_ci', 'created': '2025-03-01T10:00:00',
+         'updated': '2026-11-27T09:15:02'},
+        {'schema': 'shop', 'table': 'audit\tlog', 'engine': 'MyISAM', 'rows': 5000,
+         'data_bytes': 16777216, 'index_bytes': 1048576, 'free_bytes': 0,
+         'collation': 'latin1_swedish_ci', 'created': '2024-01-05T08:00:00',
+         'updated': None}]
+    assert data['tables_no_pk'] == [{'schema': 'shop', 'table': 'audit\tlog',
+                                     'engine': 'MyISAM'}]
+    assert data['myisam'] == [{'schema': 'shop', 'table': 'audit\tlog'}]
+    assert data['counters'] == {'Aborted_connects': 4, 'Connections': 1200,
+                                'Questions': 98000, 'Uptime': 86400}
+    assert data['settings'] == {'bind_address': '127.0.0.1', 'log_bin': 'ON',
+                                'max_connections': '300',
+                                'sql_mode': 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES'}
+    assert data['digests'] == [
+        {'schema': 'shop', 'text': 'SELECT * FROM `orders` WHERE `id` = ?', 'calls': 5400,
+         'total_ms': 12500.0, 'mean_ms': 2.315},
+        {'schema': None, 'text': 'SHOW GLOBAL STATUS', 'calls': 12, 'total_ms': 3.0,
+         'mean_ms': 0.25}]
+    assert data['accounts'][0] == {
+        'user': 'root', 'host': 'localhost', 'plugin': 'auth_socket', 'locked': False,
+        'password_expired': False, 'empty_password': True, 'super': True, 'grant': True,
+        'file': True}
+    assert data['accounts'][2]['locked'] is True and data['accounts'][2]['file'] is True
+    assert data['remote_accounts'] == [{'user': 'app', 'host': '%'},
+                                       {'user': 'backup', 'host': '192.0.2.20'}]
+    assert data['replica'] == [{'source_host': '192.0.2.30', 'source_port': 3306,
+                                'io_running': 'Yes', 'sql_running': 'Yes', 'last_errno': 0,
+                                'seconds_behind': 5}]
+
+
+def test_mysql_sidecar_remote_server_is_db_remote():
+    fs = parse_sections([_sec('svc.mysql', 'sidecar')])
+    data = _data(fs, 'db_remote:web/mysql/172.18.0.3:3306')
+    assert data['endpoint'] == '172.18.0.3:3306'
+    assert data['not_queried'] == 'login failed' and data['credentials_needed'] is True
+    assert data['credential'] is None and data['failed_logins'] == 3
+    assert data['version'] is None and data['schemas'] is None
+    assert data['total_bytes'] is None and data['accounts'] is None
+    assert 'credential_files' not in data
+
+
+def mysql_server(*lines, address='127.0.0.1:3306'):
+    """A sidecar section of one server, its parts given as lines."""
+    return '\n'.join(['## credential files', f'## endpoint mysql {address}', '## login',
+                      'app-env\t/srv/a/.env\t0\t' + address, *lines, ''])
+
+
+def test_mysql_sidecar_replica_states():
+    head = ['## version', '10.4.32-MariaDB']
+    fs = parse_sections([section('svc.mysql', mysql_server(*head, '## replica'))])
+    data = _data(fs, 'mysql:web')
+    assert data['replica'] == [] and data['identity'] is None
+    denied = mysql_server(*head, '## replica', 'ERROR 1227 (42000) at line 9: denied')
+    fs = parse_sections([section('svc.mysql', denied)])
+    assert _data(fs, 'mysql:web')['replica'] is None
+    assert 'mysql: replica not read' in _data(fs, 'coverage:web/svc.mysql')['notes']
+
+
+def test_mysql_sidecar_without_a_local_server():
+    text = mysql_server('## mysql not queried: no credential', address='172.18.0.9:3306')
+    fs = parse_sections([section('svc.mysql', text)])
+    data = _data(fs, 'mysql:web')
+    assert data['endpoint'] is None and data['not_queried'] is None
+    assert data['total_bytes'] is None and data['credentials_needed'] is False
+    assert _data(fs, 'db_remote:web/mysql/172.18.0.9:3306')['credentials_needed'] is True
+
+
+def test_mysql_sidecar_timeout_leaves_unread_parts_null():
+    text = mysql_server('## version', '8.0.36', '## sizes', 'shop\t10',
+                        '## rest not read: timeout')
+    fs = parse_sections([section('svc.mysql', text)])
+    data = _data(fs, 'mysql:web')
+    assert data['total_bytes'] == 10 and data['accounts'] is None
+    assert data['remote_accounts'] is None
+    assert 'mysql: rest not read: timeout' in _data(fs, 'coverage:web/svc.mysql')['notes']
+
+
+def test_mysql_sidecar_second_local_server_is_kept():
+    text = mysql_server('## version', '8.0.36') + mysql_server(
+        '## version', '8.4.0', address='/run/mysqld/mysqld.sock')[len('## credential files\n'):]
+    fs = parse_sections([section('svc.mysql', text)])
+    assert _data(fs, 'mysql:web')['version'] == '8.0.36'
+    assert _data(fs, 'db_remote:web/mysql//run/mysqld/mysqld.sock')['version'] == '8.4.0'
+
+
+def test_mysql_sidecar_malformed_row_raises():
+    text = mysql_server('## version', '8.0.36', '## accounts', 'root\tlocalhost')
+    with pytest.raises(facts.ParseError) as err:
+        parse_sections([section('svc.mysql', text)])
+    assert err.value.line == 8
+
+
 def test_mysql_malformed_row_raises():
     text = '## version\nversion\t8.0.35\n## size per schema\nshop\n'
     with pytest.raises(facts.ParseError) as err:

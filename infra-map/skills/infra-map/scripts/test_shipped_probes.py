@@ -1061,3 +1061,42 @@ def test_web_traffic_awk_on_a_sample_log(shipped, tmp_path):
                             'segment 05 1 0 /']
     assert len(segments) == 10
     assert not re.search(r'192\.0\.2|198\.51\.100|203\.0\.113|Mozilla|id=3', out)
+
+
+# svc.mysql through the db.pl sidecar (#31).
+
+def mysql_bin(tmp_path, perl):
+    """A PATH folder: a refusing `mysql`, `head`, and with `perl` a fake printing its args."""
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    tools = {'mysql': 'echo "ERROR 1045 (28000): Access denied" >&2\nexit 1\n'}
+    if perl:
+        tools['perl'] = 'echo "## perl"\nfor a in "$@"; do echo "arg $a"; done\n'
+    for name, body in tools.items():
+        (fake / name).write_text(f'#!/bin/sh\n{body}', encoding='utf-8')
+        (fake / name).chmod(0o755)
+    for tool in ('dash', 'head'):
+        (fake / tool).symlink_to(shutil.which(tool))
+    return str(fake)
+
+
+def test_mysql_runs_the_sidecar_with_its_query_names(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'svc.mysql')
+    assert probe.sidecar == SHIPPED / 'svc' / 'db.pl'
+    code, out = run_body(probe, mysql_bin(tmp_path, perl=True))
+    assert code == 0
+    got = parts(out)
+    assert list(got) == ['credential files', 'perl']
+    # The excluded paths come as one argument, one per line.
+    assert got['perl'] == ['arg /dev/fd/3', 'arg mysql', f'arg {EXCLUDE[0]}', *EXCLUDE[1:],
+                           'arg query', *[f'arg {n}' for n in (
+                               'sizes', 'engines', 'largest', 'no_pk', 'myisam', 'status',
+                               'variables', 'digests', 'accounts', 'replica')]]
+
+
+def test_mysql_without_perl_runs_the_passwordless_queries(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'svc.mysql')
+    code, out = run_body(probe, mysql_bin(tmp_path, perl=False))
+    assert code == 0
+    assert list(parts(out)) == ['credential files', 'mysql not queried: no perl',
+                                'mysql credentials needed']

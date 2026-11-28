@@ -4,6 +4,7 @@
 /etc/mysql/debian.cnf exists
 /etc/my.cnf absent
 /etc/mysql/my.cnf exists
+## mysql not queried: no perl
 ## version
 version	8.0.35-0ubuntu0.22.04.1
 ## size per schema
