@@ -1,0 +1,9 @@
+## counts
+      5 /tmp d
+     12 /tmp f
+      1 /dev/shm f
+## executables
+-rwxr-xr-x 1000 8192 2026-11-26 /tmp/.x/run me
+## newest
+1795766000.1234567890 f -rwxr-xr-x 1000 8192 /tmp/.x/run me
+1795765000.0000000000 d drwxrwxrwt 0 4096 /tmp/.x

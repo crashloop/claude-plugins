@@ -1,0 +1,4 @@
+## usr local
+-rwxr-xr-x    1 0        0           4321 Oct  1 10:00 /usr/local/bin/entry
+lrwxrwxrwx    1 0        0             12 Oct  1 10:00 /usr/local/bin/run -> /opt/app/run
+## opt

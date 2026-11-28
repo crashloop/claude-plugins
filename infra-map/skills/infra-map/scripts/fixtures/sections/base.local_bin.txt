@@ -1,0 +1,6 @@
+## usr local
+-rwxr-xr-x	0	123456	2026-10-01	/usr/local/bin/backup tool
+lrwxrwxrwx	0	21	2026-10-02	/usr/local/bin/composer	/opt/composer/composer
+## opt
+drwxr-xr-x	0	4096	2026-10-02	/opt/composer
+-rwxr-xr-x	0	2048	2026-10-02	/opt/composer/composer

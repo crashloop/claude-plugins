@@ -1,0 +1,7 @@
+## count
+87
+## tainted
+4096
+## unowned
+unowned wg_extra /lib/modules/6.1.0-18-amd64/updates/wg_extra.ko
+nofile rootkit_x
