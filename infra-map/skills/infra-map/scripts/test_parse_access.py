@@ -41,6 +41,13 @@ def test_accounts_and_empty_pw_merge_into_one_user():
     assert 'empty_password' not in fs.get('user:web/deploy')['data']
 
 
+def test_nis_compat_lines_are_skipped():
+    text = ('## passwd\nroot:0:0:/root:/bin/bash\n+::::\n-guest::::\n'
+            '## groups\nroot:x:0:\n+:::\n')
+    fs = parse_sections([section('base.accounts', text)])
+    assert [fid for fid, _ in fs.of_type('user')] == ['user:web/root']
+
+
 def test_sudoers():
     fs = _facts('base.sudoers')
     data = fs.get('sudoers:web')['data']
@@ -87,6 +94,15 @@ def test_key_without_fingerprints_uses_file_and_line():
     assert (data['fingerprint'], data['bits'], data['type']) == (None, None, 'ssh-rsa')
     assert data['user'] is None
     assert data['owner_uid'] == 1000
+
+
+def test_key_options_holding_a_hash_number_stay_options():
+    options = 'command="/usr/bin/run #1 --mode x",no-pty'
+    text = f'## keys\nkey {DEPLOY_KEYS}#2 ssh-ed25519 {options}\n'
+    fs = parse_sections([section('base.ssh_keys', text)])
+    data = fs.get(fact_id('key', 'web', '-', f'{DEPLOY_KEYS}#2'))['data']
+    assert (data['file'], data['type'], data['options']) == (DEPLOY_KEYS, 'ssh-ed25519',
+                                                             options)
 
 
 def test_sshd():

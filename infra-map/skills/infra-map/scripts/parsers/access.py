@@ -9,7 +9,8 @@ NO_LOGIN = ('nologin', 'false')
 # `stat -c '%y ...'`: local date and time, fraction and offset dropped.
 STAT_TIME = re.compile(r'^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\S* [+-]\d{4} (.*)$')
 OWNER_MODE = re.compile(r'^(\d+):(\d+) ([0-7]+) (/.*)$')
-KEY = re.compile(r'^key (/.*#\d+) (\S+) (.*)$')
+KEY = re.compile(r'^key (/.*?#\d+) (\S+) (.*)$')  # lazy: options may hold `#<n>`
+NIS_COMPAT = ('+', '-')  # `+::::` and `-name` lines of a compat passwd or group file
 UNKNOWN_KEY = re.compile(r'^unknown (/.*#\d+)$')
 FINGERPRINT = re.compile(r'^(\d+) (\S+) (/.*#\d+) \([^()]*\)$')
 # `sshd -T` prints lowercase keys; its error lines (2>&1) start otherwise.
@@ -59,6 +60,8 @@ def accounts(section, ctx):
     groups = []
     if 'groups' in by_title:
         for number, line in _rows(by_title['groups']):
+            if line.startswith(NIS_COMPAT):
+                continue
             fields = line.split(':')
             if len(fields) != 4:
                 raise ParseError(number, 'group line without four fields')
@@ -67,6 +70,8 @@ def accounts(section, ctx):
     if 'passwd' not in by_title:
         return
     for number, line in _rows(by_title['passwd']):
+        if line.startswith(NIS_COMPAT):
+            continue
         fields = line.split(':')
         if len(fields) != 5 or not fields[0]:
             raise ParseError(number, 'passwd line without five fields')
