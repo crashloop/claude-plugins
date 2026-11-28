@@ -1,0 +1,24 @@
+## running
+UNIT                     LOAD   ACTIVE SUB     DESCRIPTION
+cron.service             loaded active running Regular background program processing daemon
+nginx.service            loaded active running A high performance web server
+ssh.service              loaded active running OpenBSD Secure Shell server
+
+LOAD   = Reflects whether the unit definition was properly loaded.
+ACTIVE = The high-level unit activation state, i.e. generalization of SUB.
+SUB    = The low-level unit activation state, values depend on unit type.
+3 loaded units listed.
+## enabled
+UNIT FILE                          STATE   PRESET
+cron.service                       enabled enabled
+nginx.service                      enabled enabled
+backup-sync.timer                  enabled enabled
+getty@.service                     enabled enabled
+
+4 unit files listed.
+## failed
+  UNIT               LOAD   ACTIVE SUB    DESCRIPTION
+● legacy-app.service loaded failed failed Legacy app worker
+
+LOAD   = Reflects whether the unit definition was properly loaded.
+1 loaded units listed.
