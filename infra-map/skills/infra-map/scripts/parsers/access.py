@@ -10,6 +10,7 @@ NO_LOGIN = ('nologin', 'false')
 STAT_TIME = re.compile(r'^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\S* [+-]\d{4} (.*)$')
 OWNER_MODE = re.compile(r'^(\d+):(\d+) ([0-7]+) (/.*)$')
 KEY = re.compile(r'^key (/.*?#\d+) (\S+) (.*)$')  # lazy: options may hold `#<n>`
+MASKED = re.compile(r'^SECRET:[0-9a-f]{12}$')  # the secret mask's token for a value
 NIS_COMPAT = ('+', '-')  # `+::::` and `-name` lines of a compat passwd or group file
 UNKNOWN_KEY = re.compile(r'^unknown (/.*#\d+)$')
 FINGERPRINT = re.compile(r'^(\d+) (\S+) (/.*#\d+) \([^()]*\)$')
@@ -69,18 +70,24 @@ def accounts(section, ctx):
             groups.append((fields[0], _int(fields[2], number), members))
     if 'passwd' not in by_title:
         return
+    masked = 0
     for number, line in _rows(by_title['passwd']):
         if line.startswith(NIS_COMPAT):
             continue
         fields = line.split(':')
+        if len(fields) == 6 and MASKED.match(':'.join(fields[4:])):
+            fields[4:] = [None]  # the mask hid the shell: shell and can_login unknown
+            masked += 1
         if len(fields) != 5 or not fields[0]:
             raise ParseError(number, 'passwd line without five fields')
         name, uid, gid, home, shell = fields
         gid = _int(gid, number)
         ctx.merge('user', (name,), {
             'uid': _int(uid, number), 'gid': gid, 'home': home, 'shell': shell,
-            'can_login': _can_login(shell),
+            'can_login': None if shell is None else _can_login(shell),
             'groups': [g for g, g_id, members in groups if name in members or g_id == gid]})
+    if masked:
+        ctx.note(f'passwd: masked shells: {masked}')
 
 
 @parser('base.sudoers')

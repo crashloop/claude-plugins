@@ -1,0 +1,4 @@
+## dpkg
+adduser	3.118ubuntu5	adduser	3.118ubuntu5	ii
+libdemo1:SECRET:0123456789ab
+nginx-core	1.14.0-0ubuntu1.11	nginx	1.14.0-0ubuntu1.11	ii

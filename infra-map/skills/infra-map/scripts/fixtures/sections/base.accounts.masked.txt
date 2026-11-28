@@ -1,0 +1,6 @@
+## passwd
+root:0:0:/root:SECRET:0123456789ab
+deploy:1000:1000:/home/deploy:SECRET:abcdef012345
+www-data:33:33:/var/www:/usr/sbin/nologin
+## groups
+sudo:x:27:deploy

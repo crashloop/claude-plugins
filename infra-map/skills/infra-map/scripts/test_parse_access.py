@@ -41,6 +41,15 @@ def test_accounts_and_empty_pw_merge_into_one_user():
     assert 'empty_password' not in fs.get('user:web/deploy')['data']
 
 
+def test_masked_shell_is_unknown():
+    fs = _facts('base.accounts', 'base.accounts.masked')
+    assert fs.get('user:web/deploy')['data'] == {
+        'uid': 1000, 'gid': 1000, 'home': '/home/deploy', 'shell': None,
+        'can_login': None, 'groups': ['sudo']}
+    assert fs.get('user:web/www-data')['data']['can_login'] is False
+    assert _notes(fs, 'base.accounts') == ['passwd: masked shells: 2']
+
+
 def test_nis_compat_lines_are_skipped():
     text = ('## passwd\nroot:0:0:/root:/bin/bash\n+::::\n-guest::::\n'
             '## groups\nroot:x:0:\n+:::\n')

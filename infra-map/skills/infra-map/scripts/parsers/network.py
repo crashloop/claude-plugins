@@ -23,6 +23,8 @@ NFT_POLICY = re.compile(r'\bpolicy (\w+);')
 # Rows the connections probe keeps (`head -n`), per part.
 CONN_CAP = {'count process peer port': 100, 'proc established': 500}
 LISTEN_STATE = {'tcp': '0A', 'udp': '07'}
+# Some ss builds print Netid and State with no space between them: `tcpLISTEN`.
+SS_GLUED = re.compile(r'^(tcp|udp)([A-Z][A-Z-]*)$')
 
 
 def _numbered(part):
@@ -216,6 +218,9 @@ def _ss_listener(line, number):
     fields = line.split()
     if fields[0] == 'Netid':
         return None
+    glued = SS_GLUED.match(fields[0])
+    if glued:
+        fields[0:1] = glued.groups()
     if len(fields) < 6 or fields[0] not in LISTEN_STATE or ':' not in fields[4]:
         raise ParseError(number, 'ss: bad line')
     address, _, port = fields[4].rpartition(':')
