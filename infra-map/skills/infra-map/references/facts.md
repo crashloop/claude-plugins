@@ -211,3 +211,15 @@ One line per module: the probes it registers and the fields it fills.
   and key_owner null, or {error}; `http` every `outside.json` field, or {error}; `port`
   state or error, source `listed`; `coverage:outside/outside` notes hold timeouts by part
   and a whole-run error class.
+- `jobs`: `base.cron` → `job:S/cron/<12 hex of file and line>` (kind, schedule verbatim,
+  user, command, file, copies), `check:S/base.cron` items (variables: file, name; unread
+  lines: file; listings: mode, uid, bytes, modified, path; access: uid, mode, bytes, path);
+  `base.timers` → `job:S/timer/<12 hex of unit>` (kind, schedule, user, command, file all
+  null but kind; next, last, unit, activates), `job:S/at/-` (count; absent without atq),
+  `job:S/anacron/<12 hex of line>` (kind, schedule, delay, name, user, command, file,
+  copies), `check:S/base.timers` items (anacron variables: name); `base.units` →
+  `unit:S/systemd/<name>` (manager, state, active, load, description, enabled);
+  `base.unowned_units` → `unit:S/systemd|sysv/<name>` (manager, packaged false, file,
+  modified), `check:S/base.unowned_units` items (other files: path, modified; rc.local);
+  `svc.supervisor` → `unit:S/supervisor/<program>` (manager, command, user, autostart,
+  file, state, processes), `check:S/svc.supervisor` items (file, section).

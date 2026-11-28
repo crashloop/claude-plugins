@@ -1,0 +1,18 @@
+## tables
+/etc/crontab:SHELL=/bin/sh
+/etc/crontab:PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+/etc/crontab:17 *	* * *	root	cd / && run-parts --report /etc/cron.hourly
+/etc/crontab:25 6	* * *	root	test -x /usr/sbin/anacron || run-parts /etc/cron.daily
+/etc/cron.d/backup:MAILTO=ops@example.org
+/etc/cron.d/backup:*/15 8-18 * * 1-5 backup /usr/local/bin/sync-backup --quiet
+/etc/cron.d/backup:@reboot root /usr/local/bin/backup-check
+/var/spool/cron/crontabs/deploy:0 3 * * * /home/deploy/bin/rotate.sh
+/var/spool/cron/crontabs/deploy:0 3 * * * /home/deploy/bin/rotate.sh
+/var/spool/cron/crontabs/deploy:@daily /home/deploy/bin/report.sh > /dev/null 2>&1
+/var/spool/cron/crontabs/deploy:broken
+## listings
+-rw-r--r-- 0 102 2026-11-20 10:00:00.000000000 +0100 /etc/cron.d/backup
+-rwxr-xr-x 0 1478 2026-10-02 06:25:13.123456789 +0200 /etc/cron.daily/logrotate
+-rw------- 1001 211 2026-11-26 21:14:05.000000000 +0100 /var/spool/cron/crontabs/deploy
+## access
+0 644 6 /etc/cron.allow

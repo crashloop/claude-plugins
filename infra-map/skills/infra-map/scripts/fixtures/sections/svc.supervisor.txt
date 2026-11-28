@@ -1,0 +1,19 @@
+## programs
+/etc/supervisor/supervisord.conf: [include]
+/etc/supervisor/supervisord.conf: files = /etc/supervisor/conf.d/*.conf
+/etc/supervisor/conf.d/queue.conf: [program:queue]
+/etc/supervisor/conf.d/queue.conf: command=/usr/bin/php /var/www/app/artisan queue:work
+/etc/supervisor/conf.d/queue.conf: user = www-data
+/etc/supervisor/conf.d/queue.conf: numprocs=2
+/etc/supervisor/conf.d/queue.conf: process_name=%(program_name)s_%(process_num)02d
+/etc/supervisor/conf.d/queue.conf: autostart=true
+/etc/supervisor/conf.d/mailer.conf: [program:mailer]
+/etc/supervisor/conf.d/mailer.conf: command=/usr/local/bin/mailer --listen 127.0.0.1:2525
+/etc/supervisor/conf.d/mailer.conf: autostart=false
+/etc/supervisor/conf.d/mailer.conf: [group:workers]
+/etc/supervisor/conf.d/mailer.conf: programs=mailer
+## status
+queue:queue_00                   RUNNING   pid 1201, uptime 2 days, 3:04:05
+queue:queue_01                   RUNNING   pid 1202, uptime 2 days, 3:04:05
+workers:mailer                   STOPPED   Not started
+orphan                           FATAL     Exited too quickly (process log may have details)
