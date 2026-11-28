@@ -126,6 +126,16 @@ def _of(doc, ftype):
     return {fid: f['data'] for fid, f in doc['facts'].items() if f['type'] == ftype}
 
 
+def test_job_add_names_scope_or_only_the_lookup():
+    fs = facts.FactSet()
+    job = lookups.Job({}, {}, None, None, fs)
+    job.add('support', 'web/app', ('nginx',), {}, 'endoflife')
+    job.add('geo', None, ('192.0.2.10',), {}, 'geoip')
+    assert fs.facts['support:web/app/nginx']['src'] == {
+        'host': 'web', 'target': 'container:app', 'lookup': 'endoflife'}
+    assert fs.facts['geo:192.0.2.10']['src'] == {'lookup': 'geoip'}
+
+
 def test_ecosystem_names():
     assert lookups.ecosystems(UBUNTU) == ['Ubuntu:18.04:LTS', 'Ubuntu:Pro:18.04:LTS']
     assert lookups.ecosystems({'id': 'ubuntu', 'version_id': '22.10'}) == ['Ubuntu:22.10']

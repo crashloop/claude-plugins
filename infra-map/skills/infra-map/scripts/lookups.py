@@ -102,7 +102,9 @@ class Job:
             return answer
 
     def add(self, ftype, scope, key, data, name):
-        """Adds a lookup fact in a scope; its src names the scope's host and target."""
+        """Adds a lookup fact; src names the scope's host and target (none for scope None)."""
+        if scope is None:
+            return self.fs.add(ftype, None, key, data, {'lookup': name})
         host, _, container = scope.partition('/')
         src = {'host': host, 'target': f'container:{container}' if container else 'host',
                'lookup': name}
