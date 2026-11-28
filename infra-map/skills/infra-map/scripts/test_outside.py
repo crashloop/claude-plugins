@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import http.server
 import json
+import random
 import socket
 import ssl
 import subprocess
@@ -356,6 +357,43 @@ def test_a_certificate_name_lookup_cut_short_reads_timeout(stubs):
     run = HangingRun(zone(), hang={'cdn.other.test'}, hang_s=0.05)
     got = outside.probe_target(make_target(), run=run)
     assert unprobed(got)['cdn.other.test'] == 'timeout'
+
+
+class SilentRun(FakeRun):
+    """A FakeRun whose dig gets no reply for the names in `silent`: dig exits 9."""
+
+    def __init__(self, answers, silent):
+        super().__init__(answers)
+        self.silent = set(silent)
+
+    def __call__(self, argv, **kwargs):
+        if argv[0] == 'dig' and '-q' in argv and argv[argv.index('-q') + 1] in self.silent:
+            self.calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 9, b'', b'')
+        return super().__call__(argv, **kwargs)
+
+
+def test_cert_name_whose_lookup_times_out_reads_timeout(stubs):
+    stubs['cert_names'] = [WWW, 'cdn.other.test']
+    got = outside.probe_target(make_target(), run=SilentRun(zone(), {'cdn.other.test'}))
+    assert unprobed(got)['cdn.other.test'] == 'timeout'
+
+
+def test_overlapping_domains_pick_the_longest_zone():
+    # Only example.org has a zone: a walk past the a.example.org entry would find it.
+    answers = {(RESOLVER, 'example.org', 'NS'): [rec('example.org', 'NS', 'ns1.example.org.')],
+               (RESOLVER, 'ns1.example.org', 'A'): [rec('ns1.example.org', 'A', AUTH)]}
+    rng = random.Random(22)
+    for _ in range(20):
+        domains = ['example.org', 'a.example.org', 'other.test']
+        rng.shuffle(domains)
+        run = FakeRun(answers)
+        prober = outside._Prober(make_target(domains=domains), run)
+        # A set's order follows the hash seed; a list makes each order occur on every run.
+        prober.domains = domains
+        assert prober.zone('x.a.example.org') is None, domains
+        asked = [c[-3] for c in run.digs() if c[-1] == 'NS']
+        assert asked == ['x.a.example.org', 'a.example.org'], domains
 
 
 TRICKLE = r'''

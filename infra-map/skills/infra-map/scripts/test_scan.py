@@ -138,6 +138,14 @@ def test_a_masked_or_bare_quoted_client_flag_gives_no_hit(line):
     assert scan.pattern_hits(f'{line}\n'.encode()) == []
 
 
+def test_json_escaped_mysql_password_is_a_hit():
+    line = rb'{"Cmd":["sh","-c","mysql -uroot -p\"made-up-pw\" shop"]}' + b'\n'
+    assert 'client-quoted' in {r for r, _ in scan.pattern_hits(line)}
+    for kept in (rb'-p\"SECRET:0123456789ab\"', rb'-p\"REDACTED\"', rb'-p\"$MYSQL_PWD\"'):
+        safe = rb'{"Cmd":["sh","-c","mysql -uroot ' + kept + rb' shop"]}' + b'\n'
+        assert scan.pattern_hits(safe) == [], kept
+
+
 def test_short_values_and_paths_are_no_assignment():
     assert scan.pattern_hits(b'secret=abc\ntoken_file=/etc/x/token\npass: ~/k\n') == []
 

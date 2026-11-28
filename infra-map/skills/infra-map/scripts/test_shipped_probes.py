@@ -596,6 +596,21 @@ def test_histories_print_every_line_and_skip_excluded_homes(shipped, tmp_path):
         assert line in kept, line
 
 
+def test_zsh_history_never_prints_a_bare_file_header(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'base.histories')
+    item = edited(probe, {'/root /home': f'{tmp_path}/root {tmp_path}/home'})
+    (tmp_path / 'home').mkdir()
+    (tmp_path / 'root').mkdir()
+    lines = [': 1700000000:0;ls /opt', ': 1700000001:0;## file /x', ': 1700000002:0;# note']
+    (tmp_path / 'root' / '.zsh_history').write_text('\n'.join(lines) + '\n')
+    code, out = run_body(item, '/usr/bin:/bin')
+    assert code == 0
+    assert '## file /x' not in out.splitlines()
+    got = parts(out)
+    assert got['top commands'] == ['count 1', 'ls /opt']
+    assert got[f'file {tmp_path}/root/.zsh_history'] == lines  # prefixes kept per file
+
+
 def apt_history(tmp_path):
     """An apt log folder with 14 rotations, plain and compressed; returns (folder, files)."""
     folder = tmp_path / 'apt'
