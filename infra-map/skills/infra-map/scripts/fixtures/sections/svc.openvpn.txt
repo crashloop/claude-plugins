@@ -1,0 +1,42 @@
+## processes
+812 /usr/sbin/openvpn --status /run/openvpn-server/status-server.log --config server.conf
+## configs
+/etc/openvpn/server/server.conf: port 1194
+/etc/openvpn/server/server.conf: proto udp
+/etc/openvpn/server/server.conf: dev tun
+/etc/openvpn/server/server.conf: server 10.8.0.0 255.255.255.0
+/etc/openvpn/server/server.conf: topology subnet
+/etc/openvpn/server/server.conf: client-to-client
+/etc/openvpn/server/server.conf: duplicate-cn
+/etc/openvpn/server/server.conf: status /var/run/openvpn/status.log
+/etc/openvpn/server/server.conf: ca ca.crt
+/etc/openvpn/server/server.conf: cert /etc/openvpn/server/server.crt
+/etc/openvpn/server/server.conf: key server.key
+/etc/openvpn/server/server.conf: script-security 2
+/etc/openvpn/server/server.conf: client-connect "/etc/openvpn/hooks/connect.sh"
+/etc/openvpn/server/server.conf: learn-address /etc/openvpn/hooks/learn.sh
+/etc/openvpn/server/server.conf: auth-user-pass-verify /etc/openvpn/hooks/verify.sh via-file
+/etc/openvpn/server/server.conf: <tls-auth> block left out
+/etc/openvpn/server/server.conf: push "route 192.0.2.0 255.255.255.0"
+/etc/openvpn/client/office.ovpn: client
+/etc/openvpn/client/office.ovpn: remote vpn.example.org 1194
+/etc/openvpn/client/office.ovpn: proto tcp
+/etc/openvpn/client/office.ovpn: dev tun
+## isolation
+/etc/openvpn/server/server.conf:server 10.8.0.0 255.255.255.0
+/etc/openvpn/server/server.conf:topology subnet
+/etc/openvpn/server/server.conf:client-to-client
+/etc/openvpn/server/server.conf:duplicate-cn
+/etc/openvpn/server/server.conf:push "route 192.0.2.0 255.255.255.0"
+## certificate /etc/openvpn/server/ca.crt
+subject=CN = Example VPN CA
+issuer=CN = Example VPN CA
+notBefore=Jan  1 00:00:00 2025 GMT
+notAfter=Dec 31 23:59:59 2034 GMT
+## certificate /etc/openvpn/server/server.crt
+subject=CN = vpn.example.org
+issuer=CN = Example VPN CA
+notBefore=Jan  1 00:00:00 2025 GMT
+notAfter=Jan  1 00:00:00 2028 GMT
+## status /run/openvpn/status.log
+clients 2 bytes_received 123456 bytes_sent 654321

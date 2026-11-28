@@ -1,0 +1,1 @@
+## rabbitmq not queried: epmd is not running, and rabbitmqctl would start it

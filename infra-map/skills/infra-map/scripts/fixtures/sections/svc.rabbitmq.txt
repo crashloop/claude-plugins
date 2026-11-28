@@ -1,0 +1,8 @@
+## version
+3.12.1
+## virtual hosts
+name
+/
+shop
+## users
+count 3

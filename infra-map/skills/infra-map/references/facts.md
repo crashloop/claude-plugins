@@ -303,3 +303,22 @@ One line per module: the probes it registers and the fields it fills.
   port, count}; `base.firewall` → `firewall` {tool, table, chain, policy, rules}, ufw adds
   `active` (chain null, key `ufw/status/-`); counters are stripped from iptables and nft
   text. `listener_ports(facts, scope)` gives sorted `(address, proto, port)` binds.
+- `services` (`svc.nginx`, `svc.weblogs`, `svc.tls_files`, `svc.php`, `svc.mysql`,
+  `svc.rabbitmq`, `svc.openvpn`, `svc.rsyncd`; reads nginx text with `nginxconf`):
+  `nginx` product, version, configure, files; `vhost` file, line (within the file's
+  printed text), listen, names, root, ssl, ssl_certificate, ssl_certificate_key,
+  proxy_pass, fastcgi_pass, locations, includes; `log_summary` (kind `web`) files [{path,
+  bytes, modified}], bytes, first, last, lines (null), counts {}, traffic {};
+  `certificate` subject, issuer, not_before, not_after (UTC `Z`), names ([] on disk), and
+  from `svc.tls_files` also sha256 (hex, lower case), link, key_file, key_mode (`0600`),
+  key_owner and key_group (ids), key_state (listed, excluded, absent, unreadable), or
+  key_only true on a key no vhost pairs; `php` version, modules, settings {cli, <ini
+  file>: {}}, cli_ini, pools [{name, listen, user, ini, file}]; `mysql` version, schemas,
+  total_bytes, engines {engine: tables}, largest [{schema, table, engine, rows,
+  data_bytes, index_bytes}], remote_accounts [{user, host}], counters, settings,
+  credentials_needed, credential_files {path: state} (queried fields null when
+  credentials are needed); `rabbitmq` queried, version, vhosts, users; `vpn` proto, port,
+  dev, server, options {client-to-client, duplicate-cn, topology}, hooks {directive:
+  script}, status, certificates, clients, bytes_received, bytes_sent, running (null
+  without pgrep); `rsyncd` log_file, modules [{name, path, read_only, auth, hosts_allow,
+  secrets_file, file}], secrets [{path, mode, state}].
