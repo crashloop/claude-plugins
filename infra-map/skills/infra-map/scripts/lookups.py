@@ -1,15 +1,20 @@
 """Lookups: public data about what a run found, added to its facts document.
 
 `osv` adds `vuln:` facts per source package, `endoflife` adds `support:` facts per OS,
-kernel and runtime. Raw answers are cached in `RUN_DIR/lookups/<name>.json` (secret, mode
-0600) and reused unless `refresh`. Only package names, versions, ecosystems, vulnerability
-ids and product names leave the workstation. Errors record an exception class, never a value.
+kernel and runtime, `crtsh` adds `ct_name:` facts per name in certificate transparency,
+`whois` adds `whois:` facts per address and domain, `geoip` adds `geo:` facts from a local
+database. Raw answers are cached in `RUN_DIR/lookups/<name>.json` (secret, mode 0600) and
+reused unless `refresh`. Only package names, versions, ecosystems, vulnerability ids,
+product names, the target's domains and addresses leave the workstation. Errors record an
+exception class or fixed text, never a value.
 """
+import ipaddress
 import json
 import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -20,6 +25,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 
 import facts  # noqa: E402
+import mmdb  # noqa: E402
 
 AGENT = 'infra-map-lookup/1'
 TIMEOUT = 30
@@ -43,6 +49,20 @@ OS_PRODUCTS = ('ubuntu', 'debian', 'alpine')
 # Service fact type -> product, used for a scope where no package matched that product.
 SERVICES = {'nginx': 'nginx', 'php': 'php', 'mysql': 'mysql', 'rabbitmq': 'rabbitmq'}
 UPSTREAM = re.compile(r'\d+(\.\d+)*')
+CRTSH = 'https://crt.sh/?q=%25.{}&output=json'
+CRTSH_TIMEOUT = 60  # crt.sh timed out at 30 s during planning
+CRTSH_WAIT = 10
+WHOIS_TIMEOUT = 20
+WHOIS_WORKERS = 4
+NO_WHOIS = 'no whois fields'
+# whois field <- answer keys (lowercase); the first key the answer holds wins.
+WHOIS_FIELDS = (
+    ('netname', ('netname',)), ('org', ('org-name', 'orgname', 'organization', 'descr')),
+    ('country', ('country',)), ('cidr', ('cidr', 'inetnum', 'netrange')),
+    ('asn', ('origin', 'originas')), ('registrar', ('registrar',)),
+    ('expires', ('registry expiry date', 'expire date', 'expiration date', 'paid-till')),
+)
+NAMESERVER_KEYS = ('name server', 'nameserver', 'nameservers')
 
 
 class LookupFailed(Exception):
@@ -85,14 +105,17 @@ class Job:
     requests: int = 0  # requests sent
     answered: int = 0  # requests answered
     lock: threading.Lock = field(default_factory=threading.Lock)
+    sleep: object = time.sleep
 
-    def get(self, url, data=None):
-        """Fetches JSON with `TRIES` tries, counting each request; raises the last error."""
+    def get(self, url, data=None, *, timeout=TIMEOUT, wait=0):
+        """Fetches JSON with `TRIES` tries `wait` s apart, counting each; raises the last error."""
         for attempt in range(TRIES):
+            if attempt and wait:
+                self.sleep(wait)
             with self.lock:
                 self.requests += 1
             try:
-                answer = json.loads(self.fetch(url, data=data, timeout=TIMEOUT))
+                answer = json.loads(self.fetch(url, data=data, timeout=timeout))
             except (OSError, ValueError, LookupFailed):
                 if attempt + 1 == TRIES:
                     raise
@@ -157,7 +180,7 @@ def _load(path):
 
 
 def run_lookups(doc, target, run_dir, *, refresh=False, fetch=https_fetch, run=subprocess.run,
-                now=None):
+                now=None, sleep=time.sleep):
     """Runs each enabled lookup, adding its facts and its `lookups` entry to `doc`.
 
     Args:
@@ -168,6 +191,7 @@ def run_lookups(doc, target, run_dir, *, refresh=False, fetch=https_fetch, run=s
         fetch: `fetch(url, *, data=None, timeout) -> bytes`, raising on failure.
         run: `subprocess.run`, for lookups that call a program.
         now: The fetch time (aware datetime); default: now.
+        sleep: `time.sleep`, for the pause between tries.
     """
     stamp = _iso(now or datetime.now(timezone.utc))
     fs = facts.FactSet()
@@ -178,7 +202,7 @@ def run_lookups(doc, target, run_dir, *, refresh=False, fetch=https_fetch, run=s
         path = Path(run_dir) / 'lookups' / f'{name}.json'
         cache = None if refresh else _load(path)
         old = cache['answers'] if cache else {}
-        job = Job(doc, target, fetch, run, fs)
+        job = Job(doc, target, fetch, run, fs, sleep=sleep)
         try:
             answers, error = item.fn(job, old)
         except Exception as exc:  # recorded by class only: its text may hold a value
@@ -446,3 +470,176 @@ def endoflife(job, answers):
                 job.add('support', scope, (product,),
                         _support(product, version, answers[product]), 'endoflife')
     return answers, error
+
+
+def _ip(text):
+    """The canonical text of an IP address, or None when `text` is not one."""
+    try:
+        return str(ipaddress.ip_address(str(text).strip()))
+    except ValueError:
+        return None
+
+
+def _addresses(job):
+    """The target's addresses: listed under a host, or resolved for an allowed name."""
+    found = [a for h in job.target.get('hosts') or [] for a in h.get('addresses') or []]
+    for fact in job.doc['facts'].values():
+        if fact['type'] == 'hostname' and fact['data'].get('allowed'):
+            found.extend(fact['data'].get('addresses') or [])
+    return {ip for ip in map(_ip, found) if ip}
+
+
+def _domains(job):
+    return sorted({str(d).lower().rstrip('.') for d in job.target.get('domains') or []})
+
+
+def _ct_names(domains, answers, listed):
+    """`{name: data}` of the names under `domains` in crt.sh answers."""
+    seen = {}
+    for domain in domains:
+        for entry in answers.get(domain) or []:
+            for raw in str(entry.get('name_value') or '').split('\n'):
+                name = raw.strip().lower().rstrip('.')
+                wildcard = name.startswith('*.')
+                name = name[2:] if wildcard else name
+                if not (name == domain or name.endswith('.' + domain)):
+                    continue
+                rec = seen.setdefault(name, {'wildcard': False, 'first': [], 'last': [],
+                                             'ids': set()})
+                rec['wildcard'] = rec['wildcard'] or wildcard
+                rec['ids'].add(entry.get('id'))
+                for key, value in (('first', 'not_before'), ('last', 'not_after')):
+                    if entry.get(value):
+                        rec[key].append(entry[value])
+    return {name: {'wildcard': rec['wildcard'], 'first_seen': min(rec['first'], default=None),
+                   'last_seen': max(rec['last'], default=None),
+                   'certificates': len(rec['ids']), 'in_target': name in listed}
+            for name, rec in seen.items()}
+
+
+@lookup('crtsh')
+def crtsh(job, answers):
+    """crt.sh: one request per `domains` entry; `ct_name:<name>`. Names are never contacted."""
+    answers, error = dict(answers), None
+    domains = _domains(job)
+    for domain in domains:
+        if domain not in answers:
+            try:
+                answer = job.get(CRTSH.format(domain), timeout=CRTSH_TIMEOUT, wait=CRTSH_WAIT)
+                if not isinstance(answer, list):
+                    raise LookupFailed('crt.sh answer')
+                answers[domain] = answer
+            except Exception as exc:  # the other domains still get facts
+                error = error or type(exc).__name__
+    listed = {str(n).lower().rstrip('.') for h in job.target.get('hosts') or []
+              for n in h.get('names') or []}
+    for name, data in sorted(_ct_names(domains, answers, listed).items()):
+        job.add('ct_name', None, (name,), data, 'crtsh')
+    return answers, error
+
+
+def whois_fields(text):
+    """The `whois:` fields of a whois answer, or None when it holds none of their keys.
+
+    Keys are case-insensitive; `%` and `#` lines are comments. A key line with an empty
+    value takes the indented lines below it (`Sub: value` gives `value`) as its values.
+
+    Args:
+        text: The whois answer.
+
+    Returns:
+        `{netname, org, country, cidr, asn, registrar, expires, nameservers}` or None.
+    """
+    values, block = {}, None
+    for line in text.splitlines():
+        if not line.strip():
+            block = None
+            continue
+        if line.lstrip()[:1] in ('%', '#'):
+            continue
+        indented = line[:1] in (' ', '\t')
+        key, sep, value = line.strip().partition(':')
+        key, value = key.strip().lower(), value.strip()
+        if indented and block:
+            sub = value if sep else line.strip()
+            if sub:
+                values.setdefault(block, []).append(sub)
+        if sep and value:
+            values.setdefault(key, []).append(value)
+        if not indented:
+            block = key if not value else None
+    if not any(k in values for _, keys in WHOIS_FIELDS for k in keys) and not any(
+            k in values for k in NAMESERVER_KEYS):
+        return None
+    out = {}
+    for name, keys in WHOIS_FIELDS:
+        out[name] = next((values[k][0] for k in keys if k in values), None)
+    servers = [v.lower() for k in NAMESERVER_KEYS for v in values.get(k, [])]
+    out['nameservers'] = list(dict.fromkeys(servers))
+    return out
+
+
+@lookup('whois')
+def whois(job, answers):
+    """whois: one query per target address and `domains` entry, 4 at once; `whois:<query>`."""
+    answers, errors = dict(answers), []
+    kinds = {a: 'address' for a in _addresses(job)}
+    kinds.update({d: 'domain' for d in _domains(job)})
+
+    def ask(query):
+        with job.lock:
+            job.requests += 1
+        try:
+            done = job.run(['whois', query], capture_output=True, timeout=WHOIS_TIMEOUT,
+                           check=False)  # whois exits non-zero on some valid answers
+        except Exception as exc:  # recorded by class only
+            return query, None, type(exc).__name__
+        text = (done.stdout or b'').decode('utf-8', errors='replace')
+        if whois_fields(text) is None:  # a rate limit or refusal: retried next run
+            return query, None, NO_WHOIS
+        with job.lock:
+            job.answered += 1
+        return query, text, None
+
+    wanted = sorted(q for q in kinds if q not in answers)
+    with ThreadPoolExecutor(WHOIS_WORKERS) as pool:
+        for query, text, error in pool.map(ask, wanted):
+            if error:
+                errors.append(error)
+            else:
+                answers[query] = text
+    for query in sorted(kinds):
+        if query in answers:
+            data = whois_fields(answers[query])
+            if data is not None:
+                job.add('whois', None, (query,), {'kind': kinds[query], **data}, 'whois')
+    return answers, errors[0] if errors else None
+
+
+def _geo_wanted(job):
+    found = set(_addresses(job))
+    for fact in job.doc['facts'].values():
+        if fact['type'] == 'login':
+            ip = _ip(fact['data'].get('source'))
+            if ip:
+                found.add(ip)
+    return found
+
+
+@lookup('geoip', enabled=lambda t: bool((t.get('lookups') or {}).get('geoip_db')))
+def geoip(job, answers):
+    """GeoIP from `lookups.geoip_db`, no network: `geo:<address>` per target and login address."""
+    with mmdb.Reader(job.target['lookups']['geoip_db']) as reader:
+        for address in sorted(_geo_wanted(job)):
+            try:
+                record = reader.get(address)
+            except ValueError:  # IPv6 in an IPv4 database
+                continue
+            if not isinstance(record, dict):
+                continue
+            subdivisions = record.get('subdivisions') or [{}]
+            job.add('geo', None, (address,), {
+                'country': (record.get('country') or {}).get('iso_code'),
+                'subdivision': (subdivisions[0].get('names') or {}).get('en'),
+                'city': ((record.get('city') or {}).get('names') or {}).get('en')}, 'geoip')
+    return answers, None

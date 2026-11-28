@@ -16,7 +16,8 @@ host streams, up to 8 names at once, under one 90 s deadline: a part still open 
  domains?: [domain], profile?: "quick" | "deep",
  exclude?: [absolute path], heavy_blackout?: ["HH:MM-HH:MM"],
  outside?: {resolver?: ip (default "1.1.1.1"), ports?: [integer] (default [22, 80, 443])},
- lookups?: {osv?, crtsh?, whois?, endoflife?: boolean, geoip_db?: path},
+ lookups?: {osv?, crtsh?, whois?, endoflife?: boolean,
+           geoip_db?: absolute path to a regular file},
  supplied?: [{id: slug, file?: path, statement?: string, note?: string}],
  packs?: [path]}
 ```

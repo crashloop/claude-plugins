@@ -1,0 +1,21 @@
+% This is the RIPE Database query service.
+% The objects are in RPSL format.
+
+% Information related to '192.0.2.0 - 192.0.2.255'
+
+inetnum:        192.0.2.0 - 192.0.2.255
+netname:        EXAMPLE-NET
+descr:          Example Hosting
+descr:          Second description line
+country:        DE
+admin-c:        EX1-RIPE
+status:         ASSIGNED PA
+created:        2020-01-01T00:00:00Z
+source:         RIPE
+
+% Information related to '192.0.2.0/24AS64500'
+
+route:          192.0.2.0/24
+descr:          Example route
+origin:         AS64500
+source:         RIPE

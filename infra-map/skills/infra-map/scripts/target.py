@@ -119,8 +119,10 @@ def _lookups(look, errors):
     for key in LOOKUP_FLAGS:
         if key in look and not isinstance(look[key], bool):
             errors.append(f'lookups.{key}: expected a boolean')
-    if 'geoip_db' in look and not (isinstance(look['geoip_db'], str) and look['geoip_db']):
-        errors.append('lookups.geoip_db: expected a path')
+    db = look.get('geoip_db')
+    if 'geoip_db' in look and not (isinstance(db, str) and os.path.isabs(db)
+                                   and os.path.isfile(db)):
+        errors.append('lookups.geoip_db: expected an absolute path to a regular file')
 
 
 def _supplied(items, errors):

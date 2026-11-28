@@ -1,6 +1,7 @@
-"""Tests for the OSV and endoflife.date lookups; no test touches the network."""
+"""Tests for the lookups (OSV, endoflife.date, crt.sh, whois, GeoIP); no network is used."""
 import json
 import re
+import subprocess
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 import facts
 import lookups
 from conftest import fixture_text, make_run, section
+from test_mmdb import build_db
 
 HERE = Path(__file__).parent
 ANSWERS = HERE / 'fixtures' / 'lookups'
@@ -410,7 +412,7 @@ def test_endoflife_failure_of_one_product_keeps_the_others(tmp_path):
 
 def test_lookups_off_when_not_enabled(tmp_path):
     doc, target, fake = _both(tmp_path)
-    target['lookups'] = {'osv': False, 'crtsh': True}
+    target['lookups'] = {'osv': False, 'whois': False}
     _run(doc, target, tmp_path, fake)
     del target['lookups']
     _run(doc, target, tmp_path, fake)
@@ -499,3 +501,189 @@ def test_cli_runs_lookups_when_asked(tmp_path, monkeypatch):
     assert facts.main([str(run), '--lookups']) == 0
     assert facts.main([str(run), '--lookups', '--refresh']) == 0
     assert calls == [('demo', run.name, False), ('demo', run.name, True)]
+
+
+CRTSH = 'https://crt.sh/?q=%25.'
+
+
+def _net_doc(enabled, *, domains=(), geoip_db=None, logins=(), resolved=None):
+    """A document with listed, resolved and login addresses, and its target."""
+    doc, target = _doc({('web', 'host'): {'os': DEBIAN}}, enabled=enabled)
+    target['hosts'][0].update(names=['www.example.org', 'Mail.example.org'],
+                              addresses=['192.0.2.10', '2001:db8::10'])
+    target['domains'] = list(domains)
+    if geoip_db:
+        target['lookups']['geoip_db'] = str(geoip_db)
+    fs = facts.FactSet()
+    fs.facts, fs.errors = doc['facts'], doc['errors']
+    for name, (addresses, allowed) in (resolved or {}).items():
+        fs.add('hostname', None, (name,), {'zone': 'example.org', 'addresses': addresses,
+                                           'allowed': allowed, 'not_probed': None,
+                                           'skipped': [], 'timeout': []}, {'outside': True})
+    for user, source in logins:
+        fs.add('login', 'web', (user, 'publickey', source),
+               {'user': user, 'method': 'publickey', 'source': source, 'count': 1},
+               {'host': 'web', 'target': 'host', 'probes': ['base.auth_log']})
+    return doc, target
+
+
+class CrtFake:
+    """A fake `fetch` for crt.sh: `answers` maps a domain to a list, or raises TimeoutError."""
+
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def __call__(self, url, *, data=None, timeout):
+        self.calls.append((url, timeout))
+        assert url.startswith(CRTSH) and url.endswith('&output=json') and data is None
+        answer = self.answers.get(url[len(CRTSH):-len('&output=json')])
+        if answer is None:
+            raise TimeoutError
+        return json.dumps(answer).encode()
+
+
+def test_crtsh_names_split_and_wildcards(tmp_path):
+    doc, target = _net_doc(('crtsh',), domains=['example.org'])
+    fake = CrtFake({'example.org': _answer('crtsh-example')})
+    _run(doc, target, tmp_path, fake, sleep=lambda s: pytest.fail('slept'))
+    assert fake.calls == [(CRTSH + 'example.org&output=json', 60)]
+    assert _of(doc, 'ct_name') == {
+        'ct_name:example.org': {'wildcard': True, 'first_seen': '2025-01-01T00:00:00',
+                                'last_seen': '2026-04-01T00:00:00', 'certificates': 2,
+                                'in_target': False},
+        'ct_name:www.example.org': {'wildcard': False, 'first_seen': '2025-01-01T00:00:00',
+                                    'last_seen': '2025-04-01T00:00:00', 'certificates': 1,
+                                    'in_target': True},
+        'ct_name:old.example.org': {'wildcard': False, 'first_seen': '2020-01-01T00:00:00',
+                                    'last_seen': '2020-12-31T00:00:00', 'certificates': 1,
+                                    'in_target': False}}
+    assert doc['facts']['ct_name:example.org']['src'] == {'lookup': 'crtsh'}
+    assert doc['lookups']['crtsh'] == {'status': 'ok', 'fetched': '2026-11-27T10:30:00Z',
+                                       'error': None, 'queries': 1}
+
+
+def test_crtsh_timeout_is_recorded(tmp_path):
+    doc, target = _net_doc(('crtsh',), domains=['example.org', 'example.net'])
+    fake = CrtFake({'example.net': []})
+    slept = []
+    _run(doc, target, tmp_path, fake, sleep=slept.append)
+    assert slept == [10]
+    assert [url for url, _ in fake.calls].count(CRTSH + 'example.org&output=json') == 2
+    assert doc['lookups']['crtsh'] == {'status': 'error', 'fetched': '2026-11-27T10:30:00Z',
+                                       'error': 'TimeoutError', 'queries': 3}
+    assert _of(doc, 'ct_name') == {}
+    cached = json.loads((tmp_path / 'lookups' / 'crtsh.json').read_text(encoding='utf-8'))
+    assert cached['answers'] == {'example.net': []}
+
+
+class WhoisFake:
+    """A fake `subprocess.run` for whois: `answers` maps a query to a fixture name."""
+
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+        self.lock = threading.Lock()
+
+    def __call__(self, argv, **kw):
+        with self.lock:
+            self.calls.append(argv)
+        assert argv[0] == 'whois' and kw['timeout'] == 20 and kw['capture_output']
+        name = self.answers.get(argv[-1])
+        if name is None:
+            raise subprocess.TimeoutExpired(argv, 20)
+        text = (ANSWERS / f'whois-{name}.txt').read_bytes()
+        return subprocess.CompletedProcess(argv, 1 if name == 'it' else 0, text, b'')
+
+
+def _whois(doc, target, tmp_path, fake):
+    lookups.run_lookups(doc, target, tmp_path, fetch=None, run=fake, now=NOW)
+    assert facts.check_facts(doc) == []
+    return doc
+
+
+def test_whois_address_and_domain_fields(tmp_path):
+    doc, target = _net_doc(('whois',), domains=['example.it'], resolved={
+        'shop.example.org': (['198.51.100.7', '192.0.2.10'], 'domain'),
+        'far.example.net': (['203.0.113.50'], None)})
+    fake = WhoisFake({'192.0.2.10': 'ripe', '2001:db8::10': 'ripe',
+                      '198.51.100.7': 'arin', 'example.it': 'it'})
+    _whois(doc, target, tmp_path, fake)
+    assert sorted(argv[-1] for argv in fake.calls) == [
+        '192.0.2.10', '198.51.100.7', '2001:db8::10', 'example.it']
+    got = _of(doc, 'whois')
+    assert got['whois:192.0.2.10'] == {
+        'kind': 'address', 'netname': 'EXAMPLE-NET', 'org': 'Example Hosting',
+        'country': 'DE', 'cidr': '192.0.2.0 - 192.0.2.255', 'asn': 'AS64500',
+        'registrar': None, 'expires': None, 'nameservers': []}
+    assert got['whois:198.51.100.7'] == {
+        'kind': 'address', 'netname': 'EXAMPLE-ARIN', 'org': 'Example Cloud',
+        'country': 'US', 'cidr': '198.51.100.0/24', 'asn': 'AS64501',
+        'registrar': None, 'expires': None, 'nameservers': []}
+    assert got['whois:example.it'] == {
+        'kind': 'domain', 'netname': None, 'org': 'Example Srl', 'country': None,
+        'cidr': None, 'asn': None, 'registrar': 'Example Registrar Spa',
+        'expires': '2027-03-01', 'nameservers': ['ns1.example.org', 'ns2.example.org']}
+    assert doc['facts']['whois:example.it']['src'] == {'lookup': 'whois'}
+    assert doc['lookups']['whois'] == {'status': 'ok', 'fetched': '2026-11-27T10:30:00Z',
+                                       'error': None, 'queries': 4}
+    again, target = _net_doc(('whois',), domains=['example.it'])
+    _whois(again, target, tmp_path, WhoisFake({}))
+    assert again['lookups']['whois']['status'] == 'cached'
+    assert _of(again, 'whois')['whois:example.it'] == got['whois:example.it']
+
+
+def test_whois_rate_limit_answer_is_an_error(tmp_path):
+    doc, target = _net_doc(('whois',))
+    fake = WhoisFake({'192.0.2.10': 'ratelimit', '2001:db8::10': 'ripe'})
+    _whois(doc, target, tmp_path, fake)
+    assert doc['lookups']['whois']['status'] == 'error'
+    assert doc['lookups']['whois']['error'] == 'no whois fields'
+    assert sorted(_of(doc, 'whois')) == ['whois:2001:db8::10']
+    cached = json.loads((tmp_path / 'lookups' / 'whois.json').read_text(encoding='utf-8'))
+    assert sorted(cached['answers']) == ['2001:db8::10']
+    again, target = _net_doc(('whois',))
+    fake = WhoisFake({})
+    _whois(again, target, tmp_path, fake)
+    assert fake.calls == [['whois', '192.0.2.10']]
+    assert again['lookups']['whois']['error'] == 'TimeoutExpired'
+
+
+GEO = {'country': {'iso_code': 'DE', 'names': {'en': 'Germany'}},
+       'subdivisions': [{'iso_code': 'BE', 'names': {'en': 'Berlin', 'de': 'Berlin'}}],
+       'city': {'names': {'en': 'Berlin'}}}
+
+
+def test_geoip_for_logins_and_listed_addresses(tmp_path):
+    db = tmp_path / 'geo.mmdb'
+    db.write_bytes(build_db([('192.0.2.0/24', GEO),
+                             ('198.51.100.0/24', {'country': {'iso_code': 'US'}}),
+                             ('203.0.113.0/24', {'country': {'iso_code': 'FR'}})]))
+    doc, target = _net_doc(('geoip',), geoip_db=db,
+                           logins=[('root', '198.51.100.20'), ('ops', 'jump.example.org'),
+                                   ('ops', '2001:db8::99')],
+                           resolved={'shop.example.org': (['203.0.113.5'], 'listed'),
+                                     'far.example.net': (['203.0.113.50'], None)})
+    _run(doc, target, tmp_path, lambda *a, **k: pytest.fail('network'))
+    assert _of(doc, 'geo') == {
+        'geo:192.0.2.10': {'country': 'DE', 'subdivision': 'Berlin', 'city': 'Berlin'},
+        'geo:198.51.100.20': {'country': 'US', 'subdivision': None, 'city': None},
+        'geo:203.0.113.5': {'country': 'FR', 'subdivision': None, 'city': None}}
+    assert doc['facts']['geo:192.0.2.10']['src'] == {'lookup': 'geoip'}
+    assert doc['lookups']['geoip'] == {'status': 'ok', 'fetched': None, 'error': None,
+                                       'queries': 0}
+
+
+def test_geoip_off_without_a_path(tmp_path):
+    doc, target = _net_doc(('crtsh', 'whois'), logins=[('root', '192.0.2.10')])
+    target['lookups'] = {'geoip_db': ''}
+    _run(doc, target, tmp_path, lambda *a, **k: pytest.fail('network'))
+    assert doc['lookups']['geoip']['status'] == 'off'
+    assert _of(doc, 'geo') == {}
+
+
+def test_geoip_unreadable_database_is_an_error(tmp_path):
+    db = tmp_path / 'geo.mmdb'
+    db.write_bytes(b'not a database')
+    doc, target = _net_doc(('geoip',), geoip_db=db)
+    _run(doc, target, tmp_path, None)
+    assert doc['lookups']['geoip']['status'] == 'error'
+    assert doc['lookups']['geoip']['error'] == 'MMDBError'

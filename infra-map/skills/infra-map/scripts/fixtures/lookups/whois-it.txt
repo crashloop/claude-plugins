@@ -1,0 +1,26 @@
+
+*********************************************************************
+* Please note that the following result could be a subgroup of      *
+* the data contained in the database.                               *
+*********************************************************************
+
+Domain:             example.it
+Status:             ok
+Signed:             no
+Created:            2010-03-01 10:00:00
+Last Update:        2026-03-02 00:50:00
+Expire Date:        2027-03-01
+
+Registrant
+  Organization:     Example Srl
+  Address:          Via Esempio 1
+                    Roma
+
+Registrar
+  Organization:     Example Registrar Spa
+  Name:             EXAMPLE-REG
+  Web:              https://registrar.example.org
+
+Nameservers
+  ns1.example.org
+  NS2.example.org

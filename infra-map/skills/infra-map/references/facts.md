@@ -366,7 +366,8 @@ One line per module: the probes it registers and the fields it fills.
 each registered lookup that `target.json` enables, in registration order. Raw answers are
 cached in `RUN_DIR/lookups/<name>.json` (`{fetched, answers}`, mode 0600, secret) and reused
 unless `refresh`; only what is missing from the cache is fetched. Each request has a 30 s
-timeout and two tries. Lookup facts have `src {host, target, lookup}`.
+timeout and two tries unless noted. Lookup facts have `src {host, target, lookup}`, or
+`src {lookup}` for facts without a scope (`ct_name`, `whois`, `geo`).
 
 - Entry: `status` `cached` (cache used, nothing fetched), `ok`, `error` (the first
   exception class, or fixed text), `off` (not enabled); `queries` = requests sent this run;
@@ -389,4 +390,28 @@ timeout and two tries. Lookup facts have `src {host, target, lookup}`.
   <product>` {product, version (as found), cycle, lts, eol, eol_from, eoas_from, eoes_from,
   latest, reason (`no cycle` when none matched, cycle and the rest null)}. A product whose
   request failed gets no fact.
-- Only package names, versions, ecosystems, vulnerability ids and product names are sent.
+- `crtsh` (`lookups.crtsh`): one request per `domains` entry,
+  `https://crt.sh/?q=%25.<domain>&output=json`, 60 s timeout, two tries 10 s apart. Names
+  of `name_value` lowercased, kept when equal to or under the domain, `*.` stripped.
+  `ct_name:<name>` {wildcard (a certificate names `*.<name>`), first_seen (earliest
+  `not_before`), last_seen (latest `not_after`), certificates (distinct entry ids), in_target
+  (listed under a host's `names`)}. These names are never contacted. A failed domain gets no
+  facts; the others do.
+- `whois` (`lookups.whois`): `whois <query>` for each address listed under hosts or
+  resolved for an allowed `hostname:` and each `domains` entry; 20 s timeout, 4 at once,
+  exit code ignored. Keys case-insensitive, `%`/`#` lines skipped; a key line with no value
+  takes the indented lines below it (`Sub: value` gives `value`). Per field the first key
+  the answer holds wins, then its first value: `netname` ← netname; `org` ← org-name,
+  OrgName, Organization, descr; `country` ← country; `cidr` ← CIDR, inetnum, NetRange (as
+  written); `asn` ← origin, OriginAS; `registrar` ← Registrar; `expires` ← Registry Expiry
+  Date, Expire Date, Expiration Date, paid-till; `nameservers` ← every Name Server,
+  Nameserver and Nameservers value, lowercased, deduplicated. `whois:<query>` {kind
+  ("address", "domain"), those fields}. An answer with none of the keys is the error `no
+  whois fields` (a rate limit) and is not cached, so it is asked again next run.
+- `geoip` (on when `lookups.geoip_db` is set): reads the MaxMind DB with `mmdb.Reader`, no
+  network, `queries` 0. Addresses: those whois takes plus every `login:` `source` that is an
+  IP address. `geo:<address>` {country (`country.iso_code`), subdivision
+  (`subdivisions[0].names.en`), city (`city.names.en`)}; an address the database does not
+  hold gets no fact. VPN client addresses are not located (`svc.openvpn` prints totals).
+- Only package names, versions, ecosystems, vulnerability ids, product names, the target's
+  domains and addresses are sent.

@@ -20,7 +20,9 @@ def test_minimal_target_is_valid():
     assert target.validate(minimal()) == []
 
 
-def test_full_target_is_valid():
+def test_full_target_is_valid(tmp_path):
+    db = tmp_path / 'g.mmdb'
+    db.write_bytes(b'')
     doc = minimal()
     doc['hosts'].append({'id': 'me', 'local': True, 'names': ['a.example.org'],
                          'addresses': ['192.0.2.7', '2001:db8::1']})
@@ -28,9 +30,19 @@ def test_full_target_is_valid():
     doc.update(domains=['example.org'], profile='deep', exclude=['/home/x'],
                heavy_blackout=['22:00-03:00'],
                outside={'resolver': '9.9.9.9', 'ports': [22, 443]},
-               lookups={'osv': True, 'geoip_db': '/srv/g.mmdb'},
+               lookups={'osv': True, 'geoip_db': str(db)},
                supplied=[{'id': 'dpa', 'file': 'dpa.pdf', 'note': 'n'}], packs=['p'])
     assert target.validate(doc) == []
+
+
+def test_geoip_db_must_be_an_absolute_path_to_a_regular_file(tmp_path):
+    db = tmp_path / 'g.mmdb'
+    db.write_bytes(b'')
+    for bad in ('', 'g.mmdb', str(tmp_path / 'missing.mmdb'), str(tmp_path), 7):
+        doc = minimal()
+        doc['lookups'] = {'geoip_db': bad}
+        errors = target.validate(doc)
+        assert errors == ['lookups.geoip_db: expected an absolute path to a regular file'], bad
 
 
 def test_host_needs_at_most_one_transport():

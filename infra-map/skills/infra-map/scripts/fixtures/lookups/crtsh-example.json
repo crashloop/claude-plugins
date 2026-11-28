@@ -1,0 +1,17 @@
+[
+ {"issuer_ca_id": 1, "issuer_name": "C=US, O=Example CA, CN=E1", "common_name": "example.org",
+  "name_value": "example.org\nwww.example.org", "id": 1001,
+  "entry_timestamp": "2025-01-01T00:00:01",
+  "not_before": "2025-01-01T00:00:00", "not_after": "2025-04-01T00:00:00", "serial_number": "01"},
+ {"issuer_ca_id": 1, "issuer_name": "C=US, O=Example CA, CN=E1", "common_name": "example.org",
+  "name_value": "example.org\nwww.example.org", "id": 1001,
+  "entry_timestamp": "2025-01-01T00:00:02",
+  "not_before": "2025-01-01T00:00:00", "not_after": "2025-04-01T00:00:00", "serial_number": "01"},
+ {"issuer_ca_id": 1, "issuer_name": "C=US, O=Example CA, CN=E1", "common_name": "*.example.org",
+  "name_value": "*.Example.org\nexample.org\nother.example.net", "id": 1002,
+  "entry_timestamp": "2026-01-01T00:00:01",
+  "not_before": "2026-01-01T00:00:00", "not_after": "2026-04-01T00:00:00", "serial_number": "02"},
+ {"issuer_ca_id": 1, "issuer_name": "C=US, O=Example CA, CN=E1", "common_name": "old.example.org",
+  "name_value": "OLD.example.org", "id": 1003, "entry_timestamp": "2020-01-01T00:00:01",
+  "not_before": "2020-01-01T00:00:00", "not_after": "2020-12-31T00:00:00", "serial_number": "03"}
+]
