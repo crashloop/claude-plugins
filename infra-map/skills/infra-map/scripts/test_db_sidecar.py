@@ -552,10 +552,13 @@ while True:
         print('ERROR 1193 (HY000): refused ' + stmt[:20], file=sys.stderr, flush=True)
 log(stdin)
 '''
-MYSQL_VERSION = 'SELECT VERSION(), @@server_uuid'
+MYSQL_VERSION = 'SELECT VERSION()'
+MYSQL_IDENTITY = "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid')"
+MYSQL_IDENTITY_ROW = 'server_uuid\t3e11fa47-71ca-11e1-9e33-c80aa9429562'
 PG_VERSION = 'SELECT version(), system_identifier FROM pg_control_system()'
-ANSWERS = {MYSQL_VERSION: '8.0.36\t3e11fa47-71ca-11e1-9e33-c80aa9429562',
+ANSWERS = {MYSQL_VERSION: '8.0.36', MYSQL_IDENTITY: MYSQL_IDENTITY_ROW,
            PG_VERSION: 'PostgreSQL 16.4\t7300000000000000001'}
+MYSQL_VERSION_ROWS = [ANSWERS[MYSQL_VERSION], MYSQL_IDENTITY_ROW]
 
 
 class FakeClients:
@@ -567,7 +570,8 @@ class FakeClients:
         self.log = self.bin / 'calls.jsonl'
         conf = self.bin / 'conf.json'
         conf.write_text(json.dumps({'accept': list(accept), 'hang': hang, 'refuse_ro': refuse_ro,
-                                    'answers': answers or ANSWERS}), encoding='utf-8')
+                                    'answers': {**ANSWERS, **(answers or {})}}),
+                        encoding='utf-8')
         text = FAKE_CLIENT.format(python=sys.executable, log=str(self.log), conf=str(conf))
         for name in ('mysql', 'psql'):
             (self.bin / name).write_text(text, encoding='utf-8')
@@ -644,11 +648,11 @@ def test_mysql_login_passes_the_secret_on_an_inherited_pipe(tmp_path):
                              "SELECT '## preamble';\n"
                              'SET SESSION max_execution_time=5000;\n'
                              'SET SESSION max_statement_time=5;\n'
-                             f"SELECT '## version';\n{MYSQL_VERSION};\n")
+                             f"SELECT '## version';\n{MYSQL_VERSION};\n{MYSQL_IDENTITY};\n")
     assert servers(out) == [[
         ('endpoint mysql 172.18.0.3:3306', []),
         ('login', ['app-env\t/srv/a/.env\t0\t172.18.0.3:3306']),
-        ('version', [ANSWERS[MYSQL_VERSION]]), ('scrubbed', ['0'])]]
+        ('version', MYSQL_VERSION_ROWS), ('scrubbed', ['0'])]]
     # The discovery parts come first, as discover prints them.
     assert out.startswith('## endpoints\nmysql\t172.18.0.3:3306\tapp-env\t172.18.0.3\n')
 
@@ -722,7 +726,8 @@ def test_echoed_secret_is_redacted(tmp_path):
     assert 'PLANTED' not in out and code == 0, err
     assert calls[0]['defaults'].splitlines()[1] == 'password="PLANTED\\tx1"'
     assert servers(out)[0][2:] == [
-        ('version', ['8.0.36 SECRET:redacted and again SECRET:redacted']), ('scrubbed', ['2'])]
+        ('version', ['8.0.36 SECRET:redacted and again SECRET:redacted', MYSQL_IDENTITY_ROW]),
+        ('scrubbed', ['2'])]
 
 
 def test_a_line_that_looks_like_a_part_is_escaped(tmp_path):
@@ -732,7 +737,8 @@ def test_a_line_that_looks_like_a_part_is_escaped(tmp_path):
     with fake_clients(tmp_path, accept=['PLANTED_p'], answers=answers) as fake:
         code, out, err = run_query(tmp_path, 'mysql', path=fake.bin)
     assert code == 0, err
-    assert servers(out)[0][2] == ('version', ['\\## endpoint mysql 1.2.3.4:1'])
+    assert servers(out)[0][2] == ('version', ['\\## endpoint mysql 1.2.3.4:1',
+                                              MYSQL_IDENTITY_ROW])
 
 
 def test_a_hanging_client_is_killed_after_10_s(tmp_path):
@@ -781,7 +787,7 @@ def test_socket_and_peer_need_root_and_join_one_server(tmp_path):
         ('endpoint mysql /run/mysqld/mysqld.sock', []),
         ('login', ['app-env\t/srv/a/.env\t0\t127.0.0.1:3306']),
         ('not tried', ['socket\t-\tneeds root']),
-        ('version', [ANSWERS[MYSQL_VERSION]]), ('scrubbed', ['0'])]]
+        ('version', MYSQL_VERSION_ROWS), ('scrubbed', ['0'])]]
     # Without the process evidence the two stay apart, and the socket has no credential.
     shutil.rmtree(tmp_path / 'proc' / '77')
     with fake_clients(tmp_path, accept=['PLANTED_p']) as fake:
@@ -820,16 +826,28 @@ def test_a_source_naming_an_unreached_host_is_never_sent(tmp_path):
 
 # Fake Redis and RabbitMQ servers, bound to loopback only.
 
+# The made-up `INFO all` and `CONFIG GET` answers of the fake Redis; no `tls-port` (Redis 5).
+REDIS_INFO = ('# Server\nredis_version:7.2.4\nredis_mode:standalone\nrun_id:' + 'b' * 40
+              + '\nuptime_in_seconds:86400\n\n# Clients\nconnected_clients:3\n\n# Memory\n'
+              'used_memory:1048576\nused_memory_peak:2097152\nmaxmemory:0\n'
+              'maxmemory_policy:noeviction\n\n# Persistence\nrdb_last_save_time:1764237600\n'
+              'rdb_last_bgsave_status:ok\naof_enabled:0\n\n# Replication\nrole:master\n\n'
+              '# Keyspace\ndb0:keys=12,expires=2,avg_ttl=0\n')
+REDIS_CONFIG = {'bind': '127.0.0.1 -::1', 'protected-mode': 'yes', 'maxmemory': '0',
+                'maxmemory-policy': 'noeviction', 'save': '3600 1 300 100', 'appendonly': 'no',
+                'port': '6379'}
+
 class FakeRedis(socketserver.ThreadingTCPServer):
     """Speaks just enough RESP: INFO, AUTH; records every command it receives."""
 
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, password=None, user=None, refuse=None):
+    def __init__(self, password=None, user=None, refuse=None, config=True):
         super().__init__(('127.0.0.1', 0), RedisHandler)
         self.password, self.user, self.commands, self.connections = password, user, [], 0
         self.refuse = refuse  # an error line every command gets, such as `-NOPERM`
+        self.config = config  # False: CONFIG is renamed away, as `rename-command` does
 
 
 class RedisHandler(socketserver.StreamRequestHandler):
@@ -858,6 +876,15 @@ class RedisHandler(socketserver.StreamRequestHandler):
                 body = (f'# Server\r\nredis_version:7.2.4\r\nrun_id:{"a" * 40}\r\n'
                         f'echo:{self.server.password}\r\n').encode()
                 self.wfile.write(b'$%d\r\n%s\r\n' % (len(body), body))
+            elif args == ['INFO', 'all']:
+                body = REDIS_INFO.replace('\n', '\r\n').encode()
+                self.wfile.write(b'$%d\r\n%s\r\n' % (len(body), body))
+            elif args[:2] == ['CONFIG', 'GET'] and len(args) == 3 and self.server.config:
+                pair = [args[2], REDIS_CONFIG[args[2]]] if args[2] in REDIS_CONFIG else []
+                self.wfile.write(b'*%d\r\n' % len(pair) + b''.join(
+                    b'$%d\r\n%s\r\n' % (len(v), v.encode()) for v in pair))
+            elif args == ['SLOWLOG', 'LEN']:
+                self.wfile.write(b':4\r\n')
             else:
                 self.wfile.write(b'-ERR unknown command\r\n')
 
@@ -867,9 +894,10 @@ class FakeRabbit(http.server.ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, user, password, status=200):
+    def __init__(self, user, password, status=200, routes=None):
         super().__init__(('127.0.0.1', 0), RabbitHandler)
         self.user, self.password, self.status, self.requests = user, password, status, []
+        self.routes = routes or {}  # path: (status, JSON value) once logged in
 
 
 class RabbitHandler(http.server.BaseHTTPRequestHandler):
@@ -883,6 +911,9 @@ class RabbitHandler(http.server.BaseHTTPRequestHandler):
         status = self.server.status if ok else 401
         body = json.dumps({'rabbitmq_version': '3.13.1', 'cluster_name': 'rabbit@example.org',
                            'echo': password, 'auth': auth[6:]}).encode()
+        if ok and self.path in self.server.routes:
+            status, value = self.server.routes[self.path]
+            body = json.dumps(value).encode()
         body = body if status == 200 else b'{}'
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
@@ -979,7 +1010,7 @@ def test_percent_encoded_secret_is_redacted(tmp_path):
     with fake_clients(tmp_path, accept=['PLANTED x/1'], answers=answers) as fake:
         code, out, err = run_query(tmp_path, 'mysql', path=fake.bin)
     assert code == 0 and 'PLANTED' not in out, err
-    assert servers(out)[0][2] == ('version', ['8.0.36 SECRET:redacted'])
+    assert servers(out)[0][2] == ('version', ['8.0.36 SECRET:redacted', MYSQL_IDENTITY_ROW])
 
 
 def test_refused_read_only_session_runs_nothing_more(tmp_path):
@@ -993,6 +1024,60 @@ def test_refused_read_only_session_runs_nothing_more(tmp_path):
     assert servers(out) == [[('endpoint mysql 127.0.0.1:3306', []),
                              ('login', ['app-env\t/srv/a/.env\t0\t127.0.0.1:3306']),
                              ('mysql not queried: read-only session refused', [])]]
+
+
+# MySQL and MariaDB inventory (#31).
+
+MYSQL_NAMES = ('sizes', 'engines', 'largest', 'no_pk', 'myisam', 'status', 'variables',
+               'digests', 'accounts', 'replica')
+
+
+def sent_statements(stdin):
+    """The statements of a client's stdin after the version, markers as `## name`."""
+    lines = [line.rstrip(';') for line in stdin.splitlines()]
+    lines = lines[lines.index("SELECT '## version'") + 3:]
+    return [re.sub(r"^SELECT '(## [a-z_]+)'$", r'\1', line) for line in lines]
+
+
+@pytest.mark.parametrize('version, replica, accounts', [
+    ('8.0.36-0ubuntu0.22.04.1', 'SHOW REPLICA STATUS', 'account_locked'),
+    ('8.0.21', 'SHOW SLAVE STATUS', 'account_locked'),
+    ('5.7.5-log', 'SHOW SLAVE STATUS', 'CONCAT(Password'),
+    ('10.5.1-MariaDB', 'SHOW REPLICA STATUS', 'CONCAT(Password'),
+    ('10.4.32-MariaDB-1:10.4.32+maria~deb10', 'SHOW SLAVE STATUS', 'CONCAT(Password'),
+    ('unreadable', 'SHOW SLAVE STATUS', 'CONCAT(Password')])
+def test_mysql_inventory_picks_statements_by_the_version_read(tmp_path, version, replica,
+                                                             accounts):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/a/.env', 'DB_HOST=127.0.0.1\nDB_PASSWORD=PLANTED_m\n')
+    answers = {MYSQL_VERSION: version, replica: '\t192.0.2.9\t-\t3306'}
+    with fake_clients(tmp_path, accept=['PLANTED_m'], answers=answers) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', *MYSQL_NAMES, path=fake.bin)
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    sent = sent_statements(calls[0]['stdin'])
+    assert [s for s in sent if s.startswith('## ')] == [f'## {n}' for n in MYSQL_NAMES]
+    # One statement per picked name, the one the version calls for.
+    picked = sent[sent.index('## accounts') + 1:]
+    assert len(picked) == 3 and accounts in picked[0] and picked[2] == replica
+    listed = probecmds.read_statements(HERE / 'probes' / 'mysql-statements.txt')
+    assert [s for s in sent if not s.startswith('## ')] and \
+        not [s for s in sent if not s.startswith('## ') and s not in listed]
+    got = dict(servers(out)[0][2:])
+    assert list(got) == ['version', *MYSQL_NAMES, 'scrubbed']
+    assert got['version'] == [version, MYSQL_IDENTITY_ROW]
+    assert got['replica'] == ['\t192.0.2.9\t-\t3306']
+
+
+def test_mysql_picked_stage_is_not_sent_when_the_login_fails(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/a/.env', 'DB_HOST=127.0.0.1\nDB_PASSWORD=PLANTED_m\n')
+    with fake_clients(tmp_path, accept=['other']) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', *MYSQL_NAMES, path=fake.bin)
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert [c['stdin'] for c in calls] == ['']
+    assert servers(out)[0][-1] == ('mysql not queried: login failed', [])
 
 
 def test_peer_switch_sets_gid_then_groups_then_uid():
@@ -1047,6 +1132,101 @@ def test_rabbitmq_404_means_no_management_api(tmp_path):
     assert code == 0, err
     assert servers(out)[0][1:] == [('login', ['-\t-\t0\t-']),
                                    ('rabbitmq not queried: management API absent', [])]
+
+
+# RabbitMQ inventory (#34): the management API paths after the login.
+RABBIT_NAMES = ('vhosts', 'users', 'queues', 'nodes', 'connections')
+RABBIT_PATHS = {
+    'vhosts': '/api/vhosts',
+    'users': '/api/users?columns=name,tags',
+    'queues': '/api/queues?columns=name,vhost,messages,consumers,durable,state,memory'
+              '&sort=messages&sort_reverse=true&page=1&page_size=500',
+    'nodes': '/api/nodes',
+    'connections': '/api/connections?columns=name&page=1&page_size=1',
+}
+RABBIT_USERS = [{'name': 'guest', 'tags': ['administrator'], 'password_hash': 'PLANTED_h1',
+                 'hashing_algorithm': 'rabbit_password_hashing_sha256'},
+                {'name': 'shop', 'tags': [], 'password_hash': 'PLANTED_h2', 'limits': {}}]
+
+
+def rabbit_run(tmp_path, routes, *, tcp=None):
+    """A loopback management API with `routes`, queried for every inventory name by guest."""
+    fake = FakeRabbit('guest', 'guest', routes=routes)
+    with serving(fake) as port:
+        fake_proc(tmp_path, tcp=tcp or [('0.0.0.0', port, '0A')], **NET)
+        put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', f'management.tcp.port = {port}\n')
+        code, out, err = run_query(tmp_path, 'rabbitmq', *RABBIT_NAMES)
+    assert code == 0, err
+    return fake, out, port
+
+
+def test_rabbitmq_reads_each_path_once_and_users_without_hashes(tmp_path):
+    routes = {RABBIT_PATHS['vhosts']: (200, [{'name': '/'}, {'name': 'shop'}]),
+              RABBIT_PATHS['users']: (200, RABBIT_USERS),
+              RABBIT_PATHS['queues']: (200, {'items': [], 'total_count': 0}),
+              RABBIT_PATHS['nodes']: (200, [{'name': 'rabbit@mq', 'mem_alarm': False}]),
+              RABBIT_PATHS['connections']: (200, {'items': [], 'total_count': 7})}
+    fake, out, port = rabbit_run(tmp_path, routes)
+    assert 'PLANTED' not in out and 'password_hash' not in out
+    assert [r[0] for r in fake.requests] == ['/api/overview'] + [
+        RABBIT_PATHS[n] for n in RABBIT_NAMES]
+    got = dict(servers(out)[0])
+    assert got['login'] == [f'guest\t-\t0\t127.0.0.1:{port}']
+    assert json.loads(got['users'][0]) == [{'name': 'guest', 'tags': ['administrator']},
+                                           {'name': 'shop', 'tags': []}]
+    assert json.loads(got['connections'][0]) == {'items': [], 'total_count': 7}
+    assert json.loads(got['vhosts'][0]) == [{'name': '/'}, {'name': 'shop'}]
+    assert json.loads(got['version'][0])['rabbitmq_version'] == '3.13.1'
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_rabbitmq_users_refused_is_users_not_read(tmp_path, status):
+    fake, out, port = rabbit_run(tmp_path, {RABBIT_PATHS['users']: (status, {})})
+    titles = [t for t, _ in servers(out)[0]]
+    assert f'users not read: http {status}' in titles and 'users' not in titles
+    assert 'queues' in titles and 'connections' in titles
+    # A refused path after the login is no failed login.
+    assert dict(servers(out)[0])['login'] == [f'guest\t-\t0\t127.0.0.1:{port}']
+
+
+def test_rabbitmq_users_reply_that_is_not_json_is_not_printed(tmp_path):
+    fake, out, _ = rabbit_run(tmp_path, {RABBIT_PATHS['users']: (200, 'PLANTED_x')})
+    assert 'PLANTED' not in out
+    assert 'users not read: bad reply' in [t for t, _ in servers(out)[0]]
+
+
+def test_rabbitmq_refused_connection_means_no_management_api(tmp_path):
+    with serving(FakeRabbit('guest', 'guest')) as port:
+        pass
+    fake_proc(tmp_path, tcp=[('0.0.0.0', port, '0A')], **NET)
+    put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', f'management.tcp.port = {port}\n')
+    code, out, err = run_query(tmp_path, 'rabbitmq')
+    assert code == 0, err
+    assert servers(out)[0][1:] == [('login', ['-\t-\t0\t-']),
+                                   ('rabbitmq not queried: management API absent', [])]
+
+
+@pytest.mark.parametrize('conf,port', [('', 15671), ('management.ssl.port = 15699\n', 15699)])
+def test_rabbitmq_tls_only_management_port(tmp_path, conf, port):
+    fake_proc(tmp_path, tcp=[('0.0.0.0', 5671, '0A'), ('0.0.0.0', port, '0A')], **NET)
+    put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', conf)
+    code, out, err = run_query(tmp_path, 'rabbitmq', *RABBIT_NAMES)
+    assert code == 0, err
+    assert out.endswith('## notes\n## rabbitmq not queried: management API on TLS only\n')
+
+
+def test_rabbitmq_amqp_without_management_port(tmp_path):
+    fake_proc(tmp_path, tcp=[('127.0.0.1', 5672, '0A')], **NET)
+    code, out, err = run_query(tmp_path, 'rabbitmq')
+    assert code == 0, err
+    assert out.endswith('## notes\n## rabbitmq not queried: management API absent\n')
+
+
+def test_no_rabbitmq_prints_only_discovery(tmp_path):
+    fake_proc(tmp_path, tcp=[('0.0.0.0', 5432, '0A'), ('0.0.0.0', 5673, '01')], **NET)
+    code, out, err = run_query(tmp_path, 'rabbitmq')
+    assert code == 0, err
+    assert out == '## endpoints\n## sources\n## notes\n'
 
 
 def test_refused_connection(tmp_path):
@@ -1343,3 +1523,67 @@ def test_each_config_shape_names_its_database(tmp_path, rel, text, db):
     no_secret('PLANTED', code, out, err, got)
     assert db not in out
     assert [c['env']['PGDATABASE'] for c in got] == ['postgres', db]
+
+
+# Redis inventory (#33): INFO all, CONFIG GET of named keys, SLOWLOG LEN.
+
+REDIS_KEYS = ('bind', 'protected-mode', 'maxmemory', 'maxmemory-policy', 'save', 'appendonly',
+              'port', 'tls-port')
+REDIS_SH = HERE / 'probes' / 'svc' / 'redis.sh'
+
+
+def redis_env(root, port, password='PLANTED_inv'):
+    fake_proc(root, **NET)
+    put(root, '/srv/a/.env', f'REDIS_HOST=127.0.0.1\nREDIS_PORT={port}\n'
+        f'REDIS_PASSWORD={password}\n')
+
+
+def test_redis_inventory_sends_only_the_listed_commands(tmp_path):
+    fake = FakeRedis(password='PLANTED_inv')
+    with serving(fake) as port:
+        redis_env(tmp_path, port)
+        code, out, err = run_query(tmp_path, 'redis', 'info', 'config', 'slowlog')
+    assert code == 0 and 'PLANTED' not in out and 'PLANTED' not in err, err
+    assert fake.connections == 1
+    assert fake.commands == [['INFO', 'server'], ['AUTH', 'PLANTED_inv'], ['INFO', 'server'],
+                             ['INFO', 'all'], *(['CONFIG', 'GET', k] for k in REDIS_KEYS),
+                             ['SLOWLOG', 'LEN']]
+    got = dict(servers(out)[0])
+    assert 'db0:keys=12,expires=2,avg_ttl=0' in got['info']
+    assert got['config'] == ['bind', '127.0.0.1 -::1', 'protected-mode', 'yes', 'maxmemory', '0',
+                             'maxmemory-policy', 'noeviction', 'save', '3600 1 300 100',
+                             'appendonly', 'no', 'port', '6379']
+    assert got['slowlog'] == ['4']
+
+
+def test_redis_config_unavailable_keeps_the_rest(tmp_path):
+    fake = FakeRedis(password='PLANTED_inv', config=False)
+    with serving(fake) as port:
+        redis_env(tmp_path, port)
+        code, out, err = run_query(tmp_path, 'redis', 'info', 'config', 'slowlog')
+    assert code == 0 and 'PLANTED' not in out, err
+    assert [c for c in fake.commands if c[0] == 'CONFIG'] == [['CONFIG', 'GET', 'bind']]
+    titles = [title for title, _ in servers(out)[0]]
+    assert titles[2:] == ['version', 'info', 'config not read: CONFIG unavailable', 'slowlog',
+                          'scrubbed']
+    assert 'unknown command' not in out
+
+
+def test_redis_probe_body_feeds_the_parser(tmp_path):
+    from conftest import parse_sections, section
+    fake = FakeRedis(password='PLANTED_inv')
+    with serving(fake) as port:
+        redis_env(tmp_path, port)
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LC_ALL': 'C',
+               'IM_DB_ROOT': str(tmp_path), 'IM_SIDECAR': str(DB_PL), 'IM_EXCLUDE': EXCLUDE}
+        proc = subprocess.run(['sh', str(REDIS_SH)], capture_output=True, timeout=60,
+                              check=False, env=env)
+    assert proc.returncode == 0 and b'PLANTED' not in proc.stdout, proc.stderr
+    assert not [c for c in fake.commands if 'requirepass' in c or c[0] in ('KEYS', 'SCAN', 'GET')]
+    data = parse_sections([section('svc.redis', proc.stdout)]).get('redis:web')['data']
+    assert (data['version'], data['identity'], data['run_id']) == ('7.2.4', 'b' * 40, 'b' * 40)
+    assert data['endpoint'] == f'127.0.0.1:{port}'
+    assert data['credential'] == {'kind': 'app-env', 'file': '/srv/a/.env'}
+    assert (data['failed_logins'], data['requirepass_set']) == (1, True)
+    assert data['keyspace'] == {'db0': {'keys': 12, 'expires': 2}}
+    assert data['config']['tls-port'] is None and data['slowlog_len'] == 4

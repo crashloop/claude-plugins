@@ -1,7 +1,9 @@
-"""Parsers of the service probes: nginx, web logs, TLS files, PHP, MySQL, RabbitMQ,
-OpenVPN and the rsync daemon (`svc.supervisor` belongs to the job parsers).
+"""Parsers of the service probes: nginx, web logs, TLS files, PHP, MySQL, PostgreSQL,
+Redis, RabbitMQ, OpenVPN and the rsync daemon (`svc.supervisor` belongs to the job
+parsers).
 """
 import hashlib
+import json
 import posixpath
 import re
 import shlex
@@ -24,6 +26,13 @@ VPN_HOOKS = ('up', 'down', 'client-connect', 'client-disconnect', 'learn-address
 VPN_FLAGS = ('client-to-client', 'duplicate-cn')
 MYSQL_COLUMNS = {'version': 2, 'size per schema': 2, 'tables by engine': 3,
                  'largest tables': 6, 'remote accounts': 2, 'counters': 2, 'settings': 2}
+# The db.pl sidecar's mysql parts (#31) and their columns; `replica` has 33 or more.
+MYSQL_SIDECAR = {'sizes': 2, 'engines': 3, 'largest': 10, 'no_pk': 3, 'myisam': 2,
+                 'status': 2, 'variables': 2, 'digests': 5, 'accounts': 9}
+MYSQL_LOCAL_HOSTS = ('localhost', '127.0.0.1', '::1')
+MYSQL_ESCAPE = re.compile(r'\\([\\tn0])')
+MYSQL_NEW = ('tables_no_pk', 'myisam', 'accounts', 'replica', 'digests', 'endpoint',
+             'identity', 'credential', 'failed_logins', 'not_queried')
 FPM_INI = ((re.compile(r'^(/etc/php/[^/]+/fpm)/pool\.d/'), r'\1/php.ini'),
            (re.compile(r'^/usr/local/etc/php-fpm\.d/'), '/usr/local/etc/php/php.ini'),
            (re.compile(r'^/etc/php-fpm\.d/'), '/etc/php.ini'))
@@ -400,6 +409,78 @@ def php(section, ctx):
     ctx.add('php', (), data)
 
 
+# The db.pl sidecar's query output, shared by the MySQL, PostgreSQL, Redis and RabbitMQ
+# parsers: discovery parts, then one `## endpoint ENGINE ADDRESS` block per server.
+
+DB_LOCAL = re.compile(r'^(/|127\.[0-9.]+:\d+$|\[::1\]:\d+$)')
+
+
+def _db_field(text):
+    """A field as the sidecar printed it: `-` is none, `\\xNN` an escaped character."""
+    if text == '-':
+        return None
+    return re.sub(r'\\x([0-9a-f]{2})', lambda m: chr(int(m[1], 16)), text)
+
+
+def _db_output(section, engine):
+    """The sidecar output of one engine probe.
+
+    Returns:
+        (names, lead, blocks): the host a config wrote for each endpoint address
+        {address: name}, the parts before the first server, and the servers in order
+        [(address, [Part])].
+    """
+    names, lead, blocks = {}, [], []
+    head = f'endpoint {engine} '
+    for part in parts(section.text):
+        if part.title.startswith(head):
+            blocks.append((part.title[len(head):], []))
+        elif blocks:
+            blocks[-1][1].append(part)
+        else:
+            lead.append(part)
+            if part.title == 'endpoints':
+                for line in part.lines:
+                    fields = line.split('\t')
+                    if len(fields) == 4 and fields[3] != '-':
+                        names.setdefault(fields[1], _db_field(fields[3]))
+    return names, lead, blocks
+
+
+def _db_login(part, engine):
+    """The `## login` row (kind, file, failed logins, address) as (credential, failed)."""
+    rows = [ln.split('\t') for ln in part.lines if ln.strip()]
+    if len(rows) != 1 or len(rows[0]) != 4 or not rows[0][2].isdigit():
+        raise ParseError(part.line + 1, f'{engine}: unexpected login row')
+    kind, file, failed, _ = rows[0]
+    credential = None if kind == '-' else {'kind': kind, 'file': _db_field(file)}
+    return credential, int(failed)
+
+
+def _db_remote_key(address, name):
+    """The `db_remote` key of a server: the host a config wrote for it (stable when a
+    container restarts on a new address), else the address's host, plus `:<port>`; a
+    socket path as it is.
+    """
+    if address.startswith('/'):
+        return address
+    host, _, port = address.rpartition(':')
+    host = name or host.strip('[]')
+    return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+
+
+def _db_add_remote(ctx, engine, seen, address, name, data):
+    """Adds `db_remote:S/<engine>/<key>`; a second address under one key is a note only
+    (one written name resolved to two addresses: one server).
+    """
+    key = _db_remote_key(address, name)
+    if key in seen:
+        ctx.note(f'{engine}: one server name at two addresses')
+        return
+    seen.add(key)
+    ctx.add('db_remote', (engine, key), data)
+
+
 # MySQL
 
 
@@ -412,15 +493,19 @@ def _int(text, number, null=None):
         raise ParseError(number, 'mysql: not a number') from None
 
 
-def _mysql_rows(part, ctx):
-    """Tab-separated rows of a part with their line numbers; a failed query is a note."""
+def _mysql_rows(part, ctx, columns=None):
+    """Tab-separated rows of a part with their line numbers; a failed query is a note.
+
+    `columns` is the exact count (default: MYSQL_COLUMNS of the title), or minus a minimum.
+    """
+    want = columns or MYSQL_COLUMNS[part.title]
     rows = []
     for number, line in _numbered(part):
         if line.startswith('ERROR '):
             ctx.note(f'mysql: {part.title} query failed')
             return []
         fields = line.split('\t')
-        if len(fields) != MYSQL_COLUMNS[part.title]:
+        if len(fields) != want and not (want < 0 and len(fields) >= -want):
             raise ParseError(number, 'mysql: unexpected row')
         rows.append((number, fields))
     return rows
@@ -449,22 +534,149 @@ def _mysql_part(data, part, ctx):
         data['settings'] = {f[0]: f[1] for _, f in rows}
 
 
+def _mysql_text(text):
+    """A `mysql -B` field: escapes undone, `NULL` as None."""
+    if text == 'NULL':
+        return None
+    return MYSQL_ESCAPE.sub(lambda m: {'t': '\t', 'n': '\n', '0': '\0'}.get(m[1], m[1]), text)
+
+
+def _mysql_flag(text, yes):
+    return None if text == 'NULL' else text == yes
+
+
+def _mysql_time(text):
+    return None if text == 'NULL' else text.replace(' ', 'T', 1)
+
+
+def _mysql_ms(text, number):
+    value = _int(text, number)
+    return None if value is None else round(value / 1e9, 3)  # picoseconds
+
+
+def _mysql_server(address):
+    """The data of one sidecar server, every field null until a part fills it."""
+    data = dict.fromkeys(('version', 'schemas', 'total_bytes', 'engines', 'largest',
+                          'remote_accounts', 'counters', 'settings') + MYSQL_NEW)
+    data.update(endpoint=address, credentials_needed=False)
+    return data
+
+
+def _mysql_sidecar_part(data, part, ctx):
+    """Fills `data` from one named sidecar part."""
+    title = part.title
+    if title == 'version':
+        lines = [ln for ln in part.lines if ln and not ln.startswith('ERROR ')]
+        data['version'] = lines[0] if lines else None
+        ident = [ln.split('\t', 1)[1] for ln in lines[1:] if '\t' in ln]
+        data['identity'] = ident[0] if ident else None
+        return
+    if title == 'replica':
+        if any(ln.startswith('ERROR ') for ln in part.lines):
+            ctx.note('mysql: replica not read')
+            return
+        data['replica'] = [{'source_host': f[1], 'source_port': _int(f[3], n),
+                            'io_running': f[10], 'sql_running': f[11],
+                            'last_errno': _int(f[18], n), 'seconds_behind': _int(f[32], n)}
+                           for n, f in _mysql_rows(part, ctx, -33)]
+        return
+    rows = _mysql_rows(part, ctx, MYSQL_SIDECAR[title])
+    t = _mysql_text
+    if title == 'sizes':
+        data['schemas'] = {t(f[0]): _int(f[1], n, 0) for n, f in rows}
+        data['total_bytes'] = sum(data['schemas'].values())
+    elif title == 'engines':
+        data['engines'] = {}
+        for n, (_, engine, count) in rows:
+            if engine != 'NULL':
+                data['engines'][engine] = data['engines'].get(engine, 0) + _int(count, n, 0)
+    elif title == 'largest':
+        data['largest'] = [
+            {'schema': t(f[0]), 'table': t(f[1]), 'engine': t(f[2]), 'rows': _int(f[3], n),
+             'data_bytes': _int(f[4], n, 0), 'index_bytes': _int(f[5], n, 0),
+             'free_bytes': _int(f[6], n, 0), 'collation': t(f[7]),
+             'created': _mysql_time(f[8]), 'updated': _mysql_time(f[9])} for n, f in rows]
+    elif title == 'no_pk':
+        data['tables_no_pk'] = [{'schema': t(f[0]), 'table': t(f[1]), 'engine': t(f[2])}
+                                for _, f in rows]
+    elif title == 'myisam':
+        data['myisam'] = [{'schema': t(f[0]), 'table': t(f[1])} for _, f in rows]
+    elif title == 'status':
+        data['counters'] = {f[0]: _int(f[1], n) for n, f in rows}
+    elif title == 'variables':
+        data['settings'] = {f[0]: t(f[1]) for _, f in rows}
+    elif title == 'digests':
+        data['digests'] = [{'schema': t(f[0]), 'text': t(f[1]), 'calls': _int(f[2], n),
+                            'total_ms': _mysql_ms(f[3], n), 'mean_ms': _mysql_ms(f[4], n)}
+                           for n, f in rows]
+    else:
+        data['accounts'] = [
+            {'user': t(f[0]), 'host': t(f[1]), 'plugin': t(f[2]),
+             'locked': _mysql_flag(f[3], 'Y'), 'password_expired': _mysql_flag(f[4], 'Y'),
+             'empty_password': _mysql_flag(f[5], '1'), 'super': f[6] == 'Y',
+             'grant': f[7] == 'Y', 'file': f[8] == 'Y'} for _, f in rows]
+        data['remote_accounts'] = [{'user': a['user'], 'host': a['host']}
+                                   for a in data['accounts']
+                                   if a['host'] not in MYSQL_LOCAL_HOSTS]
+
+
+def _mysql_servers(section, ctx):
+    """The servers of the sidecar's output, in order: [(data, written host or None)]."""
+    names, _, blocks = _db_output(section, 'mysql')
+    servers = []
+    for address, block in blocks:
+        server = _mysql_server(address)
+        servers.append((server, names.get(address)))
+        for part in block:
+            title = part.title
+            if title == 'login':
+                server['credential'], server['failed_logins'] = _db_login(part, 'mysql')
+            elif title.startswith('mysql not queried: '):
+                reason = title[len('mysql not queried: '):]
+                server['not_queried'] = reason
+                server['credentials_needed'] = reason in ('login failed', 'no credential')
+            elif title == 'rest not read: timeout':
+                ctx.note('mysql: rest not read: timeout')
+            elif title == 'version' or title in MYSQL_SIDECAR or title == 'replica':
+                _mysql_sidecar_part(server, part, ctx)
+    return servers
+
+
 @parser('svc.mysql')
 def mysql(section, ctx):
-    """`mysql:S`; with `## mysql credentials needed` every queried field is null."""
+    """`mysql:S` for the server the target hosts, `db_remote:S/mysql/<address>` for others.
+
+    Without perl the probe's passwordless queries fill `mysql:S`; with
+    `## mysql credentials needed` every queried field is null.
+    """
     data = {'version': None, 'schemas': {}, 'total_bytes': None, 'engines': {},
             'largest': [], 'remote_accounts': [], 'counters': {}, 'settings': {},
             'credentials_needed': False, 'credential_files': {}}
-    for part in parts(section.text):
+    data.update(dict.fromkeys(MYSQL_NEW))
+    found = parts(section.text)
+    sidecar = any(p.title.startswith('endpoint mysql ') for p in found)
+    for part in found:
         if part.title == 'credential files':
             for line in part.lines:
                 path, _, state = line.rpartition(' ')
                 data['credential_files'][path] = state
+        elif part.title == 'mysql not queried: no perl':
+            ctx.note('mysql: no perl, passwordless queries')
+        elif sidecar:
+            continue
         elif part.title == 'mysql credentials needed':
             data['credentials_needed'] = True
         elif part.title in MYSQL_COLUMNS:
             _mysql_part(data, part, ctx)
-    if data['credentials_needed']:
+    if sidecar:
+        local, seen = None, set()
+        for server, name in _mysql_servers(section, ctx):
+            if local is None and DB_LOCAL.match(server['endpoint']):
+                local = server
+            else:
+                _db_add_remote(ctx, 'mysql', seen, server['endpoint'], name, server)
+        data.update(local or _mysql_server(None))
+    elif data['credentials_needed']:
         for name in ('schemas', 'engines', 'largest', 'remote_accounts', 'counters',
                      'settings'):
             data[name] = None
@@ -476,23 +688,105 @@ def mysql(section, ctx):
 # RabbitMQ
 
 
+RABBIT_QUEUE = ('name', 'vhost', 'messages', 'consumers', 'durable', 'state', 'memory')
+RABBIT_NODE = ('name', 'running', 'mem_used', 'mem_limit', 'mem_alarm', 'fd_used', 'fd_total',
+               'disk_free', 'disk_free_limit', 'disk_free_alarm', 'uptime')
+RABBIT_PARTS = ('version', 'vhosts', 'users', 'queues', 'nodes', 'connections')
+
+
+def _rabbit_server(endpoint):
+    """A server's data before its parts are read: every queried field null."""
+    return {'queried': False, 'reason': None, 'version': None, 'vhosts': None, 'users': None,
+            'user_list': None, 'queues': None, 'queues_total': None, 'nodes': None,
+            'connections': None, 'endpoint': endpoint, 'identity': None, 'credential': None,
+            'failed_logins': None}
+
+
+def _rabbit_page(value):
+    """`(items, total)` of a paged reply (`items`, `total_count`) or of a plain list."""
+    if isinstance(value, list):
+        return value, len(value)
+    if isinstance(value, dict) and isinstance(value.get('items'), list):
+        total = value.get('total_count')
+        return value['items'], total if isinstance(total, int) else len(value['items'])
+    raise ValueError('not a list')
+
+
+def _rabbit_rows(items, keys):
+    if not all(isinstance(item, dict) for item in items):
+        raise ValueError('not a list of objects')
+    return [{key: item.get(key) for key in keys} for item in items]
+
+
+def _rabbit_tags(tags):
+    """Tags as a list: the API gives a list (3.9 on) or one comma-separated string."""
+    if isinstance(tags, list):
+        return [str(t) for t in tags]
+    return [t.strip() for t in str(tags or '').split(',') if t.strip()]
+
+
+def _rabbit_part(data, name, value):
+    """Fills the fields of one API reply; ValueError when its shape is not the API's."""
+    if name == 'version':
+        if not isinstance(value, dict):
+            raise ValueError('not an object')
+        data['version'] = value.get('rabbitmq_version')
+        data['identity'] = {'cluster_name': value.get('cluster_name'),
+                            'node': value.get('node')}
+    elif name == 'vhosts':
+        data['vhosts'] = [row['name'] for row in _rabbit_rows(_rabbit_page(value)[0], ('name',))]
+    elif name == 'users':
+        rows = _rabbit_rows(_rabbit_page(value)[0], ('name', 'tags'))
+        data['user_list'] = [{'name': r['name'], 'tags': _rabbit_tags(r['tags'])} for r in rows]
+        data['users'] = len(rows)
+    elif name == 'queues':
+        items, data['queues_total'] = _rabbit_page(value)
+        data['queues'] = _rabbit_rows(items, RABBIT_QUEUE)
+    elif name == 'nodes':
+        data['nodes'] = _rabbit_rows(_rabbit_page(value)[0], RABBIT_NODE)
+    else:
+        data['connections'] = _rabbit_page(value)[1]
+
+
 @parser('svc.rabbitmq')
 def rabbitmq(section, ctx):
-    """`rabbitmq:S`; `queried` false when the probe did not run rabbitmqctl."""
-    data = {'queried': True, 'version': None, 'vhosts': [], 'users': None}
-    for part in parts(section.text):
-        lines = [ln.strip() for ln in part.lines if ln.strip()]
-        if not _read(part):
-            data['queried'] = False
-        elif part.title == 'version':
-            m = re.match(r'^\d+(\.\d+)+\S*$', lines[0]) if lines else None
-            data['version'] = m[0] if m else None
-        elif part.title == 'virtual hosts':
-            data['vhosts'] = lines[1:] if lines[:1] == ['name'] else lines
-        elif part.title == 'users':
-            m = re.match(r'^count (\d+)$', lines[0]) if lines else None
-            data['users'] = int(m[1]) if m else None
-    ctx.add('rabbitmq', (), data)
+    """`rabbitmq:S` for the local server and `db_remote:S/rabbitmq/<name>:<port>` for others.
+
+    Reads the db.pl sidecar output. No fact when no endpoint and no `not queried` header.
+    """
+    names, lead, blocks = _db_output(section, 'rabbitmq')
+    head = 'rabbitmq not queried: '
+    top = next((p.title[len(head):] for p in reversed(lead) if p.title.startswith(head)), None)
+    servers = []
+    for address, block in blocks:
+        cur = _rabbit_server(address)
+        servers.append(cur)
+        for part in block:
+            title = part.title
+            if title.startswith(head):
+                cur['reason'] = title[len(head):]
+            elif title == 'login':
+                cur['credential'], cur['failed_logins'] = _db_login(part, 'rabbitmq')
+            elif title in RABBIT_PARTS:
+                cur['queried'] = True
+                try:
+                    _rabbit_part(cur, title, json.loads('\n'.join(part.lines)))
+                except ValueError:
+                    ctx.note(f'rabbitmq: {title} reply unreadable')
+    if not servers and top is not None:
+        data = _rabbit_server(None)
+        data['reason'] = top
+        ctx.add('rabbitmq', (), data)
+    local, seen = False, set()
+    for data in servers:
+        if DB_LOCAL.match(data['endpoint']) and not local:
+            local = True
+            ctx.add('rabbitmq', (), data)
+        elif DB_LOCAL.match(data['endpoint']):
+            ctx.note('rabbitmq: a second local server left out')
+        else:
+            _db_add_remote(ctx, 'rabbitmq', seen, data['endpoint'],
+                           names.get(data['endpoint']), data)
 
 
 # OpenVPN
@@ -633,7 +927,110 @@ def rsyncd(section, ctx):
     ctx.add('rsyncd', (), data)
 
 
-# PostgreSQL (the db.pl sidecar's query output)
+# Redis, through the db.pl sidecar
+
+
+REDIS_CONFIG = ('bind', 'protected-mode', 'maxmemory', 'maxmemory-policy', 'save',
+                'appendonly', 'port', 'tls-port')
+REDIS_STATS = ('blocked_clients', 'connected_slaves', 'evicted_keys', 'expired_keys',
+               'keyspace_hits', 'keyspace_misses', 'rejected_connections',
+               'total_connections_received')
+REDIS_DB = re.compile(r'^(db\d+):keys=(\d+),expires=(\d+)(,|$)')
+def _redis_int(value):
+    return int(value) if value is not None and re.fullmatch(r'-?\d+', value) else None
+
+
+def _redis_inventory(data, info, read_info, clock):
+    """Fills the INFO fields of a logged-in server; those of an unread INFO stay null."""
+    config = data['config'] or {}
+    epoch = _redis_int(info.get('rdb_last_save_time'))
+    aof = _redis_int(info.get('aof_enabled'))
+    data.update({
+        'version': info.get('redis_version'), 'run_id': info.get('run_id'),
+        'identity': info.get('run_id'), 'mode': info.get('redis_mode'),
+        'role': info.get('role'), 'uptime_s': _redis_int(info.get('uptime_in_seconds')),
+        'config_file': info.get('config_file') or None,
+        'connected_clients': _redis_int(info.get('connected_clients')),
+        'used_memory': _redis_int(info.get('used_memory')),
+        'used_memory_peak': _redis_int(info.get('used_memory_peak')),
+        'maxmemory': _redis_int(info.get('maxmemory')),
+        'maxmemory_policy': info.get('maxmemory_policy'),
+        'persistence': {
+            'save': config.get('save'), 'appendonly': config.get('appendonly'),
+            'aof_enabled': None if aof is None else aof == 1,
+            'rdb_last_save': _local_iso(epoch, clock) if epoch else None,
+            'rdb_last_bgsave_status': info.get('rdb_last_bgsave_status'),
+            'rdb_changes_since_last_save': _redis_int(info.get('rdb_changes_since_last_save')),
+            'aof_last_write_status': info.get('aof_last_write_status')}})
+    if read_info:
+        data['keyspace'] = {}
+        for key, value in info.items():
+            m = REDIS_DB.match(f'{key}:{value}')
+            if m:
+                data['keyspace'][m[1]] = {'keys': int(m[2]), 'expires': int(m[3])}
+        data['stats'] = {name: _redis_int(info.get(name)) for name in REDIS_STATS}
+
+
+def _redis_server(address, name, block, clock):
+    """The fact data of one `## endpoint` block of the sidecar."""
+    data = dict.fromkeys(('reason', 'identity', 'credential', 'failed_logins', 'version',
+                          'run_id', 'mode', 'role', 'uptime_s', 'config_file',
+                          'connected_clients', 'used_memory', 'used_memory_peak', 'maxmemory',
+                          'maxmemory_policy', 'persistence', 'keyspace', 'stats',
+                          'slowlog_len', 'config', 'scrubbed'))
+    data.update({'endpoint': address, 'name': name, 'not_tried': []})
+    info, read_info = {}, False
+    for part in block:
+        title, lines = part.title, part.lines
+        if title == 'login':
+            data['credential'], data['failed_logins'] = _db_login(part, 'redis')
+        elif title == 'not tried':
+            data['not_tried'] = [dict(zip(('kind', 'file', 'reason'), line.split('\t', 2)))
+                                 for line in lines]
+        elif title.startswith('redis not queried: '):
+            data['reason'] = title[len('redis not queried: '):]
+        elif title in ('version', 'info'):
+            read_info = read_info or title == 'info'
+            for line in lines:
+                key, sep, value = line.partition(':')
+                if sep and not line.startswith('#'):
+                    info[key] = value
+        elif title == 'config':
+            pairs = lines + [''] * (len(lines) % 2)  # the sidecar drops a final empty value
+            got = dict(zip(pairs[::2], pairs[1::2]))
+            data['config'] = {key: got.get(key) for key in REDIS_CONFIG}
+        elif title in ('slowlog', 'scrubbed'):
+            key = 'slowlog_len' if title == 'slowlog' else 'scrubbed'
+            data[key] = _redis_int(lines[0]) if lines else None
+    data['queried'] = data['reason'] is None
+    kind = (data['credential'] or {}).get('kind')
+    if data['queried']:
+        _redis_inventory(data, info, read_info, clock)
+    # AUTH is sent only after -NOAUTH, and `none` is always tried first.
+    data['requirepass_set'] = (False if kind == 'none' else True if kind
+                               else True if data['reason'] == 'login failed' else None)
+    return data
+
+
+@parser('svc.redis')
+def redis(section, ctx):
+    """`redis:S` for the first local server (socket or loopback), `db_remote:S/redis/<name>:
+    <port>` for each other one (`local` true when it is local too).
+    """
+    names, _, blocks = _db_output(section, 'redis')
+    local_done, seen = False, set()
+    for address, block in blocks:
+        data = _redis_server(address, names.get(address), block, ctx.clock)
+        local = bool(DB_LOCAL.match(address))
+        if local and not local_done:
+            local_done = True
+            ctx.add('redis', (), data)
+        else:
+            _db_add_remote(ctx, 'redis', seen, address, names.get(address),
+                           {**data, 'engine': 'redis', 'local': local})
+
+
+# PostgreSQL, through the db.pl sidecar
 
 PG_COLUMNS = {'version': 2, 'databases': 4, 'roles': 4, 'role_passwords': 2, 'hba': 8,
               'settings': 3, 'activity': 2, 'replication_slots': 4, 'statements': 4,
@@ -642,7 +1039,6 @@ PG_NOTES = ('role passwords not read', 'pg_hba not read', 'statements not read')
 PG_ERROR = re.compile(r'^(psql:|ERROR: |FATAL: |WARNING: |NOTICE: |DETAIL: |HINT: )')
 PG_TIME = re.compile(r'^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)(?:\.\d+)?([-+]\d\d)(?::?(\d\d))?$')
 PG_VERSION = re.compile(r'^PostgreSQL (\d+(?:\.\d+)*)')
-PG_LOOPBACK = re.compile(r'^(127\.[\d.]+|\[::1\]):\d+$')
 PG_LIMIT = 200
 
 
@@ -763,39 +1159,16 @@ def _pg_part(data, part, roles):
         data['databases_not_read'] = [{'name': f[0], 'reason': f[1]} for f in rows]
 
 
-def _pg_blocks(section):
-    """(endpoint names {address: written name}, [(address, [Part])]) of the sidecar output."""
-    names, blocks, lead = {}, [], []
-    for part in parts(section.text):
-        if part.title.startswith('endpoint postgres '):
-            blocks.append((part.title[len('endpoint postgres '):], []))
-        elif blocks:
-            blocks[-1][1].append(part)
-        elif part.title == 'endpoints':
-            for line in part.lines:
-                f = line.split('\t')
-                if len(f) == 4 and f[3] != '-':
-                    names[f[1]] = f[3]
-        else:
-            lead.append(part)
-    return names, blocks, lead
-
-
 def _pg_block(address, block):
     data = _pg_empty()
     data['endpoint'] = address
     roles = {}
     for part in block:
         title = part.title
-        if title == 'login' and part.lines:
-            f = part.lines[0].split('\t')
-            if len(f) == 4:
-                if f[0] != '-':
-                    data['credential'] = {'kind': f[0], 'file': None if f[1] == '-' else f[1]}
-                data['failed_logins'] = _pg_int(f[2]) or 0
+        if title == 'login':
+            data['credential'], data['failed_logins'] = _db_login(part, 'postgres')
         elif title == 'not tried':
-            data['not_tried'] = [{'kind': f[0], 'file': None if f[1] == '-' else f[1],
-                                  'reason': f[2]}
+            data['not_tried'] = [{'kind': f[0], 'file': _db_field(f[1]), 'reason': f[2]}
                                  for f in (ln.split('\t') for ln in part.lines) if len(f) == 3]
         elif title.startswith('postgres not queried: '):
             data['reason'] = title.split(': ', 1)[1]
@@ -812,11 +1185,11 @@ def _pg_block(address, block):
 def postgres(section, ctx):
     """`postgres:S` for the socket or loopback server, `db_remote:S/postgres/<name>:<port>`
     for each other one; fields not read stay null."""
-    names, blocks, lead = _pg_blocks(section)
+    names, lead, blocks = _db_output(section, 'postgres')
     local, remote = [], []
     for address, block in blocks:
         data = _pg_block(address, block)
-        (local if address.startswith('/') or PG_LOOPBACK.match(address) else remote).append(data)
+        (local if DB_LOCAL.match(address) else remote).append(data)
     for part in lead:
         if part.title.startswith('postgres not queried: '):
             data = _pg_empty()
@@ -831,11 +1204,7 @@ def postgres(section, ctx):
     seen = set()
     for data in remote:
         address = data['endpoint']
-        host, _, port = address.rpartition(':')
-        name = names.get(address, host.strip('[]'))
-        key = f'[{name}]:{port}' if ':' in name else f'{name}:{port}'
-        if key in seen:
-            ctx.note('postgres: one server name at two addresses')
-            continue
-        seen.add(key)
-        ctx.add('db_remote', ('postgres', key), {'engine': 'postgres', 'name': name, **data})
+        name = names.get(address)
+        host = name or address.rpartition(':')[0].strip('[]')
+        _db_add_remote(ctx, 'postgres', seen, address, name,
+                       {'engine': 'postgres', 'name': host, **data})

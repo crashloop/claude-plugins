@@ -23,11 +23,76 @@ use Socket qw(AF_INET AF_INET6 AF_UNIX SOCK_STREAM inet_pton inet_ntop getaddrin
 my %PREAMBLE = (mysql => ['SET SESSION TRANSACTION READ ONLY']);
 my %LIMITS = (mysql => ['SET SESSION max_execution_time=5000',
                         'SET SESSION max_statement_time=5']);
+my $SYSTEM_SCHEMAS = "('mysql', 'information_schema', 'performance_schema', 'sys')";
 my %QUERIES = (
-    mysql => {version => ['SELECT VERSION(), @@server_uuid']},
+    # MySQL and MariaDB (#31). `version` is two statements: MariaDB has no server_uuid.
+    mysql => {
+        version => ['SELECT VERSION()',
+                    "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid')"],
+        sizes => ['SELECT table_schema, SUM(data_length + index_length)'
+                  . ' FROM information_schema.tables GROUP BY table_schema'],
+        engines => ['SELECT table_schema, engine, COUNT(*) FROM information_schema.tables'
+                    . ' GROUP BY table_schema, engine'],
+        largest => ['SELECT table_schema, table_name, engine, table_rows, data_length,'
+                    . ' index_length, data_free, table_collation, create_time, update_time'
+                    . " FROM information_schema.tables WHERE table_type = 'BASE TABLE'"
+                    . ' ORDER BY data_length + index_length DESC LIMIT 200'],
+        no_pk => ['SELECT t.table_schema, t.table_name, t.engine FROM information_schema.tables t'
+                  . ' LEFT JOIN information_schema.table_constraints c'
+                  . ' ON c.table_schema = t.table_schema AND c.table_name = t.table_name'
+                  . " AND c.constraint_type = 'PRIMARY KEY'"
+                  . " WHERE t.table_type = 'BASE TABLE' AND c.constraint_name IS NULL"
+                  . " AND t.table_schema NOT IN $SYSTEM_SCHEMAS"
+                  . ' ORDER BY t.table_schema, t.table_name LIMIT 200'],
+        myisam => ['SELECT table_schema, table_name FROM information_schema.tables'
+                   . " WHERE engine = 'MyISAM' AND table_schema NOT IN $SYSTEM_SCHEMAS"
+                   . ' ORDER BY table_schema, table_name LIMIT 200'],
+        status => ['SHOW GLOBAL STATUS WHERE Variable_name IN (' . join(', ', map { "'$_'" }
+            qw(Uptime Questions Slow_queries Connections Aborted_connects Max_used_connections
+               Threads_connected Threads_running Open_tables Opened_tables
+               Created_tmp_disk_tables Innodb_buffer_pool_reads
+               Innodb_buffer_pool_read_requests Innodb_buffer_pool_pages_free
+               Innodb_buffer_pool_pages_total)) . ')'],
+        variables => ['SHOW GLOBAL VARIABLES WHERE Variable_name IN (' . join(', ', map { "'$_'" }
+            qw(innodb_buffer_pool_size max_connections table_open_cache tmp_table_size
+               max_heap_table_size innodb_log_file_size slow_query_log long_query_time
+               local_infile bind_address skip_networking require_secure_transport log_bin
+               binlog_expire_logs_seconds sql_mode character_set_server
+               max_connect_errors)) . ')'],
+        digests => ['SELECT schema_name, digest_text, count_star, sum_timer_wait, avg_timer_wait'
+                    . ' FROM performance_schema.events_statements_summary_by_digest'
+                    . ' ORDER BY sum_timer_wait DESC LIMIT 20'],
+        # Picked by version (%PICK): [MySQL 5.7.6+, MariaDB and older MySQL]. Only whether
+        # the authentication string is empty is read, never its text.
+        accounts => ['SELECT user, host, plugin, account_locked, password_expired,'
+                     . " authentication_string = '', Super_priv, Grant_priv, File_priv"
+                     . ' FROM mysql.user',
+                     'SELECT user, host, plugin, NULL, NULL,'
+                     . " CONCAT(Password, authentication_string) = '', Super_priv, Grant_priv,"
+                     . ' File_priv FROM mysql.user'],
+        replica => ['SHOW REPLICA STATUS', 'SHOW SLAVE STATUS'],
+    },
     postgres => {version => ['SELECT version(), system_identifier FROM pg_control_system()']},
-    redis => {version => ['INFO server']},
-    rabbitmq => {version => ['/api/overview']},
+    redis => {
+        version => ['INFO server'],
+        info => ['INFO all'],
+        # One key per call: CONFIG GET takes several keys only from Redis 7 on.
+        config => ['CONFIG GET bind', 'CONFIG GET protected-mode', 'CONFIG GET maxmemory',
+                   'CONFIG GET maxmemory-policy', 'CONFIG GET save', 'CONFIG GET appendonly',
+                   'CONFIG GET port', 'CONFIG GET tls-port'],
+        slowlog => ['SLOWLOG LEN'],
+    },
+    # users: name and tags only (the sidecar drops any other field); connections: one paged
+    # row, for total_count.
+    rabbitmq => {
+        version => ['/api/overview'],
+        vhosts => ['/api/vhosts'],
+        users => ['/api/users?columns=name,tags'],
+        queues => ['/api/queues?columns=name,vhost,messages,consumers,durable,state,memory'
+                   . '&sort=messages&sort_reverse=true&page=1&page_size=500'],
+        nodes => ['/api/nodes'],
+        connections => ['/api/connections?columns=name&page=1&page_size=1'],
+    },
 );
 # PostgreSQL inventory. A guarded part sets im_ok with a check that cannot fail, then reads
 # or prints a fixed note: a denied or missing relation would log an ERROR on the server.
@@ -90,6 +155,8 @@ my %PG_QUERIES = (
 my %PER_DB = (postgres => [qw(schemas tables no_pk)]);
 my ($DB_MAX, $DB_FAILS, $DB_BUDGET) = (20, 3, 15);
 my $PG_NO_STATEMENTS = "statements not read\n";
+# Names sent as one statement of their list: the index a picker gives for the version row.
+my %PICK = (mysql => {accounts => \&mysql_accounts_pick, replica => \&mysql_replica_pick});
 my %LOGIN = (redis => ['AUTH']);    # followed by the source's user, if any, and secret
 my %CLIENT = (mysql => 'mysql', postgres => 'psql');
 my ($CAP, $ALARM, $MAX_OUT) = (3, 10, 8388608);    # attempts, seconds, bytes of output
@@ -551,15 +618,37 @@ sub records {
 
 sub secret_less { return !length($_[0]{user} // '') && !length($_[0]{pass} // '') }
 
-# The management port: rabbitmq.conf `management.tcp.port` (or the legacy
-# `management.listener.port`), else 15672.
+# A port of rabbitmq.conf: the first of KEYS set, else DEFAULT. The management port is
+# `management.tcp.port` (or the legacy `management.listener.port`), else 15672.
 sub rabbit_port {
-    my $text = read_source('/etc/rabbitmq/rabbitmq.conf') // return 15672;
-    for my $key ('management.tcp.port', 'management.listener.port') {
+    my ($default, @keys) = @_;
+    my $text = read_source('/etc/rabbitmq/rabbitmq.conf') // return $default;
+    for my $key (@keys) {
         next unless $text =~ /^\s*\Q$key\E\s*=\s*([0-9]{1,5})\s*$/m;
         return $1 if $1 >= 1 && $1 <= 65535;
     }
-    return 15672;
+    return $default;
+}
+
+# True when this target listens on one of these TCP ports, on any address.
+sub listening {
+    my %want = map { $_ => 1 } @_;
+    for my $file ('/proc/net/tcp', '/proc/net/tcp6') {
+        for (read_lines($file)) {
+            my @f = split ' ';
+            return 1 if @f > 3 && $f[3] eq '0A' && $f[1] =~ /:([0-9A-F]{4})\z/i && $want{hex $1};
+        }
+    }
+    return 0;
+}
+
+# Why no management endpoint was found: TLS only (core perl has no TLS), or AMQP without
+# the management plugin; undef when RabbitMQ does not listen here.
+sub rabbit_absent {
+    return undef if listening($PORT{rabbitmq});    # out of reach: the notes say so
+    return 'management API on TLS only' if listening(rabbit_port(15671, 'management.ssl.port'));
+    return 'management API absent' if listening(5672, 5671);
+    return undef;
 }
 
 sub is_loop { return $_[0] =~ /^(?:127\.[0-9.]+|\[::1\]):[0-9]+\z/ }
@@ -611,7 +700,8 @@ sub discover {
         my @f = split ' ';
         $unix{$f[7]} = $f[6] if @f >= 8 && $f[3] eq '00010000';
     }
-    $PORT{rabbitmq} = rabbit_port() if $ENGINE eq 'rabbitmq';
+    $PORT{rabbitmq} = rabbit_port(15672, 'management.tcp.port', 'management.listener.port')
+        if $ENGINE eq 'rabbitmq';
     @NETS = on_link();
     listeners(\%unix);
     my (@sources, %dup);
@@ -772,7 +862,7 @@ sub pg_call {
 # Returns (status, text): status `done`, `refused`, `timeout` or `fail` (no process).
 sub run_client {
     my ($argv, $env, $input, $cnf, $uid) = @_;
-    my ($gate, $rest) = @$input;
+    my ($gate, $rest, $then) = @$input;
     my @argv = @$argv;
     pipe(my $in_r, my $in_w) && pipe(my $out_r, my $out_w) or return ('fail', '');
     my $cnf_r;
@@ -807,6 +897,13 @@ sub run_client {
     # Statements are small (no pipe-buffer deadlock); a client that quit gives EPIPE.
     my ($text, $status, $open) = ('', 'done', 1);
     my $read = sub { length $text < $MAX_OUT && sysread $out_r, $text, 65536, length $text };
+    # THEN is [marker, code]: once `## marker` came back, code(text so far) is sent.
+    my $send_rest = sub {
+        syswrite $in_w, $rest;
+        return unless $then;
+        until ($text =~ /^## \Q$then->[0]\E$/m) { $read->() or return }
+        syswrite $in_w, $then->[1]->($text);
+    };
     my $ok = timed($ALARM, sub {
         if (defined $gate) {
             syswrite $in_w, $gate;
@@ -815,10 +912,10 @@ sub run_client {
             if (defined $before && $before =~ /\S/) {
                 $status = 'refused';    # end the session: nothing more is sent
             } elsif (defined $before) {
-                syswrite $in_w, $rest;
+                $send_rest->();
             }
         } else {
-            syswrite $in_w, $rest;
+            $send_rest->();
         }
         close $in_w;
         $open = 0;
@@ -837,9 +934,48 @@ sub sql_input {
     my $names = shift;
     my $gate = $PREAMBLE{$ENGINE}
         ? join('', map { "$_;\n" } @{$PREAMBLE{$ENGINE}}, "SELECT '## preamble'") : undef;
-    # A psql meta-command line (`\if`, or a query ending in `\gset`) takes no `;`.
-    return [$gate, join '', map { m{^\\|\\gset\z} ? "$_\n" : "$_;\n" } @{$LIMITS{$ENGINE} // []},
-            map { ("SELECT '## $_'", @{$QUERIES{$ENGINE}{$_}}) } @$names];
+    my $pick = $PICK{$ENGINE} // {};
+    my ($at) = grep { $pick->{$names->[$_]} } 0 .. $#$names;
+    my @now = defined $at ? @$names[0 .. $at - 1] : @$names;
+    my $rest = join '', map { sql_line($_) } @{$LIMITS{$ENGINE} // []},
+        map({ ("SELECT '## $_'", @{$QUERIES{$ENGINE}{$_}}) } @now),
+        defined $at ? "SELECT '## $names->[$at]'" : ();
+    return [$gate, $rest] unless defined $at;
+    # From the first picked name on, statements wait for the version row.
+    my $later = sub {
+        my ($row) = $_[0] =~ /^## version\n([^\n]*)/m;
+        my @todo = @$names[$at .. $#$names];
+        return join '', map { sql_line($_) } map {
+            my $list = $QUERIES{$ENGINE}{$todo[$_]};
+            ($_ ? "SELECT '## $todo[$_]'" : (),
+             $pick->{$todo[$_]} ? $list->[$pick->{$todo[$_]}->($row // '')] : @$list)
+        } 0 .. $#todo;
+    };
+    return [$gate, $rest, [$names->[$at], $later]];
+}
+
+# One statement line on a client's stdin. A psql meta-command line (`\if`, or a query
+# ending in `\gset`) takes no `;`.
+sub sql_line { return $_[0] =~ m{^\\|\\gset\z} ? "$_[0]\n" : "$_[0];\n" }
+
+# The pickers' version row is the first line of `## version`: `8.0.36-...`, `10.6.2-MariaDB`.
+sub mysql_at_least {
+    my ($row, @want) = @_;
+    my @have = $row =~ /^(?:5\.5\.5-)?([0-9]+)\.([0-9]+)\.([0-9]+)/ or return 0;
+    for (0 .. 2) { return $have[$_] > $want[$_] if $have[$_] != $want[$_] }
+    return 1;
+}
+
+# REPLICA since MySQL 8.0.22 and MariaDB 10.5.1; SLAVE before, or when the version is unread.
+sub mysql_replica_pick {
+    my $row = shift;
+    return mysql_at_least($row, $row =~ /mariadb/i ? (10, 5, 1) : (8, 0, 22)) ? 0 : 1;
+}
+
+# account_locked since MySQL 5.7.6; MariaDB and older MySQL keep the Password column.
+sub mysql_accounts_pick {
+    my $row = shift;
+    return $row !~ /mariadb/i && mysql_at_least($row, 5, 7, 6) ? 0 : 1;
 }
 
 # The parts of a client's text, split at the expected markers in order; text before the
@@ -1051,13 +1187,19 @@ sub redis_session {
             $cache{$QUERIES{redis}{version}[0]} = $reply if $src->{kind} eq 'none';
             $result = {%$try, address => $address, failed => $failed, parts => []};
             for my $name (@$names) {
-                my $body = '';
+                my ($title, $body) = ($name, '');
                 for my $command (@{$QUERIES{redis}{$name}}) {
                     my $r = $cache{$command} // resp($io, split ' ', $command)
                         // return $result->{cut} = 1;
+                    # Renamed, disabled or not allowed: the name's part says so, no error text.
+                    if ($r->{type} eq '-') {
+                        ($title, $body) = ("$name not read: " . (split ' ', $command)[0]
+                                           . ' unavailable', '');
+                        last;
+                    }
                     $body .= render($r);
                 }
-                push @{$result->{parts}}, [$name, $body];
+                push @{$result->{parts}}, [$title, $body];
             }
             return;
         }
@@ -1077,7 +1219,8 @@ sub timed_out {
 # One HTTP/1.1 GET on a kept connection, reconnecting when the server closed it.
 sub http_get {
     my ($http, $path, $auth) = @_;
-    $http->{io} //= connect_to($http->{address}) // return ();
+    $http->{io} //= connect_to($http->{address})
+        // do { $http->{refused} = $! == POSIX::ECONNREFUSED(); return () };
     my $request = "GET $path HTTP/1.1\r\nHost: $http->{address}\r\nAuthorization: Basic $auth"
         . "\r\nAccept: application/json\r\n\r\n";
     send_all($http->{io}{sock}, $request) or return ();
@@ -1110,6 +1253,17 @@ sub http_get {
     return ($status, $body);
 }
 
+# A RabbitMQ reply as printed. Users keep only name and tags, whatever the server sent, so
+# no password hash is printed; undef when the users reply is not a list of objects.
+sub rabbit_reply {
+    my ($name, $body) = @_;
+    return $body unless $name eq 'users';
+    my $json = JSON::PP->new->utf8->canonical;
+    my $users = eval { $json->decode($body) };
+    return undef unless ref $users eq 'ARRAY' && !grep { ref $_ ne 'HASH' } @$users;
+    return $json->encode([map { +{name => $_->{name}, tags => $_->{tags}} } @$users]) . "\n";
+}
+
 # RabbitMQ: the management API with Basic auth. 401 or 403 is a failed attempt; 404 on the
 # first path means the management plugin is off.
 sub rabbit_session {
@@ -1124,23 +1278,31 @@ sub rabbit_session {
             my $src = $try->{src};
             my $auth = encode_base64(($src->{user} // '') . ':' . ($src->{pass} // ''), '');
             my ($status, $body) = http_get($http, $first, $auth);
-            return $result = {failed => $failed, reason => 'connection failed'}
+            return $result = {failed => $failed, reason => $http->{refused}
+                                  ? 'management API absent' : 'connection failed'}
                 unless defined $status;
             return $result = {failed => $failed, reason => 'management API absent'}
                 if $status eq '404';
             if ($status ne '200') { $failed++; next }
             $cache{$first} = $body;
             $result = {%$try, failed => $failed, parts => []};
+            # A refused or unusable reply after the login is `## NAME not read: WHY`.
             for my $name (@$names) {
-                my $text = '';
+                my ($title, $text) = ($name, '');
                 for my $path (@{$QUERIES{rabbitmq}{$name}}) {
                     my ($code, $got) = defined $cache{$path} ? ('200', $cache{$path})
                         : http_get($http, $path, $auth);
                     return $result->{cut} = 1 unless defined $code;
-                    $text .= $code eq '200' ? $got : "http $code";
+                    $got = rabbit_reply($name, $got) if $code eq '200';
+                    if ($code ne '200' || !defined $got) {
+                        ($title, $text) = ("$name not read: "
+                                           . ($code ne '200' ? "http $code" : 'bad reply'), '');
+                        last;
+                    }
+                    $text .= $got;
                     $text .= "\n" unless $text =~ /\n\z/;
                 }
-                push @{$result->{parts}}, [$name, $text];
+                push @{$result->{parts}}, [$title, $text];
             }
             return;
         }
@@ -1187,6 +1349,8 @@ sub query {
     my ($servers, $sources, $names) = @_;
     my $client = $CLIENT{$ENGINE} ? find_client($CLIENT{$ENGINE}) : '';
     my $pattern = secret_pattern($sources);
+    my $absent = $ENGINE eq 'rabbitmq' && !@$servers ? rabbit_absent() : undef;
+    print "## rabbitmq not queried: $absent\n" if defined $absent;
     for my $srv (@$servers) {
         print "## endpoint $ENGINE ", esc($srv->{addresses}[0]), "\n";
         if (!defined $client) {

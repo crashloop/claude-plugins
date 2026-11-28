@@ -1,12 +1,13 @@
 # id: svc.mysql
-# about: MySQL version, size per schema, engines, largest tables, remote accounts, counters.
+# about: MySQL and MariaDB: sizes, tables, accounts, replica, counters, settings, digests.
 # scope: both
 # root: prefer
 # needs: mysql
+# sidecar: db.pl
 # timeout: 30
 
-# --no-defaults reads no option file and no password is ever given: only a socket or an
-# empty-password login connects. Credential files are tested for existence, never read.
+# Credential files are tested for existence here; the sidecar reads the ones db-inventory
+# names, logs in with the first that works and runs reviewed read-only statements.
 echo '## credential files'
 for f in /root/.my.cnf /root/.mylogin.cnf /etc/mysql/debian.cnf /etc/my.cnf \
     /etc/mysql/my.cnf; do
@@ -18,6 +19,14 @@ for f in /root/.my.cnf /root/.mylogin.cnf /etc/mysql/debian.cnf /etc/my.cnf \
         echo "$f absent"
     fi
 done
+if command -v perl >/dev/null 2>&1; then
+    perl "$IM_SIDECAR" mysql "$IM_EXCLUDE" query sizes engines largest no_pk myisam status \
+        variables digests accounts replica
+    exit
+fi
+echo '## mysql not queried: no perl'
+# --no-defaults reads no option file and no password is ever given: only a socket or an
+# empty-password login connects.
 if ! version=$(mysql --no-defaults -N -B -e "SHOW VARIABLES LIKE 'version'" 2>&1); then
     echo '## mysql credentials needed'
     printf '%s\n' "$version" | head -n 1

@@ -42,6 +42,7 @@ TYPES = {
     'port': (None, 3), 'supplied': (None, 1), 'vuln': (2, None), 'support': (1, None),
     'ct_name': (None, 1), 'whois': (None, 1), 'geo': (None, 1), 'db_remote': (2, None),
     'postgres': (0, None),
+    'redis': (0, None),
 }
 LOOKUPS = ('osv', 'endoflife', 'crtsh', 'whois', 'geoip')
 SAFE = '._~:@+=,-'  # kept as is in key segments, with A-Za-z0-9
