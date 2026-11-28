@@ -1,0 +1,12 @@
+## physical volumes
+  PV         VG  Fmt  Attr PSize         PFree
+  /dev/md3   vg0 lvm2 a--  3000000000000 1000000000000
+  /dev/sdd1      lvm2 ---  500000000000  500000000000
+## volume groups
+  VG  #PV #LV #SN Attr   VSize         VFree
+  vg0   1   2   0 wz--n- 3000000000000 1000000000000
+## logical volumes
+  WARNING: Not using device /dev/sde1 for PV example.
+  LV              VG  Attr       LSize         Pool Origin Data%  Meta%  Move Log Cpy%Sync Convert
+  data            vg0 -wi-ao---- 1999998976000
+  [lvol0_pmspare] vg0 ewi------- 1024000
