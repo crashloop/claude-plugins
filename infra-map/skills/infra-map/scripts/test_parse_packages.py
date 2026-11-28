@@ -39,6 +39,14 @@ def test_package_row_without_five_fields_is_an_error():
     assert err.value.line == 2
 
 
+def test_masked_package_row_is_skipped_with_a_note():
+    fs = _facts('base.packages', 'base.packages.masked')
+    assert sorted(fid for fid, _ in fs.of_type('package')) == [
+        'package:web/adduser', 'package:web/nginx-core']
+    notes = fs.get('coverage:web/base.packages')['data']['notes']
+    assert notes == ['dpkg: masked rows skipped: 1']
+
+
 def test_pkg_history_counts_actions_per_event():
     fs = _facts('base.pkg_history')
     data = fs.get('pkg_history:web')['data']

@@ -9,6 +9,7 @@ FILE = 'file '
 # apt history: `Key: value`; the action lists hold `name (versions)` entries.
 FIELD = re.compile(r'^([A-Z][A-Za-z-]*): ?(.*)$')
 ENTRY = re.compile(r'[^\s,()]+ \([^)]*\)')
+MASKED = re.compile(r'SECRET:[0-9a-f]{12}')  # the secret mask's token for a value
 ACTIONS = ('install', 'upgrade', 'remove', 'purge', 'downgrade', 'reinstall')
 
 
@@ -18,10 +19,14 @@ def packages(section, ctx):
     for part in parts(section.text):
         if part.title not in MANAGERS:
             continue
+        masked = 0
         for i, line in enumerate(part.lines):
             if not line.strip():
                 continue
             fields = line.split('\t')
+            if len(fields) != 5 and MASKED.search(line):
+                masked += 1  # the mask took the tabs with a value: the row cannot be read
+                continue
             if len(fields) != 5 or not fields[0]:
                 raise ParseError(part.line + 1 + i, 'package row without five fields')
             name, version, source, source_version, status = fields
@@ -29,6 +34,8 @@ def packages(section, ctx):
                 'version': version, 'source': source or name,
                 'source_version': source_version or version, 'status': status.strip(),
                 'manager': part.title})
+        if masked:
+            ctx.note(f'{part.title}: masked rows skipped: {masked}')
 
 
 def _iso(stamp):

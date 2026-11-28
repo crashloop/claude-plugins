@@ -1,0 +1,4 @@
+## ss
+tcpLISTEN 0      128                           0.0.0.0:22         0.0.0.0:*     users:(("sshd",pid=900,fd=3))
+tcpLISTEN 0      128                         192.0.2.10:443        0.0.0.0:*     users:(("docker-proxy",pid=1500,fd=4))
+udpUNCONN 0      0                           192.0.2.10:65535      0.0.0.0:*     users:(("docker-proxy",pid=1501,fd=4))

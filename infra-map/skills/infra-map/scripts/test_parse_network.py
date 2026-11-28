@@ -105,6 +105,15 @@ def test_listeners_ss_header_line_is_skipped():
     assert [fid for fid, _ in fs.of_type('listener')] == ['listener:web/tcp/22']
 
 
+def test_listeners_ss_glued_netid_and_state():
+    fs = facts_of(('base.listeners', 'base.listeners.glued'))
+    assert data(fs, 'listener:web/tcp/22') == {
+        'proto': 'tcp', 'port': 22, 'addresses': ['0.0.0.0'], 'process': ['sshd'],
+        'user': None}
+    assert data(fs, 'listener:web/udp/65535')['addresses'] == ['192.0.2.10']
+    assert data(fs, 'listener:web/tcp/443')['process'] == ['docker-proxy']
+
+
 def test_proc_net_listeners():
     fs = facts_of(('base.listeners', 'base.listeners.proc'))
     assert data(fs, 'listener:web/tcp/22') == {

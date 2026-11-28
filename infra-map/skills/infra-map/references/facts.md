@@ -300,7 +300,8 @@ One line per module: the probes it registers and the fields it fills.
   empty_password.
 - `network`: `base.addresses` → `interface` {addresses [cidr], state (null from /proc)},
   `nameservers` and `default_route` {gateway, dev} on `host:H` (host) or `container:H/C`;
-  `base.listeners` → `listener` {proto, port, addresses, process, user (always null)};
+  `base.listeners` → `listener` {proto, port, addresses, process, user (always null)}
+  (also reads ss rows with Netid and State glued, `tcpLISTEN`);
   `base.connections` → `connection` {process (null when unknown, key `-`), peer, side,
   port, count}; `base.firewall` → `firewall` {tool, table, chain, policy, rules}, ufw adds
   `active` (chain null, key `ufw/status/-`); counters are stripped from iptables and nft
@@ -325,11 +326,13 @@ One line per module: the probes it registers and the fields it fills.
   without pgrep); `rsyncd` log_file, modules [{name, path, read_only, auth, hosts_allow,
   secrets_file, file}], secrets [{path, mode, state}].
 - `packages`: `base.packages` → `package:S/<name>` (arch suffix kept) {version, source,
-  source_version, status, manager (`dpkg`, `apk`)}; `base.pkg_history` → `pkg_history:S`
+  source_version, status, manager (`dpkg`, `apk`)}, a row the mask cut skipped with a
+  note; `base.pkg_history` → `pkg_history:S`
   {files, events [{start, end (null when cut), command, requested_by, install, upgrade,
   remove, purge, downgrade, reinstall (entry counts), error (bool)}]}.
 - `access`: `base.accounts` → `user:S/<name>` {uid, gid, home, shell, can_login, groups
-  (printed groups by member or primary gid)}, `empty_password` only from `base.empty_pw`;
+  (printed groups by member or primary gid)} (shell and can_login null, with a note, when
+  the mask replaced the shell), `empty_password` only from `base.empty_pw`;
   `base.sudoers` → `sudoers:S` {rules [{file, line (rule text)}], changed {file: time},
   modes {file: {uid, gid, mode}}}; `base.ssh_keys` → `key:S/<fingerprint or ->/<file#line>`
   {file, line, owner_uid, user, type, bits, fingerprint, options} (note `unknown key
