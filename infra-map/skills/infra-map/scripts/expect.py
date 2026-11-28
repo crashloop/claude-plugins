@@ -19,7 +19,8 @@ from facts import scope_of  # noqa: E402
 
 SCHEMA = 1
 EXIT_OK, EXIT_MISSING, EXIT_BAD = 0, 1, 2
-MATCHES = ('equal', 'prefix', 'contains', 'at_least')
+MATCHES = ('equal', 'prefix', 'contains', 'at_least', 'count_equal', 'count_at_least')
+COUNTS = ('count_equal', 'count_at_least')
 STATUSES = ('matched', 'drifted', 'missing', 'out of reach')
 TOP_KEYS = {'schema', 'baseline', 'items'}
 ITEM_KEYS = {'id', 'label', 'fact', 'select', 'field', 'expect', 'match', 'reach', 'reason'}
@@ -76,10 +77,12 @@ def _item_problems(item):
         out.append('match needs a field')
     elif 'field' not in item and not _is_number(item['expect']):
         out.append('a count needs a number expect')
-    elif match == 'at_least' and not _is_number(item['expect']):
-        out.append('at_least needs a number expect')
+    elif match in ('at_least',) + COUNTS and not _is_number(item['expect']):
+        out.append(f'{match} needs a number expect')
     elif match == 'prefix' and not isinstance(item['expect'], str):
         out.append('prefix needs a string expect')
+    if 'field' in item and item['expect'] is None:
+        out.append('expect must not be null')
     return out
 
 
@@ -147,6 +150,10 @@ def _matches(match, found, wanted):
         if isinstance(found, list):
             return any(_equal(element, wanted) for element in found)
         return isinstance(found, str) and isinstance(wanted, str) and wanted in found
+    if match == 'count_equal':
+        return isinstance(found, list) and len(found) == wanted
+    if match == 'count_at_least':
+        return isinstance(found, list) and len(found) >= wanted
     return _is_number(found) and found >= wanted
 
 
@@ -190,7 +197,9 @@ def _check_item(facts, item):
             return 'missing', count
         return ('matched' if _matches(match, count, wanted) else 'drifted'), count
     values = [_path(fact.get('data') or {}, item['field']) for _, fact in chosen]
-    shown = [None if v is _ABSENT else v for v in values]
+    values = [_ABSENT if v is None else v for v in values]  # null: nothing backs the value
+    shown = [None if v is _ABSENT else len(v) if match in COUNTS and isinstance(v, list)
+             else v for v in values]
     found = (shown[0] if shown else None) if 'fact' in item else shown
     if not values or any(v is _ABSENT for v in values):
         return 'missing', found

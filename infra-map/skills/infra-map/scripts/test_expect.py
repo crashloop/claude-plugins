@@ -33,6 +33,12 @@ DOC = {'schema': 1, 'facts': {
                                       target='container:db'),
     'user:web/db/app': _fact('user', {'can_login': True, 'uid': 1}, target='container:db'),
     'dns:www.example.org/A': _fact('dns', {'values': ['198.51.100.7']}, host=None),
+    'rsyncd:web': _fact('rsyncd', {'modules': [{'name': 'a'}, {'name': 'b'}],
+                                   'log_file': None, 'secrets': 'none'}),
+    'rsyncd:web/db': _fact('rsyncd', {'modules': [], 'log_file': None},
+                           target='container:db'),
+    'rabbitmq:web/db': _fact('rabbitmq', {'users': None, 'vhosts': ['/']},
+                             target='container:db'),
 }}
 
 
@@ -132,6 +138,54 @@ def test_several_selected_facts_must_all_match():
     assert got['empty']['status'] == 'missing' and got['empty']['found'] == []
 
 
+def test_count_of_a_list_field():
+    results = expect.check(DOC, _spec(
+        _item('eq', fact='rsyncd:web', field='modules', match='count_equal', expect=2),
+        _item('eq_no', fact='rsyncd:web', field='modules', match='count_equal', expect=3),
+        _item('least', fact='rsyncd:web', field='modules', match='count_at_least',
+              expect=1),
+        _item('least_no', fact='rsyncd:web', field='modules', match='count_at_least',
+              expect=3),
+        _item('empty', fact='rsyncd:web/db', field='modules', match='count_equal',
+              expect=0),
+        _item('notlist', fact='rsyncd:web', field='secrets', match='count_equal',
+              expect=4),
+        _item('gone', fact='rsyncd:other', field='modules', match='count_equal',
+              expect=2),
+        _item('all', select={'type': 'rsyncd'}, field='modules', match='count_at_least',
+              expect=0),
+        _item('all_no', select={'type': 'rsyncd'}, field='modules', match='count_at_least',
+              expect=1),
+    ))
+    got = _by_id(results)
+    assert {k: v['status'] for k, v in got.items()} == {
+        'eq': 'matched', 'eq_no': 'drifted', 'least': 'matched', 'least_no': 'drifted',
+        'empty': 'matched', 'notlist': 'drifted', 'gone': 'missing', 'all': 'matched',
+        'all_no': 'drifted'}
+    assert got['eq']['found'] == 2 and got['eq']['expect'] == 2
+    assert got['notlist']['found'] == 'none'
+    assert got['gone']['found'] is None
+    assert got['all']['found'] == [2, 0]
+
+
+def test_null_field_is_missing():
+    got = _by_id(expect.check(DOC, _spec(
+        _item('users', fact='rabbitmq:web/db', field='users', expect=404),
+        _item('least', fact='rabbitmq:web/db', field='users', match='at_least', expect=1),
+        _item('count', fact='rabbitmq:web/db', field='users', match='count_equal',
+              expect=1),
+        _item('logs', select={'type': 'rsyncd'}, field='log_file', match='prefix',
+              expect='/var/log'),
+        _item('vhosts', fact='rabbitmq:web/db', field='vhosts', match='contains',
+              expect='/'),
+    )))
+    assert got['users']['status'] == 'missing' and got['users']['found'] is None
+    assert got['least']['status'] == 'missing'
+    assert got['count']['status'] == 'missing' and got['count']['found'] is None
+    assert got['logs']['status'] == 'missing' and got['logs']['found'] == [None, None]
+    assert got['vhosts']['status'] == 'matched'
+
+
 def _write(tmp_path, name, obj):
     path = tmp_path / name
     path.write_text(json.dumps(obj), encoding='utf-8')
@@ -198,6 +252,14 @@ def test_spec_errors_exit_2(tmp_path):
      'a: at_least needs a number expect'),
     (_spec(_item('a', fact='host:web', field='os.id', match='prefix', expect=1)),
      'a: prefix needs a string expect'),
+    (_spec(_item('a', select={'type': 'rsyncd'}, match='count_equal', expect=1)),
+     'a: match needs a field'),
+    (_spec(_item('a', fact='rsyncd:web', field='modules', match='count_equal',
+                 expect='1')), 'a: count_equal needs a number expect'),
+    (_spec(_item('a', fact='rsyncd:web', field='modules', match='count_at_least',
+                 expect=True)), 'a: count_at_least needs a number expect'),
+    (_spec(_item('a', fact='host:web', field='boot', expect=None)),
+     'a: expect must not be null'),
     (_spec(_item('a', reach='far')), 'a: reach must be out'),
     (_spec(_item('a', reach='out', fact='host:web', field='os.id', expect='x')), None),
 ])
