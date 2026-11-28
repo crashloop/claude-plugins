@@ -1,0 +1,7 @@
+# Commands the sidecar svc/db.pl may send to Redis over RESP, one per line; spaces are
+# collapsed. Each must be read-only by inspection: never a key command, never CONFIG GET
+# requirepass. A reviewer judges every addition.
+# AUTH is followed by the source's user (Redis 6 ACL), if any, and its secret.
+
+AUTH
+INFO server

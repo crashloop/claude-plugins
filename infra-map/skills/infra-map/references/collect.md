@@ -68,6 +68,24 @@ found on the target. A log read must sit in a pipeline with an aggregator (`awk`
 needs a stated `limit` of at most 65536 KB and `mask: full`, and every other rule still
 applies.
 
+Database probes log in (policy change of plan 3a). Other probes never read a credential or
+give a password (`svc.mysql`'s fallback still runs `mysql --no-defaults`). The database
+probes call the reviewed sidecar `probes/svc/db.pl`: `perl "$IM_SIDECAR" ENGINE
+"$IM_EXCLUDE" query NAME...`. It finds the credentials on the target (socket and peer auth,
+the maintenance files, `guest` on loopback, then app configs and `/proc/1/environ`) and
+uses them there. A secret never appears in output, argv, a shell variable or a file: mysql
+reads it from an inherited pipe (`--defaults-file=/dev/fd/N`), psql from `PGPASSWORD` in
+its own environment, and Redis and RabbitMQ are spoken to directly over a socket. It
+connects only to its own target's sockets and loopback and to private on-link addresses,
+makes at most 3 login attempts per server and prints how many failed. Sessions are read-only
+(MySQL `SET SESSION TRANSACTION READ ONLY`, sent alone first: any reply to it ends the
+session; PostgreSQL `default_transaction_read_only`) under a 10 s alarm per client. It
+sends only constants listed in `probes/mysql-statements.txt`, `pg-statements.txt`,
+`redis-commands.txt` and `rabbitmq-paths.txt`. Its `query` output: the discovery parts,
+then per server `## endpoint ENGINE ADDRESS`, `## login` (kind, file, failed logins,
+address), an optional `## not tried`, one `## NAME` part per constant and `## scrubbed`;
+or `## ENGINE not queried: REASON`.
+
 ## Stream protocol 1
 
 `N` is a 16 hex digit nonce per run. Marker lines stand alone on a line:

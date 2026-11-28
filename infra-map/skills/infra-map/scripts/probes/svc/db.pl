@@ -1,14 +1,37 @@
 #!/usr/bin/perl
-# Database sidecar: the endpoints of one engine a target reaches, and their credential sources.
-# Usage: perl db.pl ENGINE EXCLUDE discover   (ENGINE: mysql, postgres, redis or rabbitmq)
+# Database sidecar: the endpoints of one engine a target reaches, their credential sources,
+# and a read-only login that runs reviewed constants.
+# Usage: perl db.pl ENGINE EXCLUDE discover
+#        perl db.pl ENGINE EXCLUDE query NAME...   (ENGINE: mysql, postgres, redis or rabbitmq)
 # EXCLUDE holds excluded paths, one per line: nothing under them is read or followed.
-# Discovery makes no connection. Secrets stay in memory and are never printed.
+# Discovery makes no connection. Secrets stay in memory: never printed, never in argv.
 use strict;
 use warnings;
-use Fcntl qw(O_RDONLY O_NONBLOCK O_NOFOLLOW);
-use POSIX qw(SIGALRM);
-use Socket qw(AF_INET AF_INET6 SOCK_STREAM inet_pton inet_ntop getaddrinfo
+use Fcntl qw(O_RDONLY O_NONBLOCK O_NOFOLLOW F_SETFD);
+use JSON::PP ();
+use MIME::Base64 qw(encode_base64);
+use POSIX qw(SIGALRM SIGKILL);
+use Socket qw(AF_INET AF_INET6 AF_UNIX SOCK_STREAM inet_pton inet_ntop getaddrinfo
+              pack_sockaddr_in pack_sockaddr_in6 pack_sockaddr_un
               unpack_sockaddr_in unpack_sockaddr_in6);
+
+# Every statement, command and path the sidecar sends. Each is also a line of its reviewed
+# list in probes/ (mysql-statements, pg-statements, redis-commands, rabbitmq-paths); a test
+# checks. #31 to #34 add names to %QUERIES. SQL sessions also send `SELECT '## NAME'`.
+# A session whose PREAMBLE gives any reply is ended there. LIMITS: MySQL takes the first,
+# MariaDB the second; each rejects the other, which `--force` tolerates.
+my %PREAMBLE = (mysql => ['SET SESSION TRANSACTION READ ONLY']);
+my %LIMITS = (mysql => ['SET SESSION max_execution_time=5000',
+                        'SET SESSION max_statement_time=5']);
+my %QUERIES = (
+    mysql => {version => ['SELECT VERSION(), @@server_uuid']},
+    postgres => {version => ['SELECT version(), system_identifier FROM pg_control_system()']},
+    redis => {version => ['INFO server']},
+    rabbitmq => {version => ['/api/overview']},
+);
+my %LOGIN = (redis => ['AUTH']);    # followed by the source's user, if any, and secret
+my %CLIENT = (mysql => 'mysql', postgres => 'psql');
+my ($CAP, $ALARM, $MAX_OUT) = (3, 10, 8388608);    # attempts, seconds, bytes of output
 
 my %PORT = (mysql => 3306, postgres => 5432, redis => 6379, rabbitmq => 15672);
 my %SOCKETS = (
@@ -33,16 +56,11 @@ my %CONFIGS = (
 );
 
 sub usage {
-    print STDERR "usage: $0 mysql|postgres|redis|rabbitmq EXCLUDE discover\n";
+    print STDERR "usage: $0 mysql|postgres|redis|rabbitmq EXCLUDE discover|query NAME...\n";
     exit 2;
 }
 
-my ($ENGINE, $exclude, $mode) = @ARGV;
-usage() unless @ARGV == 3 && $PORT{$ENGINE} && $mode eq 'discover';
-# IM_DB_ROOT is for tests only: probes never set it, and sudo resets the environment.
-my $ROOT = ($ENV{IM_DB_ROOT} // '') =~ s{/+\z}{}r;
-my @EXCLUDE = grep { length } map { s{/+\z}{}r } split /\n/, $exclude;
-my (@notes, %seen);
+my ($ENGINE, $ROOT, @EXCLUDE, @notes, %seen, %TEXT);
 
 sub excluded {
     my $p = shift;
@@ -61,8 +79,14 @@ sub link_target {
     return '/' . join '/', @seg;
 }
 
-# The text of a regular file under 256 KB, or undef. Links are never followed.
+# The text of a regular file under 256 KB, or undef, read once. Links are never followed.
 sub read_source {
+    my $path = shift;
+    $TEXT{$path} = read_once($path) unless exists $TEXT{$path};
+    return $TEXT{$path};
+}
+
+sub read_once {
     my $path = shift;
     return undef if excluded($path) || !lstat "$ROOT$path" || !-f _ || -s _ >= $MAX;
     sysopen my $fh, "$ROOT$path", O_RDONLY | O_NONBLOCK | O_NOFOLLOW
@@ -324,7 +348,7 @@ sub address {
     return $family == AF_INET ? "$ip:$port" : "[$ip]:$port";
 }
 
-my (@endpoints, %endpoint);
+my (@endpoints, %endpoint, %INODES);
 
 sub add_endpoint {
     my ($address, $origin, $name) = @_;
@@ -332,33 +356,40 @@ sub add_endpoint {
     return $address;
 }
 
-# Listening TCP and unix sockets of this engine, sockets first, then loopback.
+# Listening TCP and unix sockets of this engine, sockets first, then loopback. Socket inodes
+# are kept per address, to find one server behind several addresses.
 sub listeners {
     my ($unix, $port, @other) = (shift, $PORT{$ENGINE});
-    add_endpoint($_, 'listen', '-') for grep { $unix->{$_} } @{$SOCKETS{$ENGINE}};
+    for my $path (grep { exists $unix->{$_} } @{$SOCKETS{$ENGINE}}) {
+        add_endpoint($path, 'listen', '-');
+        push @{$INODES{$path}}, $unix->{$path};
+    }
     my @found;
     for my $v6 (0, 1) {
         for (read_lines($v6 ? '/proc/net/tcp6' : '/proc/net/tcp')) {
             my @f = split ' ';
-            next unless @f > 3 && $f[3] eq '0A' && $f[1] =~ /^([0-9A-F]+):([0-9A-F]{4})\z/i;
+            next unless @f > 9 && $f[3] eq '0A' && $f[1] =~ /^([0-9A-F]+):([0-9A-F]{4})\z/i;
             next unless hex($2) == $port;
             my $ip = $v6 ? hex6($1, 1) : hex4($1);
             $ip = $1 if $ip =~ /^::ffff:([0-9.]+)\z/i;
-            push @found, $ip;
+            push @found, [$ip, $f[9]];
         }
     }
-    for my $ip (@found) {
+    for (@found) {
+        my ($ip, $inode, $kept) = @$_;
         my $family = $ip =~ /:/ ? AF_INET6 : AF_INET;
         my $raw = inet_pton($family, $ip);
         if ($ip eq '0.0.0.0' || $ip eq '127.0.0.1') {
-            add_endpoint("127.0.0.1:$port", 'listen', '-');
+            $kept = add_endpoint("127.0.0.1:$port", 'listen', '-');
         } elsif ($ip eq '::' || $ip eq '::1') {
-            add_endpoint("[::1]:$port", 'listen', '-') unless $endpoint{"127.0.0.1:$port"};
+            $kept = $endpoint{"127.0.0.1:$port"} ? "127.0.0.1:$port"
+                : add_endpoint("[::1]:$port", 'listen', '-');
         } elsif (reached($family, $raw)) {
-            push @other, address($family, $raw, $port);
+            push @other, $kept = address($family, $raw, $port);
         } else {
             note('outside reach', 'listen');
         }
+        push @{$INODES{$kept}}, $inode if defined $kept && $inode =~ /^[1-9][0-9]*\z/;
     }
     add_endpoint($_, 'listen', '-') for @other;
 }
@@ -388,16 +419,8 @@ sub lookup {
     return () if $left <= 0;
     my $limit = $left < $PER_NAME ? $left : $PER_NAME;
     my ($start, $err, @res) = (time);
-    my $old = POSIX::SigAction->new;
-    POSIX::sigaction(SIGALRM, POSIX::SigAction->new(sub { die "resolve timeout\n" }), $old);
-    my $ok = eval {
-        alarm $limit;
-        ($err, @res) = getaddrinfo($host, '', {socktype => SOCK_STREAM});
-        alarm 0;
-        1;
-    };
-    alarm 0;
-    POSIX::sigaction(SIGALRM, $old);
+    my $ok = timed($limit,
+                   sub { ($err, @res) = getaddrinfo($host, '', {socktype => SOCK_STREAM}) });
     $SPENT += time - $start;
     return () if !$ok || $err;
     return map {
@@ -412,7 +435,10 @@ sub record_endpoint {
     my ($host, $port, $socket) = ($rec->{host} // '', $rec->{port}, $rec->{socket});
     ($host, $socket) = ('', $1) if $host =~ m{^[^/]*:(/.+)\z};
     if (defined $socket && length $socket) {
-        return add_endpoint($socket, $rec->{kind}, '-') if $unix->{$socket};
+        # Debian links /var/run to /run: a config may name either spelling of a listener.
+        my $alt = $socket =~ m{^/var/run/} ? $socket =~ s{^/var}{}r
+            : $socket =~ m{^/run/} ? "/var$socket" : $socket;
+        for ($socket, $alt) { return add_endpoint($_, $rec->{kind}, '-') if exists $unix->{$_} }
         note('outside reach', $rec->{file});
         return '-';
     }
@@ -428,6 +454,10 @@ sub record_endpoint {
     add_endpoint($_, $rec->{kind}, $host) for @kept;
     return $kept[0];
 }
+
+# A record with none of these says nothing; one with a host but no secret names an endpoint
+# (a Redis without a password, say) and is no source.
+my @FIELDS = qw(user pass host socket);
 
 sub records {
     my @recs;
@@ -450,22 +480,79 @@ sub records {
     $_->{order} = $n++ for @recs;
     return sort { $RANK{$a->{kind}} <=> $RANK{$b->{kind}} || $a->{file} cmp $b->{file}
                   || $a->{order} <=> $b->{order} }
-        grep { $_->{engine} eq $ENGINE && (length($_->{user} // '') || length($_->{pass} // '')) }
-        @recs;
+        grep { $_->{engine} eq $ENGINE && grep { length } map { $_ // '' } @$_{@FIELDS} } @recs;
 }
 
-# Endpoints and sources; each source keeps its secret in memory for the login half.
+
+sub secret_less { return !length($_[0]{user} // '') && !length($_[0]{pass} // '') }
+
+# The management port: rabbitmq.conf `management.tcp.port` (or the legacy
+# `management.listener.port`), else 15672.
+sub rabbit_port {
+    my $text = read_source('/etc/rabbitmq/rabbitmq.conf') // return 15672;
+    for my $key ('management.tcp.port', 'management.listener.port') {
+        next unless $text =~ /^\s*\Q$key\E\s*=\s*([0-9]{1,5})\s*$/m;
+        return $1 if $1 >= 1 && $1 <= 65535;
+    }
+    return 15672;
+}
+
+sub is_loop { return $_[0] =~ /^(?:127\.[0-9.]+|\[::1\]):[0-9]+\z/ }
+
+# The pid owning each wanted socket inode, from the /proc/<pid>/fd links (root reads all).
+sub socket_owners {
+    my $want = shift;
+    my %owner;
+    return %owner if excluded('/proc');
+    opendir my $dh, "$ROOT/proc" or return %owner;
+    for my $pid (sort { $a <=> $b } grep { /^[0-9]+\z/ } readdir $dh) {
+        opendir my $fds, "$ROOT/proc/$pid/fd" or next;
+        for my $fd (grep { /^[0-9]+\z/ } readdir $fds) {
+            my $link = readlink "$ROOT/proc/$pid/fd/$fd" // next;
+            $owner{$1} //= $pid if $link =~ /^socket:\[([0-9]+)\]\z/ && $want->{$1};
+        }
+        closedir $fds;
+    }
+    closedir $dh;
+    return %owner;
+}
+
+# Servers, each a list of addresses: a socket and a loopback listener that one process owns
+# are one server (noted `same server`); without that evidence endpoints stay apart.
+sub servers {
+    my @local = grep { $_->[1] =~ m{^/} || is_loop($_->[1]) } @endpoints;
+    my %want = map { $_ => 1 } map { @{$INODES{$_->[1]} // []} } @local;
+    my %owner = (grep { $_->[1] =~ m{^/} } @local) && (grep { $_->[1] !~ m{^/} } @local)
+        ? socket_owners(\%want) : ();
+    my (@servers, %by_pid);
+    for my $address (map { $_->[1] } @endpoints) {
+        my $local = $address =~ m{^/} || is_loop($address);
+        my ($pid) = grep { defined } map { $owner{$_} } $local ? @{$INODES{$address} // []} : ();
+        if (defined $pid && $by_pid{$pid}) {
+            push @{$by_pid{$pid}{addresses}}, $address;
+            note('same server', $address);
+            next;
+        }
+        push @servers, {addresses => [$address]};
+        $by_pid{$pid} = $servers[-1] if defined $pid;
+    }
+    return \@servers;
+}
+
+# Endpoints, sources and servers; each source keeps its secret in memory for the login half.
 sub discover {
     my %unix;
     for (read_lines('/proc/net/unix')) {
         my @f = split ' ';
-        $unix{$f[7]} = 1 if @f >= 8 && $f[3] eq '00010000';
+        $unix{$f[7]} = $f[6] if @f >= 8 && $f[3] eq '00010000';
     }
+    $PORT{rabbitmq} = rabbit_port() if $ENGINE eq 'rabbitmq';
     @NETS = on_link();
     listeners(\%unix);
     my (@sources, %dup);
     for my $rec (records()) {
         $rec->{address} = record_endpoint($rec, \%unix);
+        next if secret_less($rec);
         my $key = join "\0", map { $_ // '' } @$rec{qw(kind file user pass address)};
         push @sources, $rec unless $dup{$key}++;
     }
@@ -480,7 +567,7 @@ sub discover {
     my @first = grep { $RANK{$_->{kind}} < $RANK{'guest'} } @sources;
     my @rest = grep { $RANK{$_->{kind}} >= $RANK{'guest'} } @sources;
     return (\@endpoints, [@admin[grep { $admin[$_]{kind} ne 'guest' } 0 .. $#admin], @first,
-                          (grep { $_->{kind} eq 'guest' } @admin), @rest]);
+                          (grep { $_->{kind} eq 'guest' } @admin), @rest], servers());
 }
 
 sub esc { my $s = shift // '-'; $s =~ s/([\\\t\n\r])/sprintf '\\x%02x', ord $1/ge; $s }
@@ -496,4 +583,532 @@ sub print_discovery {
     print join("\t", $_->[0], esc($_->[1])), "\n" for @notes;
 }
 
-print_discovery(discover());
+# The login half.
+
+# Runs code under an alarm of LIMIT seconds; false when it timed out or died. The unsafe
+# handler interrupts a blocking call (connect, read, getaddrinfo).
+sub timed {
+    my ($limit, $code) = @_;
+    my $old = POSIX::SigAction->new;
+    POSIX::sigaction(SIGALRM, POSIX::SigAction->new(sub { die "timeout\n" }), $old);
+    my $ok = eval { alarm $limit; $code->(); alarm 0; 1 };
+    alarm 0;
+    POSIX::sigaction(SIGALRM, $old);
+    return $ok;
+}
+
+sub split_address {
+    my $address = shift;
+    return $address =~ /^\[(.+)\]:([0-9]+)\z/ || $address =~ /^(.+):([0-9]+)\z/ ? ($1, $2) : ();
+}
+
+# The address a source logs in at on one server, or undef when the source does not apply.
+# A source naming a host outside this server never applies: its secret goes nowhere else.
+sub login_address {
+    my ($src, $srv) = @_;
+    my @addr = @{$srv->{addresses}};
+    my ($sock) = grep { m{^/} } @addr;
+    my ($loop) = grep { is_loop($_) } @addr;
+    my $kind = $src->{kind};
+    return $sock if $kind eq 'socket' || $kind eq 'peer';
+    return $loop if $kind eq 'guest';
+    return $addr[0] if $kind eq 'none';
+    my $named = $src->{address} // '-';
+    if ($named ne '-') {
+        return undef unless grep { $_ eq $named } @addr;
+        # MySQL's `localhost` means the socket: its accounts are 'user'@'localhost'.
+        return $ENGINE eq 'mysql' && ($src->{host} // '') eq 'localhost' && $sock || $named;
+    }
+    return undef if length($src->{host} // '') || length($src->{socket} // '');
+    return $ENGINE eq 'postgres' ? $loop // $sock : $sock // $loop;
+}
+
+# An option-file value, quoted; undef when it cannot be written safely.
+sub cnf_value {
+    my $v = shift;
+    return undef if $v =~ /[\n\r\0]/;
+    $v =~ s/\\/\\\\/g;
+    $v =~ s/\t/\\t/g;
+    return $v !~ /"/ ? qq{"$v"} : $v !~ /'/ ? qq{'$v'} : undef;
+}
+
+# The attempts for one server in source order, and the sources left out with a reason.
+sub attempts {
+    my ($srv, $sources) = @_;
+    my (@plan, @skipped);
+    for my $src (@$sources) {
+        my $address = login_address($src, $srv) // next;
+        my $why = $src->{kind} =~ /^(?:socket|peer)\z/ && $> != 0 ? 'needs root'
+            : $src->{kind} eq 'peer' && !defined getpwnam('postgres') ? 'no postgres user'
+            : $ENGINE eq 'mysql' && grep({ defined($_) && !defined(cnf_value($_)) }
+                                         @$src{qw(user pass)}) ? 'not usable'
+            : undef;
+        if ($why) {
+            push @skipped, [$src->{kind}, $src->{file}, $why];
+        } else {
+            push @plan, {src => $src, address => $address};
+        }
+    }
+    return (\@plan, \@skipped);
+}
+
+sub base_env { return (PATH => $ENV{PATH} // '/usr/bin:/bin', LC_ALL => 'C',
+                       HOME => '/nonexistent') }
+
+sub find_client {
+    my $name = shift;
+    for my $dir (grep { m{^/} } split /:/, $ENV{PATH} // '') {
+        return "$dir/$name" if -f "$dir/$name" && -x _;
+    }
+    return undef;
+}
+
+# mysql reads user and secret from an inherited pipe: argv [client, args], env, option file.
+sub mysql_call {
+    my ($client, $try) = @_;
+    my ($src, $address) = @$try{qw(src address)};
+    my $user = $src->{kind} eq 'socket' ? 'root' : $src->{user};
+    my $cnf = "[client]\n";
+    $cnf .= 'user=' . cnf_value($user) . "\n" if length($user // '');
+    $cnf .= 'password=' . cnf_value($src->{pass}) . "\n" if length($src->{pass} // '');
+    if ($address =~ m{^/}) {
+        $cnf .= "socket=$ROOT$address\n";
+    } else {
+        my ($host, $port) = split_address($address);
+        $cnf .= "host=$host\nport=$port\n";
+    }
+    # -n flushes after each statement, so the READ ONLY gate can be read back in time.
+    return ([$client, '--defaults-file=/dev/fd/%FD%', '--no-auto-rehash', '-N', '-B', '-n',
+             '--force', '--connect-timeout=5'], {base_env()}, $cnf, undef);
+}
+
+# psql gets its secret in PGPASSWORD (libpq takes no pgpass that is not a regular file);
+# peer auth runs as the postgres user, switched with setuid, never su (a PAM session).
+sub pg_call {
+    my ($client, $try) = @_;
+    my ($src, $address) = @$try{qw(src address)};
+    my ($host, $port) = $address =~ m{^(/.*)/\.s\.PGSQL\.([0-9]+)\z} ? ("$ROOT$1", $2)
+        : split_address($address);
+    my %env = (base_env(), PGHOST => $host, PGPORT => $port, PGDATABASE => 'postgres',
+               PGCONNECT_TIMEOUT => 5,
+               PGOPTIONS => '-c default_transaction_read_only=on -c statement_timeout=5s');
+    my $user = $src->{kind} eq 'peer' ? 'postgres' : $src->{user};
+    $env{PGUSER} = $user if length($user // '');
+    $env{PGPASSWORD} = $src->{pass} if length($src->{pass} // '');
+    my $uid = $src->{kind} eq 'peer' ? [(getpwnam 'postgres')[2, 3]] : undef;
+    # -w: never prompt; without it psql would read a stdin line as the password.
+    return ([$client, '-X', '-q', '-w', '-A', '-t', '-F', "\t"], \%env, undef, $uid);
+}
+
+# One client run: statements on stdin, stdout and stderr read together under the alarm.
+# INPUT is [gate, rest]: a gate (MySQL's READ ONLY and the `## preamble` marker) goes
+# first; the rest follows only when nothing came back before the marker.
+# Returns (status, text): status `done`, `refused`, `timeout` or `fail` (no process).
+sub run_client {
+    my ($argv, $env, $input, $cnf, $uid) = @_;
+    my ($gate, $rest) = @$input;
+    my @argv = @$argv;
+    pipe(my $in_r, my $in_w) && pipe(my $out_r, my $out_w) or return ('fail', '');
+    my $cnf_r;
+    if (defined $cnf) {    # a few hundred bytes: the pipe buffer holds them all
+        pipe($cnf_r, my $cnf_w) or return ('fail', '');
+        my $n = syswrite $cnf_w, $cnf;
+        close $cnf_w;
+        return ('fail', '') unless defined $n && $n == length $cnf && fcntl $cnf_r, F_SETFD, 0;
+        my $fd = fileno $cnf_r;
+        s/%FD%/$fd/ for @argv;
+    }
+    my $pid = fork;
+    return ('fail', '') unless defined $pid;
+    if (!$pid) {
+        POSIX::dup2(fileno $in_r, 0);
+        POSIX::dup2(fileno $out_w, 1);
+        POSIX::dup2(fileno $out_w, 2);
+        if ($uid) {    # real, effective and saved ids all move: gid, then groups, then uid
+            POSIX::setgid($uid->[1]);
+            $) = "$uid->[1] $uid->[1]";
+            POSIX::setuid($uid->[0]);
+            POSIX::_exit(126) if $( != $uid->[1] || (split ' ', $))[0] != $uid->[1]
+                || $< != $uid->[0] || $> != $uid->[0];
+        }
+        $SIG{PIPE} = 'DEFAULT';
+        %ENV = %$env;
+        exec { $argv[0] } @argv or POSIX::_exit(127);
+    }
+    close $in_r;
+    close $out_w;
+    close $cnf_r if $cnf_r;
+    # Statements are small (no pipe-buffer deadlock); a client that quit gives EPIPE.
+    my ($text, $status, $open) = ('', 'done', 1);
+    my $read = sub { length $text < $MAX_OUT && sysread $out_r, $text, 65536, length $text };
+    my $ok = timed($ALARM, sub {
+        if (defined $gate) {
+            syswrite $in_w, $gate;
+            until ($text =~ /^## preamble$/m) { $read->() or last }
+            my ($before) = $text =~ /\A(.*?)^## preamble$/ms;
+            if (defined $before && $before =~ /\S/) {
+                $status = 'refused';    # end the session: nothing more is sent
+            } elsif (defined $before) {
+                syswrite $in_w, $rest;
+            }
+        } else {
+            syswrite $in_w, $rest;
+        }
+        close $in_w;
+        $open = 0;
+        1 while $read->();
+    });
+    close $in_w if $open;
+    close $out_r;
+    kill SIGKILL, $pid if !$ok || length $text >= $MAX_OUT;
+    waitpid $pid, 0;
+    return ($ok ? $status : 'timeout', $text);
+}
+
+# [gate, rest] for run_client. MySQL's gate is READ ONLY alone, then the marker (the name
+# `preamble` is reserved); its limits follow, the one the server family lacks is refused.
+sub sql_input {
+    my $names = shift;
+    my $gate = $PREAMBLE{$ENGINE}
+        ? join('', map { "$_;\n" } @{$PREAMBLE{$ENGINE}}, "SELECT '## preamble'") : undef;
+    return [$gate, join '', map { "$_;\n" } @{$LIMITS{$ENGINE} // []},
+            map { ("SELECT '## $_'", @{$QUERIES{$ENGINE}{$_}}) } @$names];
+}
+
+# The parts of a client's text, split at the expected markers in order; text before the
+# first marker (the preamble's replies) is dropped.
+sub sql_parts {
+    my ($text, $names) = @_;
+    my ($i, @parts) = (0);
+    for my $line (split /\n/, $text) {
+        if ($i < @$names && $line eq "## $names->[$i]") {
+            push @parts, [$names->[$i++], ''];
+        } elsif (@parts) {
+            $parts[-1][1] .= "$line\n";
+        }
+    }
+    return \@parts;
+}
+
+# MySQL and PostgreSQL: one client per attempt, the first that reaches the markers wins.
+sub sql_session {
+    my ($plan, $names, $client) = @_;
+    my $failed = 0;
+    for my $try (@$plan) {
+        last if $failed >= $CAP;
+        my @call = $ENGINE eq 'mysql' ? mysql_call($client, $try) : pg_call($client, $try);
+        my ($status, $text) = run_client($call[0], $call[1], sql_input($names), @call[2, 3]);
+        return {failed => $failed, reason => 'client failed'} if $status eq 'fail';
+        return {%$try, failed => $failed, reason => 'read-only session refused'}
+            if $status eq 'refused';
+        if ($text =~ /^## \Q$names->[0]\E$/m) {
+            return {%$try, failed => $failed, parts => sql_parts($text, $names),
+                    cut => $status ne 'done'};
+        }
+        $failed++;
+        return {failed => $failed, reason => 'timeout'} if $status eq 'timeout';
+    }
+    return {failed => $failed, reason => $failed ? 'login failed' : 'no credential'};
+}
+
+# Buffered socket reads: {sock, buf}. Each returns undef at end of stream or past the cap.
+sub io_fill {
+    my $io = shift;
+    return 0 if length $io->{buf} >= $MAX_OUT;
+    return sysread($io->{sock}, $io->{buf}, 65536, length $io->{buf}) || 0;
+}
+
+sub io_until {
+    my ($io, $sep) = @_;
+    my $at;
+    until (($at = index $io->{buf}, $sep) >= 0) { io_fill($io) or return undef }
+    my $text = substr $io->{buf}, 0, $at;
+    substr($io->{buf}, 0, $at + length $sep, '');
+    return $text;
+}
+
+sub io_bytes {
+    my ($io, $n) = @_;
+    return undef if $n > $MAX_OUT;
+    while (length $io->{buf} < $n) { io_fill($io) or return undef }
+    return substr($io->{buf}, 0, $n, '');
+}
+
+sub send_all {
+    my ($sock, $data) = @_;
+    while (length $data) {
+        my $n = syswrite $sock, $data;
+        return 0 unless $n;
+        substr($data, 0, $n, '');
+    }
+    return 1;
+}
+
+# A connected stream socket to an address (unix path, ip:port or [ip6]:port), or undef.
+sub connect_to {
+    my $address = shift;
+    my ($family, $sockaddr);
+    if ($address =~ m{^/}) {
+        ($family, $sockaddr) = (AF_UNIX, pack_sockaddr_un("$ROOT$address"));
+    } else {
+        my ($host, $port) = split_address($address);
+        $family = $host =~ /:/ ? AF_INET6 : AF_INET;
+        my $raw = inet_pton($family, $host) // return undef;
+        $sockaddr = $family == AF_INET ? pack_sockaddr_in($port, $raw)
+            : pack_sockaddr_in6($port, $raw);
+    }
+    socket(my $sock, $family, SOCK_STREAM, 0) or return undef;
+    connect($sock, $sockaddr) or return undef;
+    return {sock => $sock, buf => ''};
+}
+
+# One RESP2 command and its reply: {type => '+', '-', ':', '$' or '*', value}, or undef.
+sub resp {
+    my ($io, @args) = @_;
+    send_all($io->{sock}, '*' . @args . "\r\n" . join '', map { '$' . length($_) . "\r\n$_\r\n" }
+             @args) or return undef;
+    return resp_read($io);
+}
+
+sub resp_read {
+    my $io = shift;
+    my $line = io_until($io, "\r\n") // return undef;
+    my ($type, $rest) = (substr($line, 0, 1), substr($line, 1));
+    return {type => $type, value => $rest} if $type =~ /^[-+:]\z/;
+    return undef unless $type =~ /^[\$*]\z/ && $rest =~ /^(?:-1|[0-9]{1,9})\z/;
+    return {type => $type, value => undef} if $rest eq '-1';
+    if ($type eq '$') {
+        my $data = io_bytes($io, $rest + 2) // return undef;
+        return {type => $type, value => substr $data, 0, $rest};
+    }
+    my @items;
+    for (1 .. $rest) { push @items, resp_read($io) // return undef }
+    return {type => $type, value => \@items};
+}
+
+sub render {
+    my $reply = shift;
+    return join '', map { render($_) } @{$reply->{value}} if ref $reply->{value};
+    return '' unless defined $reply->{value};
+    my $text = ($reply->{type} eq '-' ? '-' : '') . $reply->{value};
+    $text =~ s/\r\n/\n/g;
+    return $text =~ /\n\z/ ? $text : "$text\n";
+}
+
+# Redis: one connection. `INFO server` first (source `none`); on -NOAUTH, `AUTH` with each
+# further source on the same connection. Every try counts toward the cap.
+sub redis_session {
+    my ($plan, $names, undef, $srv) = @_;
+    my $address = $srv->{addresses}[0];
+    my ($failed, $result, %cache) = (0);
+    my $ok = timed($ALARM, sub {
+        my $io = connect_to($address)
+            // return $result = {failed => 0, reason => 'connection failed'};
+        for my $try (@$plan) {
+            last if $failed >= $CAP;
+            my $src = $try->{src};
+            my @cmd = $src->{kind} eq 'none' ? (split ' ', $QUERIES{redis}{version}[0])
+                : ($LOGIN{redis}[0], length($src->{user} // '') ? $src->{user} : (),
+                   $src->{pass} // '');
+            my $reply = resp($io, @cmd)
+                // return $result = {failed => $failed, reason => 'connection failed'};
+            # Only -NOAUTH asks for a password; any other refusal sends no secret.
+            return $result = {failed => $failed, reason => 'INFO refused'}
+                if $src->{kind} eq 'none' && $reply->{type} eq '-' && $reply->{value} !~ /^NOAUTH/;
+            if ($reply->{type} eq '-') { $failed++; next }
+            $cache{$QUERIES{redis}{version}[0]} = $reply if $src->{kind} eq 'none';
+            $result = {%$try, address => $address, failed => $failed, parts => []};
+            for my $name (@$names) {
+                my $body = '';
+                for my $command (@{$QUERIES{redis}{$name}}) {
+                    my $r = $cache{$command} // resp($io, split ' ', $command)
+                        // return $result->{cut} = 1;
+                    $body .= render($r);
+                }
+                push @{$result->{parts}}, [$name, $body];
+            }
+            return;
+        }
+        $result = {failed => $failed, reason => $failed ? 'login failed' : 'no credential'};
+    });
+    return timed_out($result, $failed, $ok);
+}
+
+# The result after a timed session: what it got, marked cut, or a timeout before login.
+sub timed_out {
+    my ($result, $failed, $ok) = @_;
+    return $result if $ok && $result;
+    return {%$result, cut => 1} if $result && $result->{parts};
+    return {failed => $failed, reason => $ok ? 'connection failed' : 'timeout'};
+}
+
+# One HTTP/1.1 GET on a kept connection, reconnecting when the server closed it.
+sub http_get {
+    my ($http, $path, $auth) = @_;
+    $http->{io} //= connect_to($http->{address}) // return ();
+    my $request = "GET $path HTTP/1.1\r\nHost: $http->{address}\r\nAuthorization: Basic $auth"
+        . "\r\nAccept: application/json\r\n\r\n";
+    send_all($http->{io}{sock}, $request) or return ();
+    my $io = $http->{io};
+    my $head = io_until($io, "\r\n\r\n") // return ();
+    my ($status) = $head =~ m{\AHTTP/1\.[01] ([0-9]{3})} or return ();
+    my %h;
+    $h{lc $1} = $2 while $head =~ /^([A-Za-z-]+):[ \t]*(.*?)[ \t]*$/mg;
+    my $body = '';
+    if (($h{'transfer-encoding'} // '') =~ /chunked/i) {
+        while (1) {
+            my $size = io_until($io, "\r\n") // return ();
+            return () unless $size =~ /^([0-9A-Fa-f]{1,7})(?:;.*)?\z/;
+            my $n = hex $1;
+            last if $n == 0;
+            my $chunk = io_bytes($io, $n + 2) // return ();
+            $body .= substr $chunk, 0, $n;
+        }
+        1 while length(io_until($io, "\r\n") // return ());    # trailers up to the blank line
+    } elsif (($h{'content-length'} // '') =~ /^[0-9]{1,9}\z/) {
+        $body = io_bytes($io, $h{'content-length'}) // return ();
+    } else {
+        1 while io_fill($io);
+        ($body, $io->{buf}, $h{connection}) = ($io->{buf}, '', 'close');
+    }
+    if (lc($h{connection} // '') eq 'close') {
+        close $io->{sock};
+        delete $http->{io};
+    }
+    return ($status, $body);
+}
+
+# RabbitMQ: the management API with Basic auth. 401 or 403 is a failed attempt; 404 on the
+# first path means the management plugin is off.
+sub rabbit_session {
+    my ($plan, $names, undef, $srv) = @_;
+    my ($address) = grep { !m{^/} } @{$srv->{addresses}};
+    my $http = {address => $address};
+    my ($failed, $result, %cache) = (0);
+    my $first = $QUERIES{rabbitmq}{version}[0];
+    my $ok = timed($ALARM, sub {
+        for my $try (@$plan) {
+            last if $failed >= $CAP;
+            my $src = $try->{src};
+            my $auth = encode_base64(($src->{user} // '') . ':' . ($src->{pass} // ''), '');
+            my ($status, $body) = http_get($http, $first, $auth);
+            return $result = {failed => $failed, reason => 'connection failed'}
+                unless defined $status;
+            return $result = {failed => $failed, reason => 'management API absent'}
+                if $status eq '404';
+            if ($status ne '200') { $failed++; next }
+            $cache{$first} = $body;
+            $result = {%$try, failed => $failed, parts => []};
+            for my $name (@$names) {
+                my $text = '';
+                for my $path (@{$QUERIES{rabbitmq}{$name}}) {
+                    my ($code, $got) = defined $cache{$path} ? ('200', $cache{$path})
+                        : http_get($http, $path, $auth);
+                    return $result->{cut} = 1 unless defined $code;
+                    $text .= $code eq '200' ? $got : "http $code";
+                    $text .= "\n" unless $text =~ /\n\z/;
+                }
+                push @{$result->{parts}}, [$name, $text];
+            }
+            return;
+        }
+        $result = {failed => $failed, reason => $failed ? 'login failed' : 'no credential'};
+    });
+    return timed_out($result, $failed, $ok);
+}
+
+my %SESSION = (mysql => \&sql_session, postgres => \&sql_session, redis => \&redis_session,
+               rabbitmq => \&rabbit_session);
+
+# The discovered secrets as one pattern, longest first: raw, JSON, `mysql -B` escaped and
+# percent-encoded, and the Basic token of user:secret. The public guest password stays.
+sub secret_pattern {
+    my %forms;
+    for my $src (grep { $_->{kind} ne 'guest' && length($_->{pass} // '') } @{shift()}) {
+        my $secret = $src->{pass};
+        $forms{$secret} = 1;
+        $forms{substr JSON::PP->new->allow_nonref->encode($secret), 1, -1} = 1;
+        my %esc = ("\\" => "\\\\", "\t" => "\\t", "\n" => "\\n", "\0" => "\\0");
+        $forms{$secret =~ s/([\\\t\n\0])/$esc{$1}/gr} = 1;
+        $forms{$secret =~ s/([^A-Za-z0-9._~-])/sprintf '%%%02X', ord $1/ger} = 1;
+        $forms{encode_base64(($src->{user} // '') . ":$secret", '')} = 1;
+    }
+    return undef unless %forms;
+    my $alt = join '|', map { quotemeta } sort { length $b <=> length $a || $a cmp $b } keys %forms;
+    return qr/(?:$alt)/;
+}
+
+# Prints the parts, each secret replaced by SECRET:redacted, then the count of replacements.
+# A line that looks like a part header is printed with a leading backslash.
+sub print_parts {
+    my ($parts, $pattern) = @_;
+    my $count = 0;
+    for (@$parts) {
+        my ($name, $body) = @$_;
+        $count += $body =~ s/$pattern/SECRET:redacted/g if $pattern;
+        print "## $name\n", map { /^## / ? "\\$_\n" : "$_\n" } split /\n/, $body;
+    }
+    print "## scrubbed\n$count\n";
+}
+
+sub query {
+    my ($servers, $sources, $names) = @_;
+    my $client = $CLIENT{$ENGINE} ? find_client($CLIENT{$ENGINE}) : '';
+    my $pattern = secret_pattern($sources);
+    for my $srv (@$servers) {
+        print "## endpoint $ENGINE ", esc($srv->{addresses}[0]), "\n";
+        if (!defined $client) {
+            print "## $ENGINE not queried: no client\n";
+            next;
+        }
+        my ($plan, $skipped) = attempts($srv, $sources);
+        my $r = $SESSION{$ENGINE}->($plan, $names, $client, $srv);
+        my @who = $r->{src} ? ($r->{src}{kind}, esc($r->{src}{file})) : ('-', '-');
+        print "## login\n", join("\t", @who, $r->{failed}, esc($r->{address})), "\n";
+        if (@$skipped) {
+            print "## not tried\n";
+            print join("\t", $_->[0], esc($_->[1]), $_->[2]), "\n" for @$skipped;
+        }
+        if (!$r->{parts}) {
+            print "## $ENGINE not queried: $r->{reason}\n";
+            next;
+        }
+        print_parts($r->{parts}, $pattern);
+        print "## rest not read: timeout\n" if $r->{cut};
+    }
+}
+
+# The constants an engine may send, for the reviewed-list test.
+sub constants {
+    my $engine = shift;
+    return (@{$PREAMBLE{$engine} // []}, @{$LIMITS{$engine} // []},
+            (map { @$_ } values %{$QUERIES{$engine} // {}}), @{$LOGIN{$engine} // []});
+}
+
+# Warnings and errors name a line, never a value: a message could quote a secret.
+sub line_of { return $_[0] =~ / line ([0-9]+)\.?\n?\z/ ? $1 : '?' }
+
+sub main {
+    my ($engine, $exclude, $mode, @names) = @_;
+    $SIG{__WARN__} = sub { print STDERR 'db.pl: warning at line ', line_of($_[0]), "\n" };
+    $SIG{__DIE__} = sub {
+        return if $^S;
+        print STDERR 'db.pl: error at line ', line_of($_[0]), "\n";
+        exit 3;
+    };
+    usage() unless defined $mode && $PORT{$engine // ''} && defined $exclude
+        && ($mode eq 'discover' && !@names
+            || $mode eq 'query' && @names && !grep { !$QUERIES{$engine}{$_} } @names);
+    # IM_DB_ROOT is for tests only: probes never set it, and sudo resets the environment.
+    ($ENGINE, $ROOT) = ($engine, ($ENV{IM_DB_ROOT} // '') =~ s{/+\z}{}r);
+    @EXCLUDE = grep { length } map { s{/+\z}{}r } split /\n/, $exclude;
+    $SIG{PIPE} = 'IGNORE';
+    my ($endpoints, $sources, $servers) = discover();
+    print_discovery($endpoints, $sources);
+    my %once;
+    query($servers, $sources, [grep { !$once{$_}++ } 'version', @names]) if $mode eq 'query';
+    return 0;
+}
+
+exit main(@ARGV) unless caller;
+1;

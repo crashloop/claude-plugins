@@ -496,7 +496,10 @@ def test_listed_mysql_statements_pass():
         'SELECT table_schema, engine, COUNT(*)' + tables + 'GROUP BY table_schema, engine',
         'SELECT table_schema, table_name, engine, table_rows, data_length, index_length' + tables
         + 'ORDER BY data_length + index_length DESC LIMIT 20',
-        "SELECT user, host FROM mysql.user WHERE host NOT IN ('localhost', '127.0.0.1', '::1')"}
+        "SELECT user, host FROM mysql.user WHERE host NOT IN ('localhost', '127.0.0.1', '::1')",
+        # The sidecar's session preamble and version query (svc/db.pl).
+        'SET SESSION TRANSACTION READ ONLY', 'SET SESSION max_execution_time=5000',
+        'SET SESSION max_statement_time=5', 'SELECT VERSION(), @@server_uuid'}
     for stmt in listed:
         body = f'mysql --no-defaults -N -B -e "{stmt}"'
         assert problems(body) == [], stmt
