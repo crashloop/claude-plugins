@@ -1,0 +1,15 @@
+## files
+40320 2026-11-27 09:12:03.000000000 +0100 /var/log/wtmp
+11520 2026-11-01 00:00:01.000000000 +0100 /var/log/wtmp.1
+## last
+deploy   pts/0        192.0.2.10       Sat Oct 31 08:00:00 2026 - Sat Oct 31 09:30:12 2026  (01:30)
+
+wtmp.1 begins Thu Oct  1 00:00:02 2026
+deploy   pts/0        192.0.2.10       Fri Nov 27 09:12:03 2026   still logged in
+alice    pts/1        198.51.100.7     Thu Nov 26 08:00:00 2026 - Thu Nov 26 09:30:12 2026  (01:30)
+root     tty1         0.0.0.0          Wed Nov 25 07:00:00 2026 - crash                    (1+02:00)
+reboot   system boot  0.0.0.0          Mon Nov  2 06:00:00 2026   still running
+
+wtmp begins Sun Nov  1 00:00:01 2026
+## who
+deploy   pts/0        2026-11-27 09:12   .          4321 (192.0.2.10)

@@ -1,0 +1,12 @@
+## passwd
+root:0:0:/root:/bin/bash
+daemon:1:1:/usr/sbin:/usr/sbin/nologin
+sync:4:65534:/bin:/bin/sync
+www-data:33:33:/var/www:/usr/sbin/nologin
+backup:34:34:/var/backups:/bin/false
+deploy:1000:1000:/home/deploy:/bin/bash
+alice:1001:27:/home/alice:/bin/zsh
+guest:1002:1002:/home/guest:
+## groups
+sudo:x:27:deploy
+docker:x:998:deploy,alice
