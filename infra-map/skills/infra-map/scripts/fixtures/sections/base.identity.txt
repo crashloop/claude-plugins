@@ -1,0 +1,23 @@
+## hostname kernel
+web1
+## hostname file
+web1
+## os-release
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm)"
+ID=debian
+## kernel
+Linux 6.1.0-18-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 (2024-02-01) x86_64
+## boot
+btime 1795680000
+123456.78 234567.89
+## cores
+4
+## clock
+2026-11-27T10:00:01+0100 CET
+2026-11-27T09:00:01Z
+## zone
+Europe/Paris
+/usr/share/zoneinfo/Europe/Paris

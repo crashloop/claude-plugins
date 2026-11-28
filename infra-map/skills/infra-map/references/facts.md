@@ -1,0 +1,180 @@
+# facts.json contract
+
+`scripts/facts.py RUN_DIR` reads a run folder (`references/collect.md`) and writes
+`RUN_DIR/facts.json`, mode 0600. It is secret like the bundles: never quote it.
+
+```sh
+python3 -I scripts/facts.py RUN_DIR [--lookups] [--refresh] [--previous STAMP] [--strict]
+```
+
+Exit 0 done; 2 bad arguments, an unreadable run or a quarantined run (nothing written);
+5 parse errors recorded (facts still written). `--strict` re-raises parser exceptions.
+`--lookups`, `--refresh` and `--previous` are accepted and do nothing yet: every `lookups`
+entry is `off` and no `changes.json` is written.
+
+## Document (schema 1)
+
+`sort_keys`, `indent=1`:
+
+```
+{schema: 1, target: id, run: stamp, collected: "YYYY-MM-DDTHH:MM:SSZ", profile,
+ hosts: {<host id>: {reached: boolean, privilege: "root"|"sudo"|"none"|null}},
+ facts: {<fact id>: {type, src, data: {...}}},
+ errors: [{host, target, probe, line: integer|null, error: string}],
+ lookups: {<osv|endoflife|crtsh|whois|geoip>: {status: "ok"|"cached"|"error"|"off",
+           fetched: ISO|null, error: string|null, queries: integer}}}
+src: {host?, target?: "host"|"container:<name>", probes?: [probe id],
+      outside?: true, lookup?: name, supplied?: true}
+```
+
+- `collected` is the run's stamp; all probes of a run share it. Per-probe durations are in
+  the `coverage:` facts.
+- `error` is an exception class name or a parser's fixed text, never a value. `host` and
+  `target` are null for an error of the outside pass.
+- `target.json` is read from `RUN_DIR/../../target.json` (runs live at
+  `TARGET_DIR/runs/<stamp>/`).
+
+## Ids
+
+`<type>:<scope>/<key segments>`. Scope is `<host>` or `<host>/<container>`; types without a
+host start at the key. Key segments are percent-encoded except `A-Za-z0-9._~:@+=,-`; a final
+absolute path is kept as written: `mount:web/app//var/www`. Each type has a fixed number of
+key segments (`facts.TYPES`); `fact_id` raises on another number. A probe reading a set of
+files is keyed by its main file (`log_summary:S//var/log/auth.log`).
+
+## Driver
+
+- Hosts by id; per host the `host` target first, then containers by name; per target
+  `base.identity` first (the clock), then `base.listeners`, then the other probes by id.
+  `net/outside.json` (when present) and supplied inputs after all hosts.
+- A section whose status is not `ok` is still parsed when it has text. Its coverage fact has
+  `partial: true` when reason is `cut`, status `timeout`, or the stream ended inside it.
+- Merging: several probes may feed one fact. `merge` sets data keys (nested objects key by
+  key) and appends the probe to `src.probes`; one key set to two values raises.
+- A parser raises `ParseError(line, what)` with fixed text; any other exception is recorded
+  by class name. The section's facts added before it stay.
+- Log times are host-local `YYYY-MM-DDTHH:MM:SS` without offset. `HostClock.syslog_time`
+  gives a syslog stamp the latest year that does not put it more than a day after the
+  clock that `base.identity` read (later probes run after it). A container uses its own
+  identity clock, else the host's.
+- After a host's targets are parsed, each `container:H/C` fact whose `container:C` target
+  exists and has no `streamed` key gets `streamed: true`.
+
+## Facts the core writes
+
+- `host:H`: reached (`run.json`), names, addresses (`target.json`); for every host of
+  `target.json`, outside-only too
+- `coverage:S/<probe>`: status, reason, rc, ms, bytes, parsed (`ok`, `none`, `error`),
+  partial, notes; for each section and each `coverage.json` entry
+- `supplied:<id>`: statement, note, file (`target.json`), sha256, bytes (`run.json`); null
+  when absent
+
+`notes` holds every part header containing `unsupported`, `not read`, `not queried` or
+`skipped`, then each `ctx.note(text)` of the parser.
+
+## Record types
+
+`S` is the scope. Fields are the minimum; each parser module lists what it fills below.
+
+- `host:H`: reached, names, addresses, hostname, os {id, version_id, pretty}, kernel
+  {release, version, machine}, boot, uptime_s, cores, mem_bytes, swap_bytes, load [3], zone,
+  utc_offset, clock, tools {name: path or null}, sysctl {}, nameservers, default_route
+- `container:H/C`: name, image, image_id, state, created, started, restart, networks {name:
+  ip}, ports [{host_ip, host_port, port, proto}], mounts [{type, source, destination, rw}],
+  env_names, size_rw, cpu_pct, mem_bytes, os, streamed
+- `image:H/<12 hex>`: tags, size, created (always null), containers
+- `volume:H/<name>`: size, links
+- `network:H/<name>`: driver, subnet, gateway, containers
+- `docker:H`: client, server, components {}, daemon {}
+- `interface:S/<name>`: addresses [cidr], state, rx_bytes, tx_bytes
+- `listener:S/<proto>/<port>`: proto, port, addresses [], process, user
+- `connection:S/<process>/<peer>/<side>/<port>`: process, peer, side, port, count
+- `firewall:S/<tool>/<table>/<chain>`: tool, table, chain, policy, rules [text]
+- `package:S/<name>`: version, source, source_version, status, manager
+- `pkg_history:S`: events [{start, end, command, install, upgrade, remove}]
+- `user:S/<name>`: uid, gid, home, shell, can_login, groups [], empty_password
+- `sudoers:S`: rules [{file, line}], changed {file: time}
+- `key:S/<fingerprint or ->/<file#line>`: file, owner_uid, user, type, bits, fingerprint,
+  options
+- `sshd:S`: running, settings {}
+- `login:S/<user>/<method>/<source>`: user, method, source, count
+- `log_summary:S//<path>`: kind, files, bytes, first, last, lines, counts {}, traffic {}
+- `sessions:S`: files [{path, bytes, modified}], logins [{user, tty, source, start, end}],
+  current []
+- `history:S//<path>`: owner_uid, bytes, modified, lines []
+- `job:S/<kind>/<12 hex of sha256 of source and line>`: kind (cron, timer, at, anacron),
+  schedule, user, command, file
+- `unit:S/<manager>/<name>`: manager, state, enabled, command, user, packaged
+- `process:S/<user>/<command>`: user, command, count, cpu_pct, mem_bytes
+- `metric:S/<name>`: name, values {}
+- `disk:H/<name>`: size, model, serial, rotational, children [], smart {health,
+  power_on_hours, reallocated, pending, uncorrectable, temperature, errors, self_test}
+- `array:H/<name>`: level, state, size, devices [{name, state}], degraded, sync,
+  kernel_lines []
+- `lvm:H/<vg>`: size, free, pvs [], lvs [{name, size}]
+- `mount:S//<path>`: source, fstype, options
+- `filesystem:S//<path>`: source, fstype, size, used, avail, inodes, inodes_used
+- `dir_size:S//<path>`: bytes
+- `file_summary:S`: files, bytes, by_folder {}, largest [], newest []
+- `nginx:S`: version, configure [], files []
+- `vhost:S/<12 hex of file and line>`: file, listen [], names [], root, ssl,
+  ssl_certificate, ssl_certificate_key, proxy_pass [], fastcgi_pass [], locations [],
+  includes []
+- `certificate:S//<path>`; outside `certificate:<name>/<address>`: subject, issuer,
+  not_before, not_after, names, sha256, key_mode, key_owner
+- `php:S`: version, modules [], settings {}, pools [{name, listen, user}]
+- `mysql:S`: version, schemas {name: bytes}, total_bytes, engines {}, largest [],
+  remote_accounts [], counters {}, credentials_needed
+- `rabbitmq:S`: version, vhosts [], users, queried
+- `vpn:S//<config path>`: proto, port, dev, server, options {}, hooks {}, status, clients,
+  bytes_received, bytes_sent, running
+- `rsyncd:S`: log_file, modules [{name, path, read_only, auth, hosts_allow}], secrets
+  [{path, mode}]
+- `check:S/<probe id>`: items [], count
+- `webroot:S//<path>`: php_files, php_recent, php_in_upload, hashes {path: sha256}
+- `coverage:S/<probe id>`: status, reason, rc, ms, bytes, parsed, partial, notes []
+- `hostname:<name>`: zone, addresses [], allowed, not_probed
+- `dns:<name>/<type>`: values [], resolver, nameserver, agree
+- `http:<name>/<address>/<scheme>`: status, location, server, title, hsts, cookies [],
+  body_bytes, body_sha256
+- `port:<address>/<proto>/<port>`: state, source ("listed", "inside")
+- `supplied:<id>`: statement, note, file, sha256, bytes
+- `vuln:S/<source package>/<vuln id>`: package, version, id, aliases [], summary, severity,
+  priority, fixed, published
+- `support:S/<product>`: product, version, cycle, lts, eol, eol_from, eoas_from, eoes_from,
+  latest, reason
+- `ct_name:<name>`: wildcard, first_seen, last_seen, certificates, in_target
+- `whois:<address or domain>`: kind ("address", "domain"), netname, org, country, cidr, asn,
+  registrar, expires, nameservers []
+- `geo:<address>`: country, subdivision, city
+
+`check:` items: each printed row is `{part: <part title>, text: <line>}`, plus named fields
+where the row has a fixed shape; a part holding one number (`## count`, `## total`) becomes
+`values {<part title>: int}` of the check fact instead of an item.
+
+## Writing a parser
+
+A module `scripts/parsers/<name>.py` registers one function per probe id; exactly one
+module registers each id:
+
+```python
+from facts import ParseError, parts
+from parsers import parser
+
+
+@parser('base.example')
+def example(section, ctx):
+    for part in parts(section.text):
+        ...
+        ctx.add('metric', (name,), {'name': name, 'values': values})
+```
+
+Tests: `scripts/test_parse_<name>.py`, fixtures `scripts/fixtures/sections/<probe
+id>[.<variant>].txt` (made-up data in the probe's output shape), with the conftest helpers
+`section`, `fixture_text`, `parse_sections` and `make_run`.
+
+## Parser modules
+
+One line per module: the probes it registers and the fields it fills.
+
+(none yet)
