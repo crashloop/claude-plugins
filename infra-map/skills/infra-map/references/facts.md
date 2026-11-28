@@ -232,3 +232,17 @@ One line per module: the probes it registers and the fields it fills.
   `daemon.json not read`, `daemon.json not JSON`). A container key is absent when its probe
   did not report that container. `published_ports(facts, host)` gives `(host_ip, proto,
   host_port)` of running containers.
+- `storage` (base.mounts, base.blockdev, storage.smart, storage.mdstat, storage.md_detail,
+  storage.lvm, storage.swap, deep.du): `mount` source, fstype, options (a path mounted
+  twice keeps the last); `filesystem` source, fstype, size, used, avail, inodes,
+  inodes_used (df KB to bytes, `-` to null); `disk` size, model, serial, rotational,
+  children [{name, type, size, fstype, mountpoint, parent}] (lsblk JSON only), smart
+  {state (`read`, `standby`, `unavailable`), health (`passed`, `failed`), power_on_hours,
+  reallocated, pending, uncorrectable, temperature, errors, self_test, NVMe media_errors};
+  `array` level, state, size, devices [{name, state}], degraded, sync (mdstat), detail
+  {state, raid_devices, active_devices, working_devices, failed_devices, spare_devices,
+  uuid, members [{number, raid_device, state, device}]}, kernel_lines (md_detail);
+  `check:S/storage.md_detail` kernel lines of no listed array; `lvm` size, free, pvs
+  [{name, size, free}], lvs [{name, size, attr}]; `metric:S/swap` values {total_bytes,
+  free_bytes, devices [{name, size, used}], fstab []}; `host.swap_bytes`; `dir_size`
+  bytes (the deeper start wins a shared path)

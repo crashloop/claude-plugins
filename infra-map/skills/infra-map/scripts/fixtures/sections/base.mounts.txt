@@ -1,0 +1,41 @@
+## mounts
+{
+   "filesystems": [
+      {
+         "target": "/",
+         "source": "/dev/md2",
+         "fstype": "ext4",
+         "options": "rw,relatime",
+         "children": [
+            {
+               "target": "/boot",
+               "source": "/dev/md0",
+               "fstype": "ext4",
+               "options": "rw,relatime"
+            },
+            {
+               "target": "/srv/shared data",
+               "source": "/dev/mapper/vg0-data",
+               "fstype": "xfs",
+               "options": "rw,noatime"
+            },
+            {
+               "target": "/proc",
+               "source": "proc",
+               "fstype": "proc",
+               "options": "rw,nosuid,nodev,noexec,relatime"
+            }
+         ]
+      }
+   ]
+}
+## space
+Filesystem           Type 1024-blocks      Used Available Capacity Mounted on
+/dev/md2             ext4   102687672  41075068  56353180      43% /
+/dev/md0             ext4     1011672    151268    791700      17% /boot
+/dev/mapper/vg0-data xfs   1952448512 976224256 976224256      50% /srv/shared data
+## inodes
+Filesystem             Inodes   IUsed    IFree IUse% Mounted on
+/dev/md2              6553600  412345  6141255    7% /
+/dev/md0                65536     350    65186    1% /boot
+/dev/mapper/vg0-data        -       -        -     - /srv/shared data

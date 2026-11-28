@@ -1,0 +1,13 @@
+## start /
+104857600	.
+52428800	var
+41943040	var/lib
+10485760	srv
+2048	srv/app data
+## start /var/lib/docker
+41943040	.
+31457280	overlay2
+## start /srv
+10485761	.
+2048	app data
+## start /home excluded
