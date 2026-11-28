@@ -40,6 +40,40 @@ After `facts.json` it writes `RUN_DIR/changes.json` (§ "changes.json"), mode 06
   `filesystem.avail`, `filesystem.inodes_used`, `disk.smart.power_on_hours`,
   `disk.smart.temperature`. Lookup facts compare like others.
 
+## Expectations (schema 1)
+
+`scripts/expect.py` checks a hand-written list, kept with the target, against `facts.json`:
+
+```sh
+python3 -I scripts/expect.py FACTS_JSON EXPECT_JSON [--json OUT]
+```
+
+```
+{schema: 1, baseline: "YYYY-MM-DD", items: [{id: slug, label, fact?: fact id |
+ select?: {type, scope?, where?: {data path: value}}, field?: dotted data path, expect,
+ match?: "equal" (default) | "prefix" | "contains" | "at_least", reach?: "out", reason?}]}
+```
+
+- Each item has exactly one of `fact` or `select`, except `reach: "out"` (never checked,
+  reported `out of reach`). Ids are unique slugs `[a-z0-9][a-z0-9._-]*`; `expect` is
+  required unless out of reach. Paths are dotted through objects only (`os.version_id`).
+- `select.scope` is compared with the scope of each fact's `src.host` and `src.target`
+  (`web`, `web/app`); a fact without `src.host` has none. `where` values are equal.
+- Without `field` the compared value is the number of selected facts (`equal` or
+  `at_least`, number `expect`); 0 selected with `expect` above 0 is `missing`.
+- With `field`: nothing selected, or a selected fact without the field, is `missing`;
+  every selected value matching is `matched`; any other is `drifted`. `prefix` needs a
+  string `expect` and a string value; `contains` holds an equal element (list) or a
+  substring (string); `at_least` compares numbers. Booleans never equal numbers.
+- Result per item `{id, label, status, found, expect}`, status `matched`, `drifted`,
+  `missing` or `out of reach`; `found` is the value (`fact`), the list of values in id
+  order (`select`), the count (no `field`) or null.
+- The printed table shows status, id and label (and the reason when out of reach), then
+  counts per status; never `found`. `--json OUT` writes the results, mode 0600: secret,
+  keep it under `runs/`. Exit 0 checked; 1 an item is `missing`; 2 bad arguments, an
+  unreadable file or a malformed spec (one `<item id>: <problem>` line each on stderr,
+  `items[N]` for an item without a usable id, `spec` for the document; nothing checked).
+
 ## Document (schema 1)
 
 `sort_keys`, `indent=1`:
