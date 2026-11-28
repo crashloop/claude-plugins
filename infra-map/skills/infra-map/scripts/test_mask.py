@@ -554,6 +554,36 @@ def test_pair_labels_are_not_credentials(line):
     assert run(line + '\n', mode='named') == line + '\n'
 
 
+@pytest.mark.parametrize('line', [
+    'alice:1000:1000:/home/alice:/bin/bash',
+    'root:0:0:/root:/bin/sh',
+    'nobody:65534:65534:/nonexistent:/usr/sbin/nologin',
+    'svc-backup:998:998::/bin/false',
+    'libkeyutils1:amd64\t1.6.3-2\tkeyutils\t1.6.3-2\tii ',
+    'libpam-pwquality:arm64\t1:1.4.5-1\tlibpwquality\t1:1.4.5-1\tii ',
+    'libsecret-1-0:i386\t0.20.5-3\tlibsecret\t0.20.5-3\tii ',
+])
+def test_passwd_lines_and_dpkg_rows_are_not_credentials(line):
+    for mode in ('named', 'full'):
+        assert run(line + '\n', mode=mode) == line + '\n'
+
+
+@pytest.mark.parametrize('line,secret', [
+    ('localhost:5432:appdb:appuser:PLANTED_p1', 'PLANTED_p1'),
+    ('*:*:*:postgres:PLANTED_p2', 'PLANTED_p2'),
+    ('db.example.org:5432:shop:shop_rw:PLANTED_p3\\:x', 'PLANTED_p3\\:x'),
+    ('192.0.2.7:6432:*:report:/PLANTED_p4', '/PLANTED_p4'),
+    ('api_key:PLANTED_k1', 'PLANTED_k1'),
+    ('secret:i386', 'i386'),
+    ('password:\tPLANTED_k2', 'PLANTED_k2'),
+    ('auth_token:PLANTED_k3\tsecond', 'PLANTED_k3\tsecond'),
+])
+def test_pgpass_lines_and_bare_colon_secrets_still_mask(line, secret):
+    want = line.replace(secret, secret_fp(secret), 1) + '\n'
+    for mode in ('named', 'full'):
+        assert run(line + '\n', mode=mode) == want
+
+
 @pytest.mark.parametrize('head,body,term', [
     ('sudo -S apt update <<EOF', ['PLANTED_h1'], 'EOF'),
     ("cat <<'EOF' | passwd --stdin bob", ['PLANTED_h2'], 'EOF'),
