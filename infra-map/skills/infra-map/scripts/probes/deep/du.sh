@@ -1,5 +1,5 @@
 # id: deep.du
-# about: The 200 largest folders, two levels deep, of /, the docker root and bind parents.
+# about: The 200 largest folders, two levels deep, of /, docker root, bind parents, mounts.
 # scope: both
 # root: yes
 # cost: heavy
@@ -31,6 +31,11 @@ if command -v docker >/dev/null 2>&1; then
             -- $ids 2>/dev/null | sed -e 's,/[^/]*$,,' -e 's,^$,/,' | sort -u)"
     fi
 fi
+# Each local block file system is a start of its own: -xdev keeps the walk above out of it.
+# A mount point with an octal escape (a blank in its name) is left out, as in deep.caps.
+starts="$starts $(awk 'index($2, "\\") == 0 && ($3 == "ext2" || $3 == "ext3" ||
+    $3 == "ext4" || $3 == "xfs" || $3 == "btrfs" || $3 == "zfs" || $3 == "f2fs") {print $2}' \
+    /proc/self/mounts | sort -u)"
 seen=' '
 for s in $starts; do
     case "$seen" in
