@@ -34,7 +34,7 @@ config-rsyncd-secrets	config	^@?[\w.+-]+:(?!//)(?!(?:sha\d+|md5):)(?![^:\s]*[./@
 config-ipsec-secrets	config	(?i)^\s*(?:[^:#\s][^:#]*?\s*)?:\s*(?:PSK|EAP|XAUTH|NTLM|PIN|P12)\s+(?:"(?<s>[^"]*)"|\'(?<s>[^\']*)\'|(?<s>\S+))	vpn.example %any : PSK "PLANTED_68"	vpn.example %any : PSK "§"
 config-sasl-passwd	config	^\s*(?:\[[^\]\s]+\](?::\d+)?|[\w.-]+:\d+|[\w.+-]+@[\w.-]+)\s+[^\s:]+:(?<s>\S+)\s*$	[smtp.example]:587 relay:PLANTED_69	[smtp.example]:587 relay:§
 config-exim-passwd	config	^\s*(?!\d+:)(?:\*|[\w*-]+(?:\.[\w-]+)*):[^:\s]+:(?!\d+\s*$)(?<s>[^:\s]+)\s*$	mx1:relay:PLANTED_70	mx1:relay:§
-config-chap-secrets	config	^\s*(?:"[^"]*"|[^\s#"]+)\s+(?:(?:\*|"\*")\s+(?:"(?<s>[^"]*)"|(?<s>[^\s"*][^\s"]*))(?:\s+(?:\*|[\d./]+|"[^"]*"))*|(?:"[^"]*"|[\w.-]+)\s+(?:"(?<s>[^"]*)"|(?<s>[^\s"*][^\s"]*(?<!:)))(?:\s+(?:\*|-|\d+\.\d+\.\d+\.\d+(?:/\d+)?))+)\s*$	vpnuser pptpd PLANTED_93 *	vpnuser pptpd § *
+config-chap-secrets	config	^\s*(?!-\s)(?:"[^"]*"|[^\s#"]+)\s+(?:(?:\*|"\*")\s+(?:"(?<s>[^"]*)"|(?<s>[^\s"*][^\s"]*))(?:\s+(?:\*|[\d./]+|"[^"]*"))*|(?:"[^"]*"|[\w.-]+)\s+(?:"(?<s>[^"]*)"|(?<s>[^\s"*][^\s"]*(?<!:)))(?:\s+(?:\*|-|\d+\.\d+\.\d+\.\d+(?:/\d+)?))+)\s*$	vpnuser pptpd PLANTED_93 *	vpnuser pptpd § *
 config-redis-acl	config	(?i)(?:\bACL\s+SETUSER|^\s*user)\s+\S+(?:\s+\S+)*?\s>(?<s>\S+)	user default on >PLANTED_72 ~* +@all	user default on >§ ~* +@all
 config-pgbouncer-userlist	config	^\s*"[^"\s]+"\s+"(?<s>[^"]*)"\s*$	"app" "PLANTED_73"	"app" "§"
 config-fetchmail	config	(?i)^\s*(?:poll|skip|defaults|user(?:name)?)\b[^\n]*?\s(?:password|pass|passwd)\s+(?:is\s+)?(?![=:-]){V}	poll mail.example protocol imap user "bob" password "PLANTED_74"	poll mail.example protocol imap user "bob" password "§"

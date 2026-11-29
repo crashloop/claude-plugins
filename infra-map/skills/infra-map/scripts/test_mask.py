@@ -584,6 +584,30 @@ def test_pgpass_lines_and_bare_colon_secrets_still_mask(line, secret):
         assert run(line + '\n', mode=mode) == want
 
 
+@pytest.mark.parametrize('line', [
+    '-\t-\t0\t-',
+    '-\t-\t3\t-',
+    'app-env\t/var/www/x/.env\t1\t192.0.2.10:3306',
+    'socket\t-\t0\t/run/mysqld/mysqld.sock',
+])
+def test_db_sidecar_login_rows_are_not_chap_secrets(line):
+    for mode in ('named', 'full'):
+        assert run(line + '\n', mode=mode) == line + '\n'
+
+
+@pytest.mark.parametrize('line,secret', [
+    ('vpnuser pptpd PLANTED_c1 *', 'PLANTED_c1'),
+    ('vpnuser * PLANTED_c2 *', 'PLANTED_c2'),
+    ('"bob" * "PLANTED_c3" 192.0.2.5', 'PLANTED_c3'),
+    ('alice\tl2tpd\tPLANTED_c4\t-', 'PLANTED_c4'),
+    ('carol l2tpd PLANTED_c5 198.51.100.0/24', 'PLANTED_c5'),
+])
+def test_chap_secrets_lines_still_mask(line, secret):
+    want = line.replace(secret, secret_fp(secret), 1) + '\n'
+    for mode in ('named', 'full'):
+        assert run(line + '\n', mode=mode) == want
+
+
 @pytest.mark.parametrize('head,body,term', [
     ('sudo -S apt update <<EOF', ['PLANTED_h1'], 'EOF'),
     ("cat <<'EOF' | passwd --stdin bob", ['PLANTED_h2'], 'EOF'),

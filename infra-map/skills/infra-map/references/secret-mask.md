@@ -111,9 +111,13 @@ shape alone:
 - `config-line` with a bare `:` separator skips a lowercase word, a tab and a digit
   (`libkeyutils1:amd64<TAB>1.6.3-2...`): a dpkg row whose package name holds a `{K}` word.
   `key: value` with spaces or tabs inside the value still masks whole.
+- `config-chap-secrets` (`client server secret ip`) needs a client that is not a lone `-`.
+  The `db.pl` `## login` row `-<TAB>-<TAB><failed><TAB>-` (no credential used) has that
+  shape, and its failed-login count would read as the secret.
 
-Tests: `test_passwd_lines_and_dpkg_rows_are_not_credentials` and
-`test_pgpass_lines_and_bare_colon_secrets_still_mask`. Narrow a row only with a test that
+Tests: `test_passwd_lines_and_dpkg_rows_are_not_credentials`,
+`test_pgpass_lines_and_bare_colon_secrets_still_mask`,
+`test_db_sidecar_login_rows_are_not_chap_secrets` and `test_chap_secrets_lines_still_mask`. Narrow a row only with a test that
 its real secret form still masks.
 
 ## Write the row

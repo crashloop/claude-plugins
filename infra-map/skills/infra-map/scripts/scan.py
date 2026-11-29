@@ -242,7 +242,9 @@ def _findings(name, proc, report, files):
             match = str(row.get('Raw') or '').encode('utf-8', 'surrogateescape')
             lines = _match_lines(files.get(file_name, b''), match)
             placed = bool(lines)
-            out.extend((file_name, line, row['DetectorName'], placed)
+            version = (row.get('ExtraData') or {}).get('version')
+            rule = row['DetectorName'] + (f'@{version}' if version else '')
+            out.extend((file_name, line, rule, placed)
                        for line in lines or [int(meta.get('line', 0))])
     return out
 
@@ -251,12 +253,18 @@ def _findings(name, proc, report, files):
 # Gitlab rule pairs the word gitlab with any 20 to 22 character run: on 2026-11-27 all 8
 # of its findings in a deep run were inside file names of filelist paths under a gitlab
 # folder (dictionary words and a version), none a credential. Other rules still apply.
-NOT_APPLIED = {'trufflehog:Gitlab': frozenset({'deep.filelist'})}
+# Github version 1 (legacy 40-hex tokens) pairs `github` or `gh` with any 40-hex run, even
+# across a newline: on 2026-11-28 all 215 findings of a deep run were sha256 tails in
+# deep.web_hash or hex file names in deep.filelist (reproduced on made-up rows). Version 2
+# (`ghp_` and the other prefixed tokens) still applies. A key may name `<rule>@<version>`.
+NOT_APPLIED = {'trufflehog:Gitlab': frozenset({'deep.filelist'}),
+               'trufflehog:Github@1': frozenset({'deep.web_hash', 'deep.filelist'})}
 
 
-def _applies(hit, placed):
+def _applies(hit, placed, versioned=None):
     """False for a hit placed by its match in a section its rule is not applied to."""
-    return not placed or hit.probe not in NOT_APPLIED.get(hit.rule, ())
+    keys = (hit.rule, versioned or hit.rule)
+    return not placed or not any(hit.probe in NOT_APPLIED.get(k, ()) for k in keys)
 
 
 def _external(name, files, *, workdir=None, run=subprocess.run):
@@ -312,8 +320,8 @@ def external_hits(name, sections, *, run=subprocess.run, workdir=None):
         stem = file_name.removesuffix('.txt')
         sec = sections[int(stem)] if stem.isdigit() and int(stem) < len(sections) else None
         hit = Hit(sec.probe if sec else '-', sec.target if sec else '-', line,
-                  f'{name}:{rule}')
-        if _applies(hit, placed):
+                  f'{name}:{rule.partition("@")[0]}')
+        if _applies(hit, placed, f'{name}:{rule}'):
             hits.append(hit)
     return hits
 
