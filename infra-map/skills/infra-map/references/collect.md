@@ -27,8 +27,17 @@ host streams, up to 8 names at once, under one 90 s deadline: a part still open 
 `db_credentials` names files the database sidecar reads for an engine, right after its
 admin sources (kind `target-file`); paths only, never a secret. `format` is one of
 `app-env`, `wp-config`, `drupal`, `joomla`, `phpmyadmin`, `php-config`, `compose`,
-`rabbitmq-conf` or `my-cnf` (a `[client]` option file). Probes get the list as
-`$IM_DB_FILES`, one `engine<TAB>format<TAB>file` line per entry.
+`rabbitmq-conf`, `my-cnf` (a `[client]` option file) or `symfony` (a `parameters.yml`).
+Probes get the list as `$IM_DB_FILES`, one `engine<TAB>format<TAB>file` line per entry.
+
+`symfony` reads the direct children of the top-level `parameters:` mapping (`key: value`,
+optional quotes; `~`, `null` and an empty value are no value). MySQL or PostgreSQL come
+from `database_driver` (`pdo_pgsql` is PostgreSQL, absent or `pdo_mysql` is MySQL, any
+other driver none) with `database_host`, `database_port`, `database_name`, `database_user`
+and `database_password`. RabbitMQ keys start `rabbitmq_`, `rabbit_` or `amqp_`, Redis keys
+`redis_`, and end in `_host`, `_port`, `_user`, `_username`, `_password` or `_pass` (the
+shortest key wins; `_vhost` is never a host). A `parameters.yml` is not searched for; only
+`db_credentials` names one.
 
 A host has exactly one of `ssh` or `local`, or neither (probed from outside only).
 `lookups` switch the lookups `facts.py --lookups` runs (`references/facts.md` § "Lookups");

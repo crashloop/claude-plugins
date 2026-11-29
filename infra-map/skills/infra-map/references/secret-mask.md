@@ -101,9 +101,10 @@ RabbitMQ `guest` password is public and stays as is. This mask and `scan.py` rem
 second safeguard on the sidecar's output.
 
 The widened sources (home `.my.cnf`, `config.php`, compose `environment:`, RabbitMQ
-`conf.d`, and target.json `db_credentials`, which names paths only) feed the same scrub
-and the same client rules; compose labels reach the sidecar on stdin and are never printed.
-`test_db_sidecar.py` checks, per new source, that its secret is in no output, no argv and
+`conf.d`, and target.json `db_credentials`, which names paths only, in any format including
+a Symfony `parameters.yml`) feed the same scrub and the same client rules; compose labels
+reach the sidecar on stdin and are never printed. `test_db_sidecar.py` checks, per new
+source and per engine of the `symfony` format, that its secret is in no output, no argv and
 no child environment but psql's `PGPASSWORD`.
 
 ## Look-alike lines the config rows leave alone

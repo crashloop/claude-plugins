@@ -23,7 +23,7 @@ TOP_KEYS = ('schema', 'id', 'hosts', 'domains', 'profile', 'exclude', 'heavy_bla
 # `db_credentials`: files the db sidecar reads for an engine, by parser name (probes/svc/db.pl).
 DB_ENGINES = ('mysql', 'postgres', 'redis', 'rabbitmq')
 DB_FORMATS = ('app-env', 'wp-config', 'drupal', 'joomla', 'phpmyadmin', 'php-config', 'compose',
-              'rabbitmq-conf', 'my-cnf')
+              'rabbitmq-conf', 'my-cnf', 'symfony')
 HOST_KEYS = ('id', 'ssh', 'local', 'names', 'addresses')
 LOOKUP_FLAGS = ('osv', 'crtsh', 'whois', 'endoflife')
 

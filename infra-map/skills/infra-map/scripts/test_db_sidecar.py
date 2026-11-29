@@ -1882,3 +1882,128 @@ def test_widened_rabbitmq_source_secret_is_never_printed(tmp_path, rel, text):
     assert [r[1:] for r in fake.requests] == [('guest', 'guest'), ('app', 'PLANTED_rq')]
     kind = 'rabbitmq-conf' if rel.startswith('/etc') else 'php-config'
     assert servers(out)[0][1] == ('login', [f'{kind}\t{rel}\t1\t127.0.0.1:{port}'])
+
+
+SYMFONY = (HERE / 'fixtures' / 'db' / 'parameters.yml').read_text(encoding='utf-8')
+SF_PATH = '/var/www/site/current/app/config/parameters.yml'  # depth 5: never searched
+
+
+def sf_files(engine):
+    """The FILES argument naming the Symfony fixture for one engine."""
+    return f'{engine}\tsymfony\t{SF_PATH}'
+
+
+def file_sources(lines):
+    """Source rows without the built-in ones (RabbitMQ `guest`, Redis `none`)."""
+    return [r for r in rows(lines) if r[0] not in ('guest', 'none')]
+
+
+SF_DRIVERS = {'pdo_mysql': SYMFONY, 'pdo_pgsql': SYMFONY.replace('pdo_mysql', 'pdo_pgsql'),
+              'pdo_sqlite': SYMFONY.replace('pdo_mysql', 'pdo_sqlite'),
+              'no-driver': SYMFONY.replace('    database_driver: pdo_mysql\n', '')}
+
+
+@pytest.mark.parametrize('engine,driver,want', [
+    ('mysql', 'pdo_mysql', [('target-file', SF_PATH, 'yes', '127.0.0.1:3306')]),
+    ('mysql', 'no-driver', [('target-file', SF_PATH, 'yes', '127.0.0.1:3306')]),
+    ('postgres', 'pdo_pgsql', [('target-file', SF_PATH, 'yes', '127.0.0.1:5432')]),
+    ('mysql', 'pdo_pgsql', []),
+    ('postgres', 'pdo_mysql', []),
+    ('mysql', 'pdo_sqlite', []),
+    ('rabbitmq', 'pdo_mysql', [('target-file', SF_PATH, 'yes', '127.0.0.1:15672')]),
+    ('redis', 'pdo_mysql', [('target-file', SF_PATH, 'no', '127.0.0.1:6379')]),
+])
+def test_symfony_keys_map_to_their_engine(tmp_path, engine, driver, want):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, SF_PATH, SF_DRIVERS[driver])
+    got = discover(tmp_path, engine, secrets=['PLANTED'], files=sf_files(engine))
+    assert file_sources(got['sources']) == want
+    # The nested doctrine block (an off-link host) is never read: no `outside reach` note.
+    assert got['notes'] == []
+    assert file_sources(discover(tmp_path, engine, secrets=['PLANTED'])['sources']) == []
+
+
+SF_EMPTY = ('parameters:\n  database_host: 127.0.0.1\n  database_user: ~\n'
+            '  database_password: null\n  rabbitmq_host: 127.0.0.1\n  rabbitmq_user: ""\n'
+            "  rabbitmq_password: ''\n  redis_host: ~\n  redis_password: NULL\n"
+            '  redis_user:\n  redis_vhost: 127.0.0.1\n')
+
+
+@pytest.mark.parametrize('engine,endpoints', [
+    ('mysql', [('mysql', '127.0.0.1:3306', 'target-file', '127.0.0.1')]),
+    ('rabbitmq', [('rabbitmq', '127.0.0.1:15672', 'target-file', '127.0.0.1')]),
+    ('redis', []),
+])
+def test_symfony_tilde_null_and_empty_are_no_value(tmp_path, engine, endpoints):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, SF_PATH, SF_EMPTY)
+    got = discover(tmp_path, engine, files=sf_files(engine))
+    assert rows(got['endpoints']) == endpoints
+    assert file_sources(got['sources']) == []
+
+
+def test_symfony_tilde_password_is_never_sent(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, SF_PATH, SYMFONY.replace("'PLANTED_db''pw'", '~'))
+    with fake_clients(tmp_path, accept=[None]) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', path=fake.bin, files=sf_files('mysql'))
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert [c['defaults'] for c in calls] == ['[client]\nuser="app"\nhost=127.0.0.1\nport=3306\n']
+
+
+@pytest.mark.parametrize('value', ["'%env(DB_PASSWORD)%'", '"%database_pw%"', '%secret%'])
+def test_symfony_placeholder_password_is_no_value(tmp_path, value):
+    # Symfony resolves %name% and %env(NAME)% itself; sent as written it is a wasted login.
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, SF_PATH, SYMFONY.replace("'PLANTED_db''pw'", value))
+    with fake_clients(tmp_path, accept=[None]) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', path=fake.bin, files=sf_files('mysql'))
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert [c['defaults'] for c in calls] == ['[client]\nuser="app"\nhost=127.0.0.1\nport=3306\n']
+
+
+@pytest.mark.parametrize('engine', ['mysql', 'postgres'])
+def test_symfony_database_secret_stays_with_the_client(tmp_path, engine):
+    fake_proc(tmp_path, **NET)
+    text = SYMFONY.replace('pdo_mysql', 'pdo_pgsql') if engine == 'postgres' else SYMFONY
+    put(tmp_path, SF_PATH, text)
+    with fake_clients(tmp_path, accept=["PLANTED_db'pw"]) as fake:
+        code, out, err = run_query(tmp_path, engine, path=fake.bin, files=sf_files(engine))
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert len(calls) == 1
+    leaked = [k for k, v in calls[0]['env'].items() if 'PLANTED' in v]
+    if engine == 'postgres':
+        assert leaked == ['PGPASSWORD'] and calls[0]['env']['PGUSER'] == 'app'
+        assert calls[0]['defaults'] is None
+    else:
+        assert leaked == []
+        assert calls[0]['defaults'] == ('[client]\nuser="app"\npassword="PLANTED_db\'pw"\n'
+                                        'host=127.0.0.1\nport=3306\n')
+    port = {'mysql': 3306, 'postgres': 5432}[engine]
+    assert servers(out)[0][1] == ('login', [f'target-file\t{SF_PATH}\t0\t127.0.0.1:{port}'])
+
+
+def test_symfony_rabbitmq_secret_is_never_printed(tmp_path):
+    fake = FakeRabbit('mq', 'PLANTED_mq"pw')
+    with serving(fake) as port:
+        fake_proc(tmp_path, tcp=[('0.0.0.0', port, '0A')], **NET)
+        put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', f'management.tcp.port = {port}\n')
+        put(tmp_path, SF_PATH, SYMFONY)
+        code, out, err = run_query(tmp_path, 'rabbitmq', files=sf_files('rabbitmq'))
+    assert code == 0 and 'PLANTED' not in out + err, err
+    assert [r[1:] for r in fake.requests] == [('guest', 'guest'), ('mq', 'PLANTED_mq"pw')]
+    assert servers(out)[0][1] == ('login', [f'target-file\t{SF_PATH}\t1\t127.0.0.1:{port}'])
+
+
+def test_symfony_redis_secret_is_never_printed(tmp_path):
+    fake_proc(tmp_path, **NET)
+    fake = FakeRedis(password='PLANTED_rd')
+    with serving(fake) as port:
+        put(tmp_path, SF_PATH, SYMFONY.replace('redis_port: 6379', f'redis_port: {port}'))
+        code, out, err = run_query(tmp_path, 'redis', files=sf_files('redis'))
+    assert code == 0 and 'PLANTED' not in out + err, err
+    assert fake.commands[:2] == [['INFO', 'server'], ['AUTH', 'PLANTED_rd']]
+    assert servers(out)[0][1] == ('login', [f'target-file\t{SF_PATH}\t1\t127.0.0.1:{port}'])
