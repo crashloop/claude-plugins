@@ -20,8 +20,20 @@ for f in /root/.my.cnf /root/.mylogin.cnf /etc/mysql/debian.cnf /etc/my.cnf \
     fi
 done
 if command -v perl >/dev/null 2>&1; then
-    perl "$IM_SIDECAR" mysql "$IM_EXCLUDE" query sizes engines largest no_pk myisam status \
-        variables digests accounts replica
+    # On the host, docker gives each running container's labels and networks; the sidecar
+    # keeps the compose folder, service and IPv4 addresses, and reads that folder's compose
+    # file. Its stdin stays on the target and is never printed. In a container docker is absent.
+    labels=
+    if command -v docker >/dev/null 2>&1; then
+        ids=$(docker ps -q --no-trunc 2>/dev/null)
+        if [ -n "$ids" ]; then
+            labels=$(docker inspect --type container \
+                --format '{{json .Config.Labels}} {{json .NetworkSettings.Networks}}' -- $ids \
+                2>/dev/null)
+        fi
+    fi
+    printf '%s\n' "$labels" | perl "$IM_SIDECAR" mysql "$IM_EXCLUDE" "$IM_DB_FILES" query \
+        sizes engines largest no_pk myisam status variables digests accounts replica
     exit
 fi
 echo '## mysql not queried: no perl'

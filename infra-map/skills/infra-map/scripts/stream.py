@@ -45,7 +45,7 @@ def prune_fragment(exclude):
     return ' '.join(f'-path {p} -prune -o' for p in exclude)
 
 
-def _check_values(exclude):
+def _check_values(exclude, db_files=''):
     """Asserts the `$IM_*` values hold nothing a probe could misread (see probelint).
 
     `$IM_PRUNE` is built from the same paths, which must also hold no blank or glob, since
@@ -56,7 +56,8 @@ def _check_values(exclude):
             raise ValueError(f'exclude: {path!r} is not a normalised absolute path')
         if re.search(r'[\s|*?\[\]\\]', path) or path.startswith(LEADING):
             raise ValueError(f'IM_PRUNE: {path!r} holds a blank, | or a glob')
-    for name, value in (('IM_EXCLUDE', '\n'.join(exclude)), ('IM_SIDECAR', SIDECAR_FD)):
+    for name, value in (('IM_EXCLUDE', '\n'.join(exclude)), ('IM_SIDECAR', SIDECAR_FD),
+                        ('IM_DB_FILES', db_files)):
         if '|' in value or any(line.startswith(LEADING) for line in value.split('\n')):
             raise ValueError(f'{name}: holds | or a line starting with <, >, + or -')
 
@@ -85,11 +86,12 @@ def _blackout_test(blackout):
                      + ['    ' + t for t in tests] + ['    return 1'])
 
 
-def probe_script(probe, exclude):
+def probe_script(probe, exclude, db_files=''):
     """The text one probe runs as `sh -c`: the run conditions, then the body.
 
     The values travel in the text, not the environment, because `sudo` resets the
     environment and closes fds above 2. The sidecar comes on stdin and moves to fd 3.
+    A sidecar probe also gets `$IM_DB_FILES`, target.json's credential files (paths only).
     """
     cases = '|'.join(f'{shq(p)}|{shq(p + "/")}*' for p in exclude)
     skip = (f'im_skip() {{ case $1 in {cases}) return 0 ;; esac; return 1; }}' if exclude
@@ -100,12 +102,13 @@ def probe_script(probe, exclude):
              f'IM_EXCLUDE={shq(chr(10).join(exclude))}',
              f'IM_PRUNE={shq(prune_fragment(exclude))}', 'export IM_EXCLUDE IM_PRUNE', skip]
     if probe.sidecar is not None:
-        lines += [f'IM_SIDECAR={SIDECAR_FD}', 'export IM_SIDECAR', 'exec 3<&0']
+        lines += [f'IM_SIDECAR={SIDECAR_FD}', f'IM_DB_FILES={shq(db_files)}',
+                  'export IM_SIDECAR IM_DB_FILES', 'exec 3<&0']
     lines += ['exec </dev/null', probe.body]
     return '\n'.join(lines)
 
 
-def _run_call(probe, exclude):
+def _run_call(probe, exclude, db_files=''):
     if not PROBE_ID.match(probe.id) or probe.mask not in mask.MODES:
         raise ValueError(f'{probe.id!r}: bad probe id or mask')
     if probe.root not in ('yes', 'prefer', 'no') or not all(COMMAND.match(n)
@@ -123,7 +126,7 @@ def _run_call(probe, exclude):
     heavy = 1 if probe.cost == 'heavy' else 0
     return (f'im_run {probe.id} {probe.mask} {probe.root} {int(probe.timeout)} '
             f'{int(probe.limit) * 1024} {heavy} {shq(" ".join(probe.needs))} '
-            f'{shq(probe_script(probe, exclude))} {shq(sidecar)}')
+            f'{shq(probe_script(probe, exclude, db_files))} {shq(sidecar)}')
 
 
 # Shell functions shared by the host and container scripts. im_run arguments: id, mask,
@@ -376,22 +379,23 @@ def _indent(lines, depth, empty=':'):
     return '\n'.join(' ' * depth + line for line in lines) if lines else ' ' * depth + empty
 
 
-def _container_script(light, heavy, exclude, nonce, path_prefix=None):
-    cases = [f'{p.id}) {_run_call(p, exclude)} ;;' for p in heavy]
+def _container_script(light, heavy, exclude, nonce, path_prefix=None, db_files=''):
+    cases = [f'{p.id}) {_run_call(p, exclude, db_files)} ;;' for p in heavy]
     return LIB + _fill(CMAIN, {
         'env': env_setup(path_prefix), 'nonce': nonce,
-        'light': _indent([_run_call(p, exclude) for p in light], 12),
+        'light': _indent([_run_call(p, exclude, db_files) for p in light], 12),
         'heavy': _indent(cases, 16, empty='')})
 
 
 def build_bootstrap(probes, *, nonce, exclude=(), blackout=(), max_streams=4,
-                    path_prefix=None):
+                    path_prefix=None, db_files=''):
     """Builds the script for one host.
 
     Args:
         probes: The selected probes; scope decides where each runs, cost when.
         nonce: The run's 16 hex digit marker nonce.
         exclude: Normalised absolute paths no probe may read or walk.
+        db_files: `target.db_files_text` of target.json's `db_credentials` (paths only).
         blackout: `HH:MM-HH:MM` ranges of the host clock in which heavy probes are skipped.
         max_streams: How many light streams run at once, the host stream included.
         path_prefix: Tests only: a folder put before the standard folders on PATH, so the
@@ -410,19 +414,19 @@ def build_bootstrap(probes, *, nonce, exclude=(), blackout=(), max_streams=4,
     if not isinstance(max_streams, int) or isinstance(max_streams, bool) or max_streams < 1:
         raise ValueError('max_streams: expected a positive integer')
     exclude = list(exclude)
-    _check_values(exclude)
+    _check_values(exclude, db_files)
     on_host = [p for p in probes if p.scope in ('host', 'both')]
     inside = [p for p in probes if p.scope in ('container', 'both')]
     if any(p.scope not in ('host', 'container', 'both') for p in probes):
         raise ValueError('probe scope: expected host, container or both')
-    host_light = [_run_call(p, exclude) for p in on_host if p.cost == 'light']
+    host_light = [_run_call(p, exclude, db_files) for p in on_host if p.cost == 'light']
     host_heavy = [f'if im_black; then im_skipped {p.id} {p.mask} blackout; '
-                  f'else {_run_call(p, exclude)}; fi | im_mask S0'
+                  f'else {_run_call(p, exclude, db_files)}; fi | im_mask S0'
                   for p in on_host if p.cost == 'heavy']
     cont_heavy = [f'im_cheavy "$1" "$2" {p.id} {p.mask}' for p in inside if p.cost == 'heavy']
     cscript = _container_script([p for p in inside if p.cost == 'light'],
                                 [p for p in inside if p.cost == 'heavy'], exclude, nonce,
-                                path_prefix)
+                                path_prefix, db_files)
     funcs = '\n'.join([
         'im_black() {', _blackout_test(blackout), '}',
         'im_host_light() {', _indent(host_light, 4), '}',

@@ -19,8 +19,16 @@ host streams, up to 8 names at once, under one 90 s deadline: a part still open 
  lookups?: {osv?, crtsh?, whois?, endoflife?: boolean,
            geoip_db?: absolute path to a regular file},
  supplied?: [{id: slug, file?: path, statement?: string, note?: string}],
- packs?: [path]}
+ packs?: [path],
+ db_credentials?: [{engine: "mysql" | "postgres" | "redis" | "rabbitmq",
+                    file: absolute path on the target, format: parser name}]}
 ```
+
+`db_credentials` names files the database sidecar reads for an engine, right after its
+admin sources (kind `target-file`); paths only, never a secret. `format` is one of
+`app-env`, `wp-config`, `drupal`, `joomla`, `phpmyadmin`, `php-config`, `compose`,
+`rabbitmq-conf` or `my-cnf` (a `[client]` option file). Probes get the list as
+`$IM_DB_FILES`, one `engine<TAB>format<TAB>file` line per entry.
 
 A host has exactly one of `ssh` or `local`, or neither (probed from outside only).
 `lookups` switch the lookups `facts.py --lookups` runs (`references/facts.md` § "Lookups");
@@ -71,9 +79,20 @@ applies.
 Database probes log in (policy change of plan 3a). Other probes never read a credential or
 give a password (`svc.mysql`'s fallback still runs `mysql --no-defaults`). The database
 probes call the reviewed sidecar `probes/svc/db.pl`: `perl "$IM_SIDECAR" ENGINE
-"$IM_EXCLUDE" query NAME...`. It finds the credentials on the target (socket and peer auth,
-the maintenance files, `guest` on loopback, then app configs and `/proc/1/environ`) and
-uses them there. A secret never appears in output, argv, a shell variable or a file: mysql
+"$IM_EXCLUDE" "$IM_DB_FILES" query NAME...`. It finds the credentials on the target and uses
+them there, at most 3 per server in this order: socket and peer auth, `debian.cnf`,
+`/root/.my.cnf`, the `.my.cnf` of every `/etc/passwd` home, `guest` on loopback, the
+`db_credentials` files, then app configs (`.env`, `wp-config.php`, Drupal, Joomla,
+phpMyAdmin, `config.php`, compose files), every `*.conf` of `/etc/rabbitmq/` and
+`conf.d/`, and `/proc/1/environ`. App configs are searched under `/var/www`, `/srv`, `/opt`,
+`/home/*` and the main process's folder, depth 4, files under 256 KB. On the host, where
+`docker` exists, the body pipes each running container's labels and networks
+(`docker inspect`) to the sidecar's stdin; it reads the compose file of each
+`com.docker.compose.project.working_dir` folder, and a service's `environment:` applies to
+that service's container addresses (or to the service a value like `DB_HOST: db` names).
+Stdin never reaches output. A config naming `localhost` (MySQL) or a loopback address at a
+listener's port is that listener's server, not a new endpoint. A secret never appears in
+output, argv, a shell variable or a file: mysql
 reads it from an inherited pipe (`--defaults-file=/dev/fd/N`), psql from `PGPASSWORD` in
 its own environment, and Redis and RabbitMQ are spoken to directly over a socket. It
 connects only to its own target's sockets and loopback and to private on-link addresses,

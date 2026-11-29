@@ -287,14 +287,14 @@ def test_probe_runs_in_root_with_no_stdin_and_no_temp_folder(shell):
 SIDECAR = b"print \"sidecar ran\\n\";\nprint \"arg $ARGV[0]\\n\";\nprint \"it's here\\n\";\n"
 
 
-def _sidecar_probe(tmp_path, data=SIDECAR):
+def _sidecar_probe(tmp_path, data=SIDECAR, arg='$IM_EXCLUDE'):
     """Loads t.side, whose sidecar holds `data`, listed with its hash."""
     pack = tmp_path / 't'
     pack.mkdir()
     (pack / 'side.pl').write_bytes(data)
     (pack / 'side.sh').write_text(
         '# id: t.side\n# about: Runs its sidecar.\n# scope: both\n# sidecar: side.pl\n\n'
-        'perl "$IM_SIDECAR" "$IM_EXCLUDE"\necho "$IM_SIDECAR"\n', encoding='utf-8')
+        f'perl "$IM_SIDECAR" "{arg}"\necho "$IM_SIDECAR"\n', encoding='utf-8')
     digest = hashlib.sha256((pack / 'side.pl').read_bytes()).hexdigest()
     return probes.load_files([pack / 'side.sh'], ALLOWED,
                              {(pack / 'side.pl').resolve(): digest})
@@ -310,6 +310,22 @@ def test_sidecar_reaches_perl_through_fd_3(tmp_path, shell, priv):
     for target in ('host', 'container:c1'):
         assert got[target, 't.side'].text == (
             b"sidecar ran\narg /srv/x\nit's here\n/dev/fd/3\n"), target
+
+
+@pytest.mark.parametrize('priv', ['root', 'sudo'])
+def test_db_credential_files_reach_the_sidecar(tmp_path, priv):
+    side = _sidecar_probe(tmp_path, arg='$IM_DB_FILES')
+    files = 'mysql\tmy-cnf\t/data/a.cnf\nredis\tcompose\t/srv/compose.yml'
+    boot = build(side, nonce=NONCE, db_files=files)
+    raw, _ = run_fake(boot, shell='dash', priv=priv, containers=['c1'])
+    got = {(s.target, s.probe): s for s in bundle.parse_streams(
+        stream.demux(stream.records(raw)), NONCE)}
+    for where in ('host', 'container:c1'):
+        assert got[where, 't.side'].text == (
+            f"sidecar ran\narg {files}\nit's here\n/dev/fd/3\n".encode()), where
+    for bad in ('mysql\tmy-cnf\t/a|b', '-x', 'a\n+b'):
+        with pytest.raises(ValueError):
+            build(side, nonce=NONCE, db_files=bad)
 
 
 @pytest.mark.parametrize('shell', SHELLS)

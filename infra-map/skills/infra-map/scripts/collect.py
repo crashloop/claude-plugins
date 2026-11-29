@@ -229,8 +229,10 @@ def _collect_host(host, chosen, nonce, doc, run, transport):
     start = time.monotonic()
     host_ids = [p.id for p in chosen if p.scope in ('host', 'both')]
     container_ids = [p.id for p in chosen if p.scope in ('container', 'both')]
-    script = stream.build_bootstrap(chosen, nonce=nonce, exclude=doc.get('exclude', []),
-                                    blackout=doc.get('heavy_blackout', []))
+    script = stream.build_bootstrap(
+        chosen, nonce=nonce, exclude=doc.get('exclude', []),
+        blackout=doc.get('heavy_blackout', []),
+        db_files=target.db_files_text(doc.get('db_credentials', [])))
     raw, state = _receive(transport, host, script, host_deadline(chosen))
     result = {'id': host['id'], 'reachable': state != 'unreachable', 'privilege': None,
               'gzip': None, 'state': state, 'sections': [], 'expected': {'host': host_ids}}
@@ -339,7 +341,9 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
         supplied = _supplied(doc, folder)
         scripts = {h['id']: stream.build_bootstrap(
             chosen, nonce=secrets.token_hex(8), exclude=doc.get('exclude', []),
-            blackout=doc.get('heavy_blackout', [])) for h in hosts} if dry_run else {}
+            blackout=doc.get('heavy_blackout', []),
+            db_files=target.db_files_text(doc.get('db_credentials', [])))
+            for h in hosts} if dry_run else {}
     except probes.ProbeError as exc:
         return _fail('\n'.join(exc.errors))
     except ValueError as exc:
