@@ -1,4 +1,4 @@
 # SHA-256 of every shipped perl sidecar, in sha256sum format, paths relative to probes/.
 # A reviewer reads each listed sidecar; the lint refuses a sidecar not listed here.
 86287744042ba450075317c8b2b2b289a4f1f3d1b5c091fd54a940b986dd53e2  deep/filelist.pl
-924727f1bb20b54d4bbf50109f3bdbd9470f6fb0fe19472f733dd17261ede19c  svc/db.pl
+c085ed4791cbb728d320adbae7e5fb66f702a3c2b103ff45956ecb20da32c499  svc/db.pl

@@ -486,6 +486,7 @@ sub sf_scalar {
         $v =~ s/\s+#.*\z//;
         return undef if $v =~ /^(?:~|null|Null|NULL)\z/;
     }
+    return undef if $v =~ /^%[^%\s]+%\z/;    # %name%, %env(NAME)%: Symfony resolves these
     return length $v ? $v : undef;
 }
 

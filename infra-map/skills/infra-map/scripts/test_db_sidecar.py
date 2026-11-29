@@ -1952,6 +1952,18 @@ def test_symfony_tilde_password_is_never_sent(tmp_path):
     assert [c['defaults'] for c in calls] == ['[client]\nuser="app"\nhost=127.0.0.1\nport=3306\n']
 
 
+@pytest.mark.parametrize('value', ["'%env(DB_PASSWORD)%'", '"%database_pw%"', '%secret%'])
+def test_symfony_placeholder_password_is_no_value(tmp_path, value):
+    # Symfony resolves %name% and %env(NAME)% itself; sent as written it is a wasted login.
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, SF_PATH, SYMFONY.replace("'PLANTED_db''pw'", value))
+    with fake_clients(tmp_path, accept=[None]) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', path=fake.bin, files=sf_files('mysql'))
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert [c['defaults'] for c in calls] == ['[client]\nuser="app"\nhost=127.0.0.1\nport=3306\n']
+
+
 @pytest.mark.parametrize('engine', ['mysql', 'postgres'])
 def test_symfony_database_secret_stays_with_the_client(tmp_path, engine):
     fake_proc(tmp_path, **NET)
