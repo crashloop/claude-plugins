@@ -1026,6 +1026,30 @@ def test_du_walks_each_start_and_sums_two_levels(shipped, tmp_path):
     assert parts(out)['start /'] == ['38\t.', '32\ta', '20\ta/b']
 
 
+def test_du_adds_each_local_mount_as_a_start(shipped, tmp_path):
+    tree = tmp_path / 'tree'
+    for rel in ('a/x', 'b/y', 'n/z', 'p/q', 't/u'):
+        (tree / rel).mkdir(parents=True)
+    (tree / 'a' / 'x' / 'f').write_bytes(b'x' * 8192)
+    (tree / 'hosts').write_text('x', encoding='utf-8')
+    rows = [f'/dev/sda1 {tree} ext4', f'/dev/sdb1 {tree}/a ext4', f'/dev/sdc1 {tree}/b xfs',
+            f'/dev/sdb1 {tree}/a ext4', f'192.0.2.7:/srv {tree}/n nfs4', f'proc {tree}/p proc',
+            f'tmpfs {tree}/t tmpfs', f'/dev/sdd1 {tree}/sp\\040ace btrfs',
+            f'/dev/sda1 {tree}/hosts ext4', '/dev/sde1 /home ext4']
+    (tmp_path / 'mounts').write_text(''.join(f'{r} rw 0 0\n' for r in rows), encoding='utf-8')
+    probe = edited(next(p for p in shipped if p.id == 'deep.du'), {
+        '/proc/self/mounts': str(tmp_path / 'mounts'), 'starts=/\n': f'starts={tree}\n',
+        'command -v docker': 'command -v no-such-docker'})
+    code, out = run_body(probe, '/usr/bin:/bin')
+    assert code == 0
+    got = parts(out)
+    assert list(got) == [f'start {tree}', 'start /home excluded', f'start {tree}/a',
+                         f'start {tree}/b']
+    names = {k: sorted(r.split('\t')[1] for r in v) for k, v in got.items()}
+    assert names[f'start {tree}/a'] == ['.', 'x'] and names[f'start {tree}/b'] == ['.', 'y']
+    assert int(got[f'start {tree}/a'][0].split('\t')[0]) >= 8
+
+
 def awk_program(body):
     """The one single-quoted program of the awk that a log pipeline feeds."""
     found = re.findall(r"LC_ALL=C awk '([^']*)'", body)
