@@ -93,6 +93,13 @@ def test_db_credentials_name_files_never_secrets():
         'postgres\tphp-config\t/srv/app/config.php\nredis\tcompose\t/opt/stack/compose.yml')
 
 
+def test_db_credentials_accept_the_symfony_format():
+    doc = minimal()
+    doc['db_credentials'] = [{'engine': engine, 'file': '/srv/app/app/config/parameters.yml',
+                              'format': 'symfony'} for engine in target.DB_ENGINES]
+    assert target.validate(doc) == []
+
+
 @pytest.mark.parametrize('item,where', [
     ({'engine': 'oracle', 'file': '/x.cnf', 'format': 'my-cnf'}, 'engine'),
     ({'engine': 'mysql', 'file': 'x.cnf', 'format': 'my-cnf'}, 'file'),

@@ -193,7 +193,8 @@ my %CONFIGS = (
 my %FORMATS = ('app-env' => \&parse_env, 'wp-config' => \&parse_wp, drupal => \&parse_drupal,
                joomla => \&parse_joomla, phpmyadmin => \&parse_pma,
                'php-config' => \&parse_php_config, compose => \&parse_compose,
-               'rabbitmq-conf' => \&parse_rabbit_conf, 'my-cnf' => \&parse_cnf);
+               'rabbitmq-conf' => \&parse_rabbit_conf, 'my-cnf' => \&parse_cnf,
+               symfony => \&parse_symfony);
 
 sub usage {
     print STDERR "usage: $0 mysql|postgres|redis|rabbitmq EXCLUDE FILES discover|query NAME...\n";
@@ -471,6 +472,60 @@ sub parse_compose {
     }
     return map { my $s = $_; map { {%$_, service => $s, project => $dir} }
                  env_records($env{$s}, 1) } @order;
+}
+
+# A parameters.yml value: quotes undone (`''` and backslash escapes), or a ` #` comment
+# dropped; undef for `~`, `null` and an empty value.
+sub sf_scalar {
+    my $v = shift;
+    if ($v =~ /^'((?:[^']|'')*)'\s*(?:#.*)?\z/) {
+        $v = $1 =~ s/''/'/gr;
+    } elsif ($v =~ /^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?\z/) {
+        $v = $1 =~ s/\\(.)/$1/gr;
+    } else {
+        $v =~ s/\s+#.*\z//;
+        return undef if $v =~ /^(?:~|null|Null|NULL)\z/;
+    }
+    return length $v ? $v : undef;
+}
+
+# Broker key ends: <prefix>[<words>_]<end>, `vhost` read so it is never taken for a host.
+my %SF_END = (host => 'host', port => 'port', user => 'user', username => 'user',
+              password => 'pass', pass => 'pass', vhost => 'vhost');
+
+# A Symfony parameters.yml: the direct children of the top-level `parameters:` mapping.
+# Doctrine's database_* keys by database_driver; rabbitmq_/rabbit_/amqp_ and redis_ keys.
+sub parse_symfony {
+    my ($in, $at, %p);
+    for my $line (split /\n/, shift) {
+        next if $line =~ /^\s*(?:#.*)?\z/;
+        my ($indent, $body) = $line =~ /^( *)(.*?)\s*\z/;
+        if (!length $indent) {
+            ($in, $at) = ($body =~ /^parameters:\s*(?:#.*)?\z/, undef);
+            next;
+        }
+        next unless $in;
+        $at //= length $indent;
+        next unless length $indent == $at && $body =~ /^([A-Za-z0-9_.]+):(?:\s+(.*))?\z/;
+        my ($key, $value) = (lc $1, $2 // '');
+        $p{$key} = sf_scalar($value) unless exists $p{$key};
+    }
+    my $driver = $p{database_driver} // 'mysql';
+    my $engine = $driver =~ /pgsql|postgres/ ? 'postgres' : $driver =~ /mysql/ ? 'mysql' : undef;
+    my @out;
+    push @out, {engine => $engine, user => $p{database_user}, pass => $p{database_password},
+                host => $p{database_host}, port => $p{database_port}, db => $p{database_name}}
+        if $engine;
+    for (['rabbitmq', qr/(?:rabbitmq|rabbit|amqp)_/], ['redis', qr/redis_/]) {
+        my ($name, $prefix) = @$_;
+        my %v;
+        for my $key (sort { length $a <=> length $b || $a cmp $b } keys %p) {
+            next unless $key =~ /\A$prefix(?:\w*_)?(vhost|host|port|username|user|password|pass)\z/;
+            $v{$SF_END{$1}} //= $p{$key};
+        }
+        push @out, {engine => $name, map { $_ => $v{$_} } qw(user pass host port)};
+    }
+    return @out;
 }
 
 # Records of one file, tagged with its kind and path.
