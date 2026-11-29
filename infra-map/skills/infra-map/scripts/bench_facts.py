@@ -20,7 +20,9 @@ import facts  # noqa: E402
 import parsers  # noqa: E402
 
 PARSE_BUDGET_S = 2.0  # the spec allows 10 s for parse plus build; plan 3b's build needs room
-FILELIST_MIN_ROWS_S = 400_000  # #21 resets it from the measured deep run
+# 70% of 1,663,381 rows/s, the rate of the first production deep run (2,054,911 rows,
+# 2026-11-28): 30% headroom for a loaded machine, at the cost of missing a smaller regression.
+FILELIST_MIN_ROWS_S = 1_160_000
 FILELIST_ROWS = 200_000
 CONTAINERS = ('app1', 'app2')
 PACKAGES = 2000

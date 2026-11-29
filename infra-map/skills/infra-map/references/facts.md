@@ -488,3 +488,23 @@ timeout and two tries unless noted. Lookup facts have `src {host, target, lookup
   hold gets no fact. VPN client addresses are not located (`svc.openvpn` prints totals).
 - Only package names, versions, ecosystems, vulnerability ids, product names, the target's
   domains and addresses are sent.
+
+## Measured budgets
+
+First production runs, 2026-11-28 (one host, two containers; workstation parse):
+
+| measure | quick run | deep run |
+| --- | --- | --- |
+| collect, total | 91 s | 1,118 s |
+| collect, on the host | 31 s | 780 s |
+| bundle, compressed | 0.2 MB | 68.7 MB |
+| `facts.py RUN_DIR` | 0.1 s | 4.5 s |
+| `facts.py RUN_DIR --lookups`, fetching | - | 420 s |
+| `facts.py RUN_DIR --lookups`, cached | - | 55 s |
+
+- The deep run misses the spec's 15 minute budget. `deep.filelist` takes 509 s over three
+  targets (2,054,911 rows, 536 MB) and `deep.web_traffic` 165 s on one container.
+- `deep.filelist` parses at 1,663,381 rows/s; `test_filelist_throughput` asserts 70% of it
+  (`bench_facts.py` `FILELIST_MIN_ROWS_S`).
+- Most of the lookup time is osv: 1,412 queries, 21,617 `vuln` facts. A cached rerun still
+  rebuilds them all.
