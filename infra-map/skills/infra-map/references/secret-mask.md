@@ -100,6 +100,12 @@ under `## scrubbed`. A client's error text after a failed login is dropped. The 
 RabbitMQ `guest` password is public and stays as is. This mask and `scan.py` remain the
 second safeguard on the sidecar's output.
 
+The widened sources (home `.my.cnf`, `config.php`, compose `environment:`, RabbitMQ
+`conf.d`, and target.json `db_credentials`, which names paths only) feed the same scrub
+and the same client rules; compose labels reach the sidecar on stdin and are never printed.
+`test_db_sidecar.py` checks, per new source, that its secret is in no output, no argv and
+no child environment but psql's `PGPASSWORD`.
+
 ## Look-alike lines the config rows leave alone
 
 The mask sees one line with no file name, so a row tells a secret file from probe output by

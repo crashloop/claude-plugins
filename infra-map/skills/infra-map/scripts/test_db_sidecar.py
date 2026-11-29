@@ -91,14 +91,19 @@ def put(root, rel, text, mode=None):
     return path
 
 
-def run_db(root, engine, mode='discover', exclude=EXCLUDE, trace=None):
-    """Runs the sidecar on a fake root; returns (exit code, stdout, stderr)."""
-    cmd = ['perl', str(DB_PL), engine, exclude, mode]
+def run_db(root, engine, mode='discover', exclude=EXCLUDE, trace=None, files='', labels=''):
+    """Runs the sidecar on a fake root; returns (exit code, stdout, stderr).
+
+    `files` is the FILES argument (target.json entries); `labels` the compose label lines
+    a host-side probe body pipes in.
+    """
+    cmd = ['perl', str(DB_PL), engine, exclude, files, mode]
     if trace:
         cmd = ['strace', '-f', '-qq', '-o', str(trace), '-e', 'trace=file,network'] + cmd
     env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LC_ALL': 'C',
            'IM_DB_ROOT': str(root)}
-    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False, env=env)
+    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False, env=env,
+                          input=labels.encode())
     return proc.returncode, proc.stdout.decode(), proc.stderr.decode()
 
 
@@ -477,10 +482,14 @@ def test_excluded_paths_are_never_touched_and_nothing_connects(tmp_path):
     assert any('keep-outer' in c for c in calls)
 
 
-@pytest.mark.parametrize('args', [('oracle', EXCLUDE, 'discover'), ('mysql', EXCLUDE, 'query'),
-                                  ('mysql',), ('mysql', EXCLUDE, 'query', 'nonesuch'),
-                                  ('redis', EXCLUDE, 'discover', 'version'),
-                                  ('redis', EXCLUDE, 'scan', 'version')])
+@pytest.mark.parametrize('args', [('oracle', EXCLUDE, '', 'discover'),
+                                  ('mysql', EXCLUDE, '', 'query'),
+                                  ('mysql',), ('mysql', EXCLUDE, '', 'query', 'nonesuch'),
+                                  ('redis', EXCLUDE, '', 'discover', 'version'),
+                                  ('redis', EXCLUDE, '', 'scan', 'version'),
+                                  ('mysql', EXCLUDE, 'discover'),
+                                  ('mysql', EXCLUDE, 'mysql\tini\t/x.conf', 'discover'),
+                                  ('mysql', EXCLUDE, 'mysql\tmy-cnf\trel/x.cnf', 'discover')])
 def test_bad_arguments_exit_2(tmp_path, args):
     env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'IM_DB_ROOT': str(tmp_path)}
     proc = subprocess.run(['perl', str(DB_PL), *args], capture_output=True, timeout=30,
@@ -595,13 +604,14 @@ def fake_clients(root, **kw):
         clients.remove()
 
 
-def run_query(root, engine, *names, path=None):
+def run_query(root, engine, *names, path=None, files='', labels=''):
     """Runs `query` mode with only `path` on PATH; returns (exit code, stdout, stderr)."""
     env = {'PATH': str(path) if path else '/nonexistent', 'LC_ALL': 'C',
            'IM_DB_ROOT': str(root)}
-    proc = subprocess.run([shutil.which('perl'), str(DB_PL), engine, EXCLUDE, 'query',
+    proc = subprocess.run([shutil.which('perl'), str(DB_PL), engine, EXCLUDE, files, 'query',
                            *(names or ('version',))],
-                          capture_output=True, timeout=60, check=False, env=env)
+                          capture_output=True, timeout=60, check=False, env=env,
+                          input=labels.encode())
     return proc.returncode, proc.stdout.decode(), proc.stderr.decode()
 
 
@@ -1574,10 +1584,17 @@ def test_redis_probe_body_feeds_the_parser(tmp_path):
     fake = FakeRedis(password='PLANTED_inv')
     with serving(fake) as port:
         redis_env(tmp_path, port)
-        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LC_ALL': 'C',
-               'IM_DB_ROOT': str(tmp_path), 'IM_SIDECAR': str(DB_PL), 'IM_EXCLUDE': EXCLUDE}
-        proc = subprocess.run(['sh', str(REDIS_SH)], capture_output=True, timeout=60,
-                              check=False, env=env)
+        # Only perl on PATH: the body's `docker` branch must not see the workstation's docker.
+        tools = tmp_path.parent / f'{tmp_path.name}.tools'
+        tools.mkdir()
+        (tools / 'perl').symlink_to(shutil.which('perl'))
+        env = {'PATH': str(tools), 'LC_ALL': 'C', 'IM_DB_ROOT': str(tmp_path),
+               'IM_SIDECAR': str(DB_PL), 'IM_EXCLUDE': EXCLUDE, 'IM_DB_FILES': ''}
+        try:
+            proc = subprocess.run([shutil.which('sh'), str(REDIS_SH)], capture_output=True,
+                                  timeout=60, check=False, env=env)
+        finally:
+            shutil.rmtree(tools)
     assert proc.returncode == 0 and b'PLANTED' not in proc.stdout, proc.stderr
     assert not [c for c in fake.commands if 'requirepass' in c or c[0] in ('KEYS', 'SCAN', 'GET')]
     data = parse_sections([section('svc.redis', proc.stdout)]).get('redis:web')['data']
@@ -1587,3 +1604,281 @@ def test_redis_probe_body_feeds_the_parser(tmp_path):
     assert (data['failed_logins'], data['requirepass_set']) == (1, True)
     assert data['keyspace'] == {'db0': {'keys': 12, 'expires': 2}}
     assert data['config']['tls-port'] is None and data['slowlog_len'] == 4
+
+
+# Widened sources (#40): home .my.cnf, conf.d, config.php, compose files, target.json paths.
+
+PASSWD = ('root:x:0:0:root:/root:/bin/bash\n'
+          'mysql:x:106:110:MySQL Server,,,:/var/lib/mysql:/bin/false\n'
+          'www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n'
+          'nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n'
+          'app:x:1001:1001::/var/lib/mysql:/bin/sh\n'
+          'odd:x:9:9::relative:/bin/sh\n'
+          'hidden:x:1002:1002::/home/keep-out:/bin/sh\n')
+CLIENT_CNF = '[mysql]\npassword = PLANTED_other\n[client]\nuser = app\npassword = PLANTED_h1\n'
+PHP_DEFINES = """<?php
+// define('DB_PASSWORD', 'PLANTED_commented');
+define('DB_HOST', '172.18.0.3');
+define("DB_USER", 'shop');
+define('DB_PASSWORD', 'PLANTED_d1');
+define('AMQP_HOST', '172.18.0.9');
+define('AMQP_USER', 'mq');
+define('AMQP_PASS', 'PLANTED_a1');
+"""
+PHP_ASSIGN = """<?php
+/* $config['db']['pass'] = 'PLANTED_old'; */
+$config['db']['host'] = '127.0.0.1';
+$config['db']['user'] = 'shop';
+$config['db']['pass'] = 'PLANTED_c1';
+$config['db']['pass'] = 'PLANTED_second';
+$config['site']['title'] = 'PLANTED_not_a_field';
+"""
+PHP_PG = """<?php
+$db['default']['dbdriver'] = 'postgre';
+$db['default']['hostname'] = 'localhost';
+$db['default']['username'] = 'shop';
+$db['default']['password'] = 'PLANTED_g1';
+$db['default']['database'] = 'shop';
+"""
+COMPOSE = """# made up
+name: shop
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MYSQL_ROOT_PASSWORD: ${ROOT_PW}
+      MARIADB_ROOT_PASSWORD: "PLANTED_cr"   # quoted
+  app:
+    image: shop:1
+    environment:
+      - DB_HOST=172.18.0.6
+      - "DB_USERNAME=shop"
+      - DB_PASSWORD=${DB_PW:-PLANTED_cdef}
+      - UNSET=${NOPE}
+    volumes:
+      - ./src:/var/www/html
+  cache:
+    environment:
+      REDIS_PASSWORD: ${MISSING}
+volumes:
+  data:
+    environment:
+      MYSQL_ROOT_PASSWORD: PLANTED_not_a_service
+"""
+LABELLED = """services:
+  db:
+    environment:
+      MYSQL_ROOT_PASSWORD: PLANTED_l1
+  web:
+    environment:
+      DB_HOST: db
+      DB_USER: shop
+      DB_PASSWORD: PLANTED_l2
+  aio:
+    environment:
+      DB_HOST: 127.0.0.1
+      DB_PASSWORD: PLANTED_l3
+  ext:
+    environment:
+      DB_HOST: 203.0.113.9
+      DB_PASSWORD: PLANTED_l4
+"""
+
+
+def label_line(folder, service, *ips):
+    """One container as the probe body pipes it: labels JSON, a blank, networks JSON."""
+    tags = {'com.docker.compose.project.working_dir': folder,
+            'com.docker.compose.service': service, 'org.example.other': 'x'}
+    nets = {f'net{n}': {'IPAddress': ip, 'Gateway': '172.18.0.1'} for n, ip in enumerate(ips)}
+    return f'{json.dumps(tags)} {json.dumps(nets)}\n'
+
+
+LABELS = (label_line('/data/stack', 'db', '172.18.0.5')
+          + label_line('/data/stack/', 'web', '172.18.0.6', '172.19.0.6')
+          + label_line('/data/stack', 'aio', '172.18.0.7')
+          + label_line('/home/keep-out/x', 'db', '172.18.0.8')
+          + label_line('relative', 'db', '172.18.0.9') + label_line('', '', '172.17.0.2')
+          + 'null {}\nnot json\n{} {}\n')
+
+
+def test_home_my_cnf_reads_each_account_home_once(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/etc/passwd', PASSWD)
+    put(tmp_path, '/root/.my.cnf', CLIENT_CNF)
+    put(tmp_path, '/var/lib/mysql/.my.cnf', CLIENT_CNF.replace('h1', 'h2'))
+    put(tmp_path, '/var/www/.my.cnf', CLIENT_CNF.replace('h1', 'h3'))
+    put(tmp_path, '/home/keep-out/.my.cnf', CLIENT_CNF.replace('h1', 'hidden'))
+    got = discover(tmp_path, 'mysql', secrets=['PLANTED'])
+    assert rows(got['sources']) == [('root-my-cnf', '/root/.my.cnf', 'yes', '-'),
+                                    ('home-my-cnf', '/var/lib/mysql/.my.cnf', 'yes', '-'),
+                                    ('home-my-cnf', '/var/www/.my.cnf', 'yes', '-')]
+    assert discover(tmp_path, 'postgres')['sources'] == []
+
+
+def test_rabbitmq_conf_reads_every_conf_of_its_folder(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/etc/rabbitmq/conf.d/10-defaults.conf', RABBIT)
+    put(tmp_path, '/etc/rabbitmq/conf.d/20-other.conf', 'log.file.level = info\n')
+    put(tmp_path, '/etc/rabbitmq/enabled_plugins', RABBIT)
+    put(tmp_path, '/etc/rabbitmq/conf.d/deeper/x.conf', RABBIT.replace('pw', 'deep'))
+    got = discover(tmp_path, 'rabbitmq', secrets=['PLANTED'])
+    assert rows(got['sources']) == [
+        ('rabbitmq-conf', '/etc/rabbitmq/conf.d/10-defaults.conf', 'yes', '-')]
+
+
+@pytest.mark.parametrize('engine,text,want', [
+    ('mysql', PHP_DEFINES, ('yes', '172.18.0.3:3306')),
+    ('rabbitmq', PHP_DEFINES, ('yes', '172.18.0.9:15672')),
+    ('mysql', PHP_ASSIGN, ('yes', '127.0.0.1:3306')),
+    ('postgres', PHP_PG, ('yes', '127.0.0.1:5432')),
+])
+def test_php_config_shapes(tmp_path, engine, text, want):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/var/www/shop/app/config.php', text)
+    put(tmp_path, '/var/www/shop/lib/config.php', "<?php\n$config['theme'] = 'dark';\n")
+    got = discover(tmp_path, engine, secrets=['PLANTED'])
+    assert rows(got['sources']) == [('php-config', '/var/www/shop/app/config.php', *want)]
+
+
+def test_compose_environment_shapes_and_interpolation(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/shop/docker-compose.yml', COMPOSE)
+    put(tmp_path, '/srv/shop/.env', 'ROOT_PW=PLANTED_env_root\n')
+    got = discover(tmp_path, 'mysql', secrets=['PLANTED'])
+    path = '/srv/shop/docker-compose.yml'
+    # .env beside it is no app-env source: it holds no DB_* key.
+    assert rows(got['sources']) == [('compose', path, 'yes', '-'), ('compose', path, 'yes', '-'),
+                                    ('compose', path, 'yes', '172.18.0.6:3306')]
+    got = discover(tmp_path, 'redis', secrets=['PLANTED'])
+    assert rows(got['sources']) == [('none', '-', 'no', '-')]
+    for name in ('compose.yml', 'compose.yaml', 'docker-compose.yaml'):
+        put(tmp_path, f'/opt/{name}/{name}', COMPOSE)  # no service names: nothing resolved
+    files = [r[1] for r in rows(discover(tmp_path, 'mysql')['sources'])]
+    assert sorted(set(files)) == ['/opt/compose.yaml/compose.yaml', '/opt/compose.yml/compose.yml',
+                                  '/opt/docker-compose.yaml/docker-compose.yaml', path]
+
+
+def test_compose_labels_map_services_to_their_containers(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/data/stack/compose.yaml', LABELLED)
+    put(tmp_path, '/home/keep-out/x/compose.yml', LABELLED.replace('PLANTED', 'PLANTED_hidden'))
+    put(tmp_path, '/relative/compose.yml', LABELLED.replace('PLANTED', 'PLANTED_rel'))
+    code, out, err = run_db(tmp_path, 'mysql', labels=LABELS)
+    assert code == 0 and 'PLANTED' not in out + err and 'keep-out' not in out, err
+    got = parts(out)
+    path = '/data/stack/compose.yaml'
+    assert rows(got['endpoints']) == [('mysql', '172.18.0.5:3306', 'compose', 'db'),
+                                      ('mysql', '172.18.0.7:3306', 'compose', 'aio')]
+    assert rows(got['sources']) == [('compose', path, 'yes', '172.18.0.5:3306'),
+                                    ('compose', path, 'yes', '172.18.0.5:3306'),
+                                    ('compose', path, 'no', '172.18.0.7:3306'),
+                                    ('compose', path, 'no', '-')]
+    assert rows(got['notes']) == [('outside reach', path)]
+    # Without labels (a container run) the folder is not searched at all.
+    assert discover(tmp_path, 'mysql')['sources'] == []
+
+
+FILES = ('mysql\tmy-cnf\t/data/conf/client.cnf\nrabbitmq\trabbitmq-conf\t/data/mq/r.conf\n'
+         'mysql\tphp-config\t/home/keep-out/config.php\nmysql\tcompose\t/data/c/compose.yml\n'
+         'mysql\tapp-env\t/data/missing/.env')
+
+
+def test_target_file_entries_come_after_the_admin_sources(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/data/conf/client.cnf', CLIENT_CNF)
+    put(tmp_path, '/data/mq/r.conf', RABBIT)
+    put(tmp_path, '/home/keep-out/config.php', PHP_ASSIGN)
+    put(tmp_path, '/data/c/compose.yml', COMPOSE)
+    put(tmp_path, '/root/.my.cnf', CLIENT_CNF.replace('h1', 'r1'))
+    put(tmp_path, '/srv/a/.env', 'DB_PASSWORD=PLANTED_e1\n')
+    code, out, err = run_db(tmp_path, 'mysql', files=FILES)
+    assert code == 0 and 'PLANTED' not in out + err and 'keep-out' not in out, err
+    assert [r[:2] for r in rows(parts(out)['sources'])] == [
+        ('root-my-cnf', '/root/.my.cnf'), ('target-file', '/data/c/compose.yml'),
+        ('target-file', '/data/c/compose.yml'), ('target-file', '/data/conf/client.cnf'),
+        ('app-env', '/srv/a/.env')]
+    fake_proc(tmp_path, tcp=[('0.0.0.0', 15672, '0A')], **NET)
+    code, out, err = run_db(tmp_path, 'rabbitmq', files=FILES)
+    assert code == 0 and 'PLANTED' not in out + err, err
+    assert rows(parts(out)['sources']) == [('guest', '-', 'yes', '127.0.0.1:15672'),
+                                           ('target-file', '/data/mq/r.conf', 'yes', '-')]
+
+
+def test_loopback_and_localhost_configs_join_the_listener(tmp_path):
+    fake_proc(tmp_path, tcp6=[('::', 3306, '0A')], unix=[('/run/mysqld/mysqld.sock', True)],
+              **NET)
+    put(tmp_path, '/opt/pma/config.inc.php', PMA.replace("'PLANTED_pw'", "''"))
+    put(tmp_path, '/srv/a/.env', 'DB_HOST=127.0.0.1\nDB_PASSWORD=PLANTED_j1\n')
+    put(tmp_path, '/srv/b/.env', 'DB_HOST=127.0.0.1\nDB_PORT=3307\nDB_PASSWORD=PLANTED_j2\n')
+    got = discover(tmp_path, 'mysql', secrets=['PLANTED'])
+    assert rows(got['endpoints']) == [('mysql', '/run/mysqld/mysqld.sock', 'listen', '-'),
+                                      ('mysql', '[::1]:3306', 'listen', '-'),
+                                      ('mysql', '127.0.0.1:3307', 'app-env', '127.0.0.1')]
+    assert rows(got['sources']) == [
+        ('socket', '-', 'no', '/run/mysqld/mysqld.sock'),
+        ('app-env', '/srv/a/.env', 'no', '[::1]:3306'),
+        ('app-env', '/srv/b/.env', 'no', '127.0.0.1:3307'),
+        ('phpmyadmin', '/opt/pma/config.inc.php', 'yes', '/run/mysqld/mysqld.sock')]
+
+
+def mysql_case(root, case):
+    """Plants one widened source for a mysql login; returns (kind, file, files, labels)."""
+    if case == 'home-my-cnf':
+        fake_proc(root, unix=[('/run/mysqld/mysqld.sock', True)], **NET)
+        put(root, '/etc/passwd', PASSWD)
+        put(root, '/var/lib/mysql/.my.cnf', CLIENT_CNF.replace('h1', 'q'))
+        return 'home-my-cnf', '/var/lib/mysql/.my.cnf', '', ''
+    if case == 'php-config':
+        fake_proc(root, tcp=[('127.0.0.1', 3306, '0A')], **NET)
+        put(root, '/var/www/app/config.php', PHP_ASSIGN.replace('c1', 'q'))
+        return 'php-config', '/var/www/app/config.php', '', ''
+    if case == 'compose':
+        fake_proc(root, **NET)
+        put(root, '/data/stack/compose.yaml', LABELLED.replace('l1', 'q'))
+        return 'compose', '/data/stack/compose.yaml', '', LABELS
+    fake_proc(root, tcp=[('127.0.0.1', 3306, '0A')], **NET)
+    put(root, '/data/conf/client.cnf', CLIENT_CNF.replace('h1', 'q') + 'host = 127.0.0.1\n')
+    return 'target-file', '/data/conf/client.cnf', FILES, ''
+
+
+@pytest.mark.parametrize('case', ['home-my-cnf', 'php-config', 'compose', 'target-file'])
+def test_widened_mysql_source_secret_stays_in_the_pipe(tmp_path, case):
+    kind, path, files, labels = mysql_case(tmp_path, case)
+    with fake_clients(tmp_path, accept=['PLANTED_q']) as fake:
+        code, out, err = run_query(tmp_path, 'mysql', path=fake.bin, files=files, labels=labels)
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert calls and not [v for c in calls for v in c['env'].values() if 'PLANTED' in v]
+    assert any('password="PLANTED_q"' in (c['defaults'] or '') for c in calls)
+    logins = [b[1] for b in servers(out) if b[1][0] == 'login']
+    assert [row.split('\t')[:2] for _, (row,) in logins if not row.startswith('-')] == [
+        [kind, path]]
+
+
+def test_widened_postgres_source_secret_is_only_in_pgpassword(tmp_path):
+    fake_proc(tmp_path, **NET)
+    put(tmp_path, '/srv/app/config.php', PHP_PG)
+    with fake_clients(tmp_path, accept=['PLANTED_g1']) as fake:
+        code, out, err = run_query(tmp_path, 'postgres', path=fake.bin)
+        calls = fake.calls()
+    no_secret('PLANTED', code, out, err, calls)
+    assert [k for c in calls for k, v in c['env'].items() if 'PLANTED' in v] == ['PGPASSWORD']
+    assert servers(out)[0][1] == ('login', ['php-config\t/srv/app/config.php\t0\t127.0.0.1:5432'])
+
+
+@pytest.mark.parametrize('rel,text', [
+    ('/etc/rabbitmq/conf.d/10-defaults.conf', 'default_user = app\ndefault_pass = PLANTED_rq\n'),
+    ('/var/www/mq/config.php', "<?php\ndefine('AMQP_HOST', '127.0.0.1');\n"
+     "define('AMQP_USER', 'app');\ndefine('AMQP_PASSWORD', 'PLANTED_rq');\n"),
+])
+def test_widened_rabbitmq_source_secret_is_never_printed(tmp_path, rel, text):
+    fake = FakeRabbit('app', 'PLANTED_rq')
+    with serving(fake) as port:
+        fake_proc(tmp_path, tcp=[('0.0.0.0', port, '0A')], **NET)
+        put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', f'management.tcp.port = {port}\n')
+        put(tmp_path, rel, text)
+        code, out, err = run_query(tmp_path, 'rabbitmq')
+    assert code == 0 and 'PLANTED' not in out + err, err
+    assert [r[1:] for r in fake.requests] == [('guest', 'guest'), ('app', 'PLANTED_rq')]
+    kind = 'rabbitmq-conf' if rel.startswith('/etc') else 'php-config'
+    assert servers(out)[0][1] == ('login', [f'{kind}\t{rel}\t1\t127.0.0.1:{port}'])

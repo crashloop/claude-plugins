@@ -1,9 +1,12 @@
 #!/usr/bin/perl
 # Database sidecar: the endpoints of one engine a target reaches, their credential sources,
 # and a read-only login that runs reviewed constants.
-# Usage: perl db.pl ENGINE EXCLUDE discover
-#        perl db.pl ENGINE EXCLUDE query NAME...   (ENGINE: mysql, postgres, redis or rabbitmq)
+# Usage: perl db.pl ENGINE EXCLUDE FILES discover
+#        perl db.pl ENGINE EXCLUDE FILES query NAME...   (ENGINE: mysql, postgres, redis, rabbitmq)
 # EXCLUDE holds excluded paths, one per line: nothing under them is read or followed.
+# FILES holds target.json's credential files, `engine<TAB>format<TAB>path` per line.
+# Stdin may carry compose labels, one container per line as JSON strings: project folder,
+# service, then its IPv4 addresses (the host-side probe body pipes them from docker inspect).
 # Discovery makes no connection. Secrets stay in memory: never printed, never in argv.
 use strict;
 use warnings;
@@ -169,26 +172,35 @@ my %SOCKETS = (
     rabbitmq => [],
 );
 # The decided source order: admin access first, then the configs the services use.
-my @KINDS = qw(socket peer none debian-cnf root-my-cnf guest app-env wp-config drupal joomla
-               phpmyadmin rabbitmq-conf proc-environ);
+my @KINDS = qw(socket peer none debian-cnf root-my-cnf home-my-cnf guest target-file app-env
+               wp-config drupal joomla phpmyadmin php-config compose rabbitmq-conf proc-environ);
 my %RANK = map { $KINDS[$_] => $_ } 0 .. $#KINDS;
 my ($MAX, $DEPTH) = (262144, 4);    # files under 256 KB, at most 4 levels below a base
 my @BASES = qw(/var/www /srv /opt);
+my @ALL = qw(mysql postgres redis rabbitmq);
+my @COMPOSE = qw(compose.yaml compose.yml docker-compose.yaml docker-compose.yml);
 # Config file name: [source kind, engines it can name, parser].
 my %CONFIGS = (
-    '.env' => ['app-env', [qw(mysql postgres redis rabbitmq)], \&parse_env],
+    '.env' => ['app-env', \@ALL, \&parse_env],
     'wp-config.php' => ['wp-config', ['mysql'], \&parse_wp],
     'settings.php' => ['drupal', [qw(mysql postgres)], \&parse_drupal],
     'configuration.php' => ['joomla', [qw(mysql postgres)], \&parse_joomla],
     'config.inc.php' => ['phpmyadmin', ['mysql'], \&parse_pma],
+    'config.php' => ['php-config', \@ALL, \&parse_php_config],
+    map { $_ => ['compose', \@ALL, \&parse_compose] } @COMPOSE,
 );
+# The formats a target.json credential file may name.
+my %FORMATS = ('app-env' => \&parse_env, 'wp-config' => \&parse_wp, drupal => \&parse_drupal,
+               joomla => \&parse_joomla, phpmyadmin => \&parse_pma,
+               'php-config' => \&parse_php_config, compose => \&parse_compose,
+               'rabbitmq-conf' => \&parse_rabbit_conf, 'my-cnf' => \&parse_cnf);
 
 sub usage {
-    print STDERR "usage: $0 mysql|postgres|redis|rabbitmq EXCLUDE discover|query NAME...\n";
+    print STDERR "usage: $0 mysql|postgres|redis|rabbitmq EXCLUDE FILES discover|query NAME...\n";
     exit 2;
 }
 
-my ($ENGINE, $ROOT, @EXCLUDE, @notes, %seen, %TEXT);
+my ($ENGINE, $ROOT, @EXCLUDE, @FILES, %LABELS, @notes, %seen, %TEXT);
 
 sub excluded {
     my $p = shift;
@@ -368,11 +380,104 @@ sub parse_rabbit_conf {
     return {engine => 'rabbitmq', user => $v{default_user}, pass => $v{default_pass}};
 }
 
+# An app's config.php: `define('DB_X', 'v')` (and RABBITMQ_, AMQP_, REDIS_) by the .env key
+# rules, and `$db[...]['password'] = 'v'` assignments under a database-named array.
+my %PHP_FIELD = (
+    (map { $_ => 'user' } qw(user username dbuser db_user)),
+    (map { $_ => 'pass' } qw(pass password passwd dbpass db_pass db_password)),
+    (map { $_ => 'host' } qw(host hostname server dbhost db_host)),
+    (map { $_ => 'db' } qw(name dbname database db_name)),
+    (map { $_ => 'driver' } qw(driver dbdriver dbtype type)),
+    port => 'port', socket => 'socket');
+
+sub parse_php_config {
+    my $code = php_code(shift);
+    my (%kv, %v);
+    while ($code =~ /define\(\s*['"]((?:DB|RABBITMQ|AMQP|REDIS)_[A-Z_]+)['"]\s*,
+                     \s*['"]([^'"]*)['"]\s*\)/gx) {
+        $kv{$1} //= $2;
+    }
+    $kv{"RABBITMQ_$_"} //= $kv{"AMQP_$_"} for qw(HOST USER PASS PASSWORD);
+    while ($code =~ /(\$[A-Za-z_]\w*(?:\[\s*['"]\w+['"]\s*\])*)\[\s*['"](\w+)['"]\s*\]
+                     \s*=\s*['"]([^'"]*)['"]/gx) {
+        my ($array, $field, $value) = ($1, $PHP_FIELD{lc $2}, $3);
+        $v{$field} //= $value if $field && $array =~ /db|database|mysql|pgsql|postgres/i;
+    }
+    my @out = env_records(\%kv, 0);
+    push @out, {engine => ($v{driver} // '') =~ /pg|postgre/i ? 'postgres' : 'mysql',
+                map { $_ => $v{$_} } qw(user pass host port socket db)}
+        if grep { defined $v{$_} } qw(user pass host socket);
+    return @out;
+}
+
+# A YAML scalar as written: quotes stripped, or a trailing ` #` comment dropped.
+sub yaml_scalar {
+    my $v = shift;
+    return $2 if $v =~ /^(["'])(.*?)\1\s*(?:#.*)?\z/;
+    $v =~ s/\s+#.*\z//;
+    return length $v ? $v : undef;
+}
+
+# `${VAR}`, `${VAR:-x}`, `${VAR-x}` and `$VAR` from the project's .env, as compose fills
+# them; undef when a variable stays unfilled.
+sub interpolate {
+    my ($v, $vars) = @_;
+    return undef unless defined $v;
+    my $ok = 1;
+    $v =~ s~\$\$|\$\{([A-Za-z_]\w*)(?:(:?-)([^\}]*))?\}|\$([A-Za-z_]\w*)~
+        my ($name, $op, $default) = ($1 // $4, $2, $3);
+        my $got = defined $name ? $vars->{$name} : '$';
+        $got = $default if defined $op && !length($got // '');
+        $ok = 0 unless defined $got;
+        $got // '';
+    ~ge;
+    return $ok && $v !~ /\$\{/ && length $v ? $v : undef;
+}
+
+# A compose file's `services.<name>.environment` (a mapping or a `- KEY=value` list), with
+# the image and .env keys of a container's environment. Records keep service and folder.
+sub parse_compose {
+    my ($text, $path) = @_;
+    my $dir = $path =~ s{/[^/]*\z}{}r;
+    my %vars = map { kv_line($_) } split /\n/, read_source(($dir || '') . '/.env') // '';
+    my ($in, $at, $child, $env_at, $svc, %env, @order);
+    for my $line (split /\n/, $text) {
+        next if $line =~ /^\s*(?:#.*)?\z/;
+        my ($indent, $body) = $line =~ /^( *)(.*?)\s*\z/;
+        $indent = length $indent;
+        if ($indent == 0) {
+            ($in, $at, $svc) = ($body =~ /^services:\z/, undef, undef);
+            next;
+        }
+        next unless $in;
+        $at //= $indent;
+        if ($indent <= $at) {
+            $svc = $indent == $at && $body =~ /^([A-Za-z0-9._-]+):\z/ ? $1 : undef;
+            push @order, $svc if defined $svc && !$env{$svc};
+            $env{$svc} //= {} if defined $svc;
+            ($child, $env_at) = ();
+            next;
+        }
+        next unless defined $svc;
+        if (defined $env_at && $indent > $env_at) {
+            my ($key, $value) = $body =~ /^-\s*(.+)\z/
+                ? (yaml_scalar($1) // '') =~ /^([A-Za-z_]\w*)=(.*)\z/s
+                : $body =~ /^([A-Za-z_]\w*):(?:\s+(.*))?\z/ ? ($1, yaml_scalar($2 // '')) : ();
+            $env{$svc}{$key} //= interpolate($value, \%vars) if defined $key;
+            next;
+        }
+        $child //= $indent;
+        $env_at = $indent == $child && $body eq 'environment:' ? $indent : undef;
+    }
+    return map { my $s = $_; map { {%$_, service => $s, project => $dir} }
+                 env_records($env{$s}, 1) } @order;
+}
+
 # Records of one file, tagged with its kind and path.
 sub from_file {
     my ($path, $kind, $parser) = @_;
     my $text = read_source($path) // return ();
-    return map { {%$_, kind => $kind, file => $path} } $parser->($text);
+    return map { {%$_, kind => $kind, file => $path} } $parser->($text, $path);
 }
 
 # Config files below one base, depth first in name order; links are never followed,
@@ -566,7 +671,10 @@ sub record_endpoint {
     my ($rec, $unix) = @_;
     my ($host, $port, $socket) = ($rec->{host} // '', $rec->{port}, $rec->{socket});
     ($host, $socket) = ('', $1) if $host =~ m{^[^/]*:(/.+)\z};
-    if (defined $socket && length $socket) {
+    ($host, $port) = ($1, $2 // $port) if $host =~ /^\[([^\]]+)\](?::([0-9]+))?\z/
+        || $host =~ /^([^:]+):([0-9]+)\z/;
+    my $mapped = labelled($rec, $host, $socket);
+    if (!$mapped && defined $socket && length $socket) {
         # Debian links /var/run to /run: a config may name either spelling of a listener.
         my $alt = $socket =~ m{^/var/run/} ? $socket =~ s{^/var}{}r
             : $socket =~ m{^/run/} ? "/var$socket" : $socket;
@@ -574,31 +682,81 @@ sub record_endpoint {
         note('outside reach', $rec->{file});
         return '-';
     }
-    return '-' unless length $host;
-    ($host, $port) = ($1, $2 // $port) if $host =~ /^\[([^\]]+)\](?::([0-9]+))?\z/
-        || $host =~ /^([^:]+):([0-9]+)\z/;
+    return '-' unless $mapped || length $host;
+    # MySQL's `localhost` is the socket: one server, not a new endpoint.
+    my ($sock) = map { $_->[1] } grep { $_->[2] eq 'listen' && $_->[1] =~ m{^/} } @endpoints;
+    return $sock if !$mapped && $ENGINE eq 'mysql' && $host eq 'localhost' && defined $sock;
     $port = $PORT{$ENGINE} if $ENGINE eq 'rabbitmq' || !defined $port || $port !~ /^[0-9]{1,5}\z/
         || $port < 1 || $port > 65535;
-    my @addrs = resolve($host);
+    my ($name, @addrs) = $mapped ? @$mapped : ($host, resolve($host));
     return do { note('unresolved name', $rec->{file}); '-' } unless @addrs;
-    my @kept = map { address(@$_, $port) } grep { reached(@$_) } @addrs;
+    my @kept = map { $mapped ? $_ : same_listener($_) }
+        map { address(@$_, $port) } grep { reached(@$_) } @addrs;
     return do { note('outside reach', $rec->{file}); '-' } unless @kept;
-    add_endpoint($_, $rec->{kind}, $host) for @kept;
+    add_endpoint($_, $rec->{kind}, $name) for @kept;
     return $kept[0];
+}
+
+# A loopback address at a port where this engine has a loopback listener is that listener.
+sub same_listener {
+    my $address = shift;
+    return $address if !is_loop($address) || $endpoint{$address};
+    my $port = (split_address($address))[1];
+    my ($listen) = grep { is_loop($_) && (split_address($_))[1] == $port }
+        map { $_->[1] } grep { $_->[2] eq 'listen' } @endpoints;
+    return $listen // $address;
+}
+
+# The containers a compose record means, from the labels: [name, [family, raw]...] for its
+# own service (no host, localhost or loopback) or another service of its project.
+sub labelled {
+    my ($rec, $host, $socket) = @_;
+    my $project = $LABELS{$rec->{project} // return undef} // return undef;
+    my $own = !length $host && !length($socket // '')
+        || $host eq 'localhost' || $host =~ /^(?:127\.[0-9.]+|::1)\z/;
+    my $service = $own ? $rec->{service} : $host;
+    my $ips = $project->{$service} // return undef;
+    return @$ips ? [$service, map { [AF_INET, inet_pton(AF_INET, $_)] } @$ips] : undef;
 }
 
 # A record with none of these says nothing; one with a host but no secret names an endpoint
 # (a Redis without a password, say) and is no source.
 my @FIELDS = qw(user pass host socket);
 
+# The home folder of every /etc/passwd account, once each; /root is root-my-cnf's.
+sub homes {
+    my %once = ('/' => 1, '/root' => 1);
+    return grep { m{^/} && !$once{$_}++ }
+        map { (split /:/, $_, 7)[5] // '' } read_lines('/etc/passwd');
+}
+
+# RabbitMQ's new-style config files: /etc/rabbitmq/*.conf, then conf.d/*.conf, by name.
+sub rabbit_confs {
+    my @files;
+    for my $dir ('/etc/rabbitmq', '/etc/rabbitmq/conf.d') {
+        next if excluded($dir) || !opendir my $dh, "$ROOT$dir";
+        my @names = grep { /\A[^\n\/]+\.conf\z/ } readdir $dh;
+        push @files, map { "$dir/$_" }
+            sort { ($b eq 'rabbitmq.conf') <=> ($a eq 'rabbitmq.conf') || $a cmp $b } @names;
+        closedir $dh;
+    }
+    return @files;
+}
+
 sub records {
     my @recs;
     if ($ENGINE eq 'mysql') {
         push @recs, from_file('/etc/mysql/debian.cnf', 'debian-cnf', \&parse_cnf);
         push @recs, from_file('/root/.my.cnf', 'root-my-cnf', \&parse_cnf);
+        push @recs, from_file("$_/.my.cnf", 'home-my-cnf', \&parse_cnf) for homes();
     }
-    push @recs, from_file('/etc/rabbitmq/rabbitmq.conf', 'rabbitmq-conf', \&parse_rabbit_conf)
+    push @recs, map { from_file($_, 'rabbitmq-conf', \&parse_rabbit_conf) } rabbit_confs()
         if $ENGINE eq 'rabbitmq';
+    push @recs, from_file($_->[2], 'target-file', $FORMATS{$_->[1]})
+        for grep { $_->[0] eq $ENGINE } @FILES;
+    for my $dir (sort keys %LABELS) {
+        push @recs, from_file("$dir/$_", 'compose', \&parse_compose) for @COMPOSE;
+    }
     my @bases = @BASES;
     if (!excluded('/home') && opendir my $dh, "$ROOT/home") {
         push @bases, map { "/home/$_" } sort(grep { $_ ne '.' && $_ ne '..' } readdir $dh);
@@ -618,11 +776,11 @@ sub records {
 
 sub secret_less { return !length($_[0]{user} // '') && !length($_[0]{pass} // '') }
 
-# A port of rabbitmq.conf: the first of KEYS set, else DEFAULT. The management port is
+# A port of the rabbit_confs files: the first of KEYS set, else DEFAULT. The management port is
 # `management.tcp.port` (or the legacy `management.listener.port`), else 15672.
 sub rabbit_port {
     my ($default, @keys) = @_;
-    my $text = read_source('/etc/rabbitmq/rabbitmq.conf') // return $default;
+    my $text = join "\n", map { read_source($_) // '' } rabbit_confs();
     for my $key (@keys) {
         next unless $text =~ /^\s*\Q$key\E\s*=\s*([0-9]{1,5})\s*$/m;
         return $1 if $1 >= 1 && $1 <= 65535;
@@ -1386,20 +1544,58 @@ sub constants {
 # Warnings and errors name a line, never a value: a message could quote a secret.
 sub line_of { return $_[0] =~ / line ([0-9]+)\.?\n?\z/ ? $1 : '?' }
 
+# target.json's credential files: [engine, format, path]; undef when a line is malformed.
+sub credential_files {
+    my @files;
+    for (grep { length } split /\n/, shift) {
+        return undef unless /\A(mysql|postgres|redis|rabbitmq)\t([a-z-]+)\t(\/[^\t\0]*)\z/
+            && $FORMATS{$2} && "$3/" !~ m{//|/\.\.?/};
+        push @files, [$1, $2, $3];
+    }
+    return \@files;
+}
+
+# Compose labels from stdin, one container per line: its labels and its networks as docker
+# prints them in JSON. Kept: {project folder: {service: [IPv4...]}}; bad lines are skipped.
+my ($PROJECT, $SERVICE) = ('com.docker.compose.project.working_dir', 'com.docker.compose.service');
+
+sub read_labels {
+    my (%labels, $text);
+    return %labels if -t STDIN;
+    read STDIN, $text, 1048576;
+    my $json = JSON::PP->new->allow_nonref;
+    for my $line (split /\n/, $text // '') {
+        my ($tags, $nets) = eval {
+            my ($first, $used) = $json->decode_prefix($line);
+            ($first, $json->decode(substr $line, $used));
+        };
+        next unless ref $tags eq 'HASH' && ref $nets eq 'HASH';
+        my ($dir, $service) = map { ref() ? undef : $_ } @$tags{$PROJECT, $SERVICE};
+        next unless defined $dir && $dir =~ m{\A/[^\n]*\z} && length($service // '');
+        my @ips = grep { defined && !ref && defined inet_pton(AF_INET, $_) }
+            map { ref $nets->{$_} eq 'HASH' ? $nets->{$_}{IPAddress} : undef } sort keys %$nets;
+        push @{$labels{$dir =~ s{(?<=.)/+\z}{}r}{$service}}, @ips;
+    }
+    return %labels;
+}
+
 sub main {
-    my ($engine, $exclude, $mode, @names) = @_;
+    my ($engine, $exclude, $files, $mode, @names) = @_;
     $SIG{__WARN__} = sub { print STDERR 'db.pl: warning at line ', line_of($_[0]), "\n" };
     $SIG{__DIE__} = sub {
         return if $^S;
         print STDERR 'db.pl: error at line ', line_of($_[0]), "\n";
         exit 3;
     };
-    usage() unless defined $mode && $PORT{$engine // ''} && defined $exclude
+    my $listed = credential_files($files // '');
+    usage() unless defined $mode && $PORT{$engine // ''} && defined $exclude && $listed
         && ($mode eq 'discover' && !@names
             || $mode eq 'query' && @names && !grep { !$QUERIES{$engine}{$_} } @names);
     # IM_DB_ROOT is for tests only: probes never set it, and sudo resets the environment.
     ($ENGINE, $ROOT) = ($engine, ($ENV{IM_DB_ROOT} // '') =~ s{/+\z}{}r);
     @EXCLUDE = grep { length } map { s{/+\z}{}r } split /\n/, $exclude;
+    @FILES = @$listed;
+    %LABELS = read_labels();
     $SIG{PIPE} = 'IGNORE';
     my ($endpoints, $sources, $servers) = discover();
     print_discovery($endpoints, $sources);

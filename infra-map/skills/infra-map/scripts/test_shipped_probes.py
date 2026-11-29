@@ -1088,11 +1088,42 @@ def test_mysql_runs_the_sidecar_with_its_query_names(shipped, tmp_path):
     assert code == 0
     got = parts(out)
     assert list(got) == ['credential files', 'perl']
-    # The excluded paths come as one argument, one per line.
+    # The excluded paths come as one argument, one per line; then target.json's files (none).
     assert got['perl'] == ['arg /dev/fd/3', 'arg mysql', f'arg {EXCLUDE[0]}', *EXCLUDE[1:],
-                           'arg query', *[f'arg {n}' for n in (
+                           'arg ', 'arg query', *[f'arg {n}' for n in (
                                'sizes', 'engines', 'largest', 'no_pk', 'myisam', 'status',
                                'variables', 'digests', 'accounts', 'replica')]]
+
+
+FAKE_DOCKER = """case $1 in
+    ps) echo "ps $*"; echo c0ffee1 ;;
+    inspect) echo "args $*"
+        echo '{"com.docker.compose.service": "db"} {"n": {"IPAddress": "172.18.0.5"}}' ;;
+esac
+"""
+
+
+@pytest.mark.parametrize('pid,engine', [('svc.mysql', 'mysql'), ('svc.postgres', 'postgres'),
+                                        ('svc.redis', 'redis'), ('svc.rabbitmq', 'rabbitmq')])
+def test_db_probes_pipe_compose_labels_and_pass_the_files(shipped, tmp_path, pid, engine):
+    probe = next(p for p in shipped if p.id == pid)
+    path = mysql_bin(tmp_path, perl=True)
+    (Path(path) / 'perl').write_text('#!/bin/sh\necho "## perl"\nfor a in "$@"; do echo "arg $a"; '
+                                     'done\nwhile read -r l; do echo "in $l"; done\n',
+                                     encoding='utf-8')
+    (Path(path) / 'docker').write_text(f'#!/bin/sh\n{FAKE_DOCKER}', encoding='utf-8')
+    (Path(path) / 'docker').chmod(0o755)
+    code, out = run_body(probe, path)
+    assert code == 0
+    got = parts(out)['perl']
+    assert got[:3] == ['arg /dev/fd/3', f'arg {engine}', f'arg {EXCLUDE[0]}']
+    assert got[2 + len(EXCLUDE)] == 'arg ' and got[3 + len(EXCLUDE)] == 'arg query'
+    # Running containers only (`ps -q`, no -a: the bootstrap streams no other), then their
+    # labels on stdin. The fake ps echoes its own arguments among the ids.
+    assert [line for line in got if line.startswith('in ')] == [
+        'in args inspect --type container --format {{json .Config.Labels}} '
+        '{{json .NetworkSettings.Networks}} -- ps ps -q --no-trunc c0ffee1',
+        'in {"com.docker.compose.service": "db"} {"n": {"IPAddress": "172.18.0.5"}}']
 
 
 def test_mysql_without_perl_runs_the_passwordless_queries(shipped, tmp_path):

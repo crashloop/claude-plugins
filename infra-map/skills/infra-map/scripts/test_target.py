@@ -80,6 +80,41 @@ def test_exclude_paths_must_be_normalised_and_plain(path):
     assert [e.split(':')[0] for e in errors] == ['exclude[1]'], errors
 
 
+def test_db_credentials_name_files_never_secrets():
+    doc = minimal()
+    doc['db_credentials'] = [
+        {'engine': 'mysql', 'file': '/data/conf/client.cnf', 'format': 'my-cnf'},
+        {'engine': 'rabbitmq', 'file': '/data/mq/r.conf', 'format': 'rabbitmq-conf'},
+        {'engine': 'postgres', 'file': '/srv/app/config.php', 'format': 'php-config'},
+        {'engine': 'redis', 'file': '/opt/stack/compose.yml', 'format': 'compose'}]
+    assert target.validate(doc) == []
+    assert target.db_files_text(doc['db_credentials']) == (
+        'mysql\tmy-cnf\t/data/conf/client.cnf\nrabbitmq\trabbitmq-conf\t/data/mq/r.conf\n'
+        'postgres\tphp-config\t/srv/app/config.php\nredis\tcompose\t/opt/stack/compose.yml')
+
+
+@pytest.mark.parametrize('item,where', [
+    ({'engine': 'oracle', 'file': '/x.cnf', 'format': 'my-cnf'}, 'engine'),
+    ({'engine': 'mysql', 'file': 'x.cnf', 'format': 'my-cnf'}, 'file'),
+    ({'engine': 'mysql', 'file': '/a/../x.cnf', 'format': 'my-cnf'}, 'file'),
+    ({'engine': 'mysql', 'file': '/a\tb', 'format': 'my-cnf'}, 'file'),
+    ({'engine': 'mysql', 'file': '/x.cnf', 'format': 'ini'}, 'format'),
+    ({'engine': 'mysql', 'file': '/x.cnf'}, 'format'),
+    ({'engine': 'mysql', 'file': '/x.cnf', 'format': 'my-cnf', 'password': 'x'}, 'password'),
+])
+def test_bad_db_credentials_are_named(item, where):
+    doc = minimal()
+    doc['db_credentials'] = [item]
+    assert [e.split(':')[0] for e in target.validate(doc)] == [f'db_credentials[0].{where}']
+
+
+def test_db_credentials_must_be_a_list_of_objects():
+    for bad, want in (({}, 'db_credentials'), (['x'], 'db_credentials[0]')):
+        doc = minimal()
+        doc['db_credentials'] = bad
+        assert [e.split(':')[0] for e in target.validate(doc)] == [want]
+
+
 @pytest.mark.parametrize('path', ['/home/um', '/srv/a.b/c-d_e', '/var/lib/x@y+z', '/a'])
 def test_plain_exclude_paths_pass(path):
     doc = minimal()
