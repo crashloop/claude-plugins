@@ -6,6 +6,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'verify-claims.js');
 const CLAIM = 'The bug is fixed and all tests pass.';
@@ -19,7 +20,9 @@ const bash = command => ({ type: 'assistant',
 function run(events, extra = {}) {
   const path = join(mkdtempSync(join(tmpdir(), 'creed-')), 't.jsonl');
   writeFileSync(path, events.map(e => JSON.stringify(e)).join('\n') + '\n');
-  const r = spawnSync('node', [SCRIPT], { input: JSON.stringify({ transcript_path: path, ...extra }) });
+  const { env = {}, ...rest } = extra;
+  const r = spawnSync('node', [SCRIPT], { input: JSON.stringify({ transcript_path: path, ...rest }),
+    env: { ...process.env, CREED_AB: '', ...env } });
   return r.stdout.toString() ? JSON.parse(r.stdout).decision : 'allow';
 }
 
@@ -37,4 +40,14 @@ test('falls back to the transcript when last_assistant_message is absent', () =>
 
 test('allows a message with no claim', () => {
   assert.equal(run([user('hi')], { last_assistant_message: 'Hello.' }), 'allow');
+});
+
+test('the gate is off in the A/B off arm', () => {
+  process.env.CREED_AB = '1';
+  const offArm = createRequire(import.meta.url)('./ab.js');
+  const sid = Array.from({ length: 50 }, (_, i) => `s${i}`).find(offArm);
+  delete process.env.CREED_AB;
+  const msg = { last_assistant_message: CLAIM, session_id: sid };
+  assert.equal(run([user('fix it')], { ...msg, env: { CREED_AB: '1' } }), 'allow');
+  assert.equal(run([user('fix it')], msg), 'block');
 });

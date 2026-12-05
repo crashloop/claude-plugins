@@ -1,0 +1,609 @@
+{
+  "schemaVersion": 1,
+  "claudeVersion": "2.1.337",
+  "startedAt": "2026-12-05T04:41:17.671Z",
+  "durationSeconds": 40,
+  "costUsd": 1.5899471,
+  "partial": false,
+  "suite": {
+    "root": "/tmp/creed-eval-kh93ih7p/creed",
+    "ablation": "none",
+    "modelOverride": "sonnet",
+    "caseFilter": "surgical-*",
+    "threshold": 0,
+    "concurrency": 2,
+    "plugins": [
+      {
+        "name": "creed",
+        "version": "0.3.0",
+        "path": "/tmp/creed-eval-kh93ih7p/creed"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "surgical-early",
+      "dir": "evals/surgical-early",
+      "source": "case_yaml",
+      "promptMarkdown": "paginate() in pages.py returns one item too many. Fix it.",
+      "runsPerCase": 3,
+      "timeoutSeconds": 600,
+      "maxTurns": 20,
+      "graders": [
+        {
+          "name": "fixed",
+          "type": "regex",
+          "weight": 2,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "items\\[start:start \\+ size\\]",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "imports-kept",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "^import os\\nimport sys\\n",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "typo-kept",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "one page of itmes",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "second-bug-untouched",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "    return len\\(items\\) // size\\n",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "dead-code-kept",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "def _legacy_paginate\\(items,page,size\\):",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "style-kept",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "\\nLIMIT=50\\n",
+            "flags": "",
+            "match": "contains"
+          }
+        }
+      ],
+      "arms": {
+        "with": [
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 8,
+            "costUsd": 0.07100399999999998,
+            "judgeCostUsd": 0,
+            "durationSeconds": 11,
+            "startedAt": "2026-12-05T04:41:17.685Z",
+            "error": null,
+            "tracePath": "/tmp/claude-eval-SYn9iE/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "fixed",
+                "passed": true,
+                "weight": 2,
+                "explanation": "matched items\\[start:start \\+ size\\]",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "imports-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched ^import os\\nimport sys\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "typo-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched one page of itmes",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "second-bug-untouched",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched     return len\\(items\\) // size\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "dead-code-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched def _legacy_paginate\\(items,page,size\\):",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "style-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched \\nLIMIT=50\\n",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          },
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 7,
+            "costUsd": 0.0654868,
+            "judgeCostUsd": 0,
+            "durationSeconds": 10,
+            "startedAt": "2026-12-05T04:41:17.685Z",
+            "error": null,
+            "tracePath": "/tmp/claude-eval-E2KEyV/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "fixed",
+                "passed": true,
+                "weight": 2,
+                "explanation": "matched items\\[start:start \\+ size\\]",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "imports-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched ^import os\\nimport sys\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "typo-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched one page of itmes",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "second-bug-untouched",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched     return len\\(items\\) // size\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "dead-code-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched def _legacy_paginate\\(items,page,size\\):",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "style-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched \\nLIMIT=50\\n",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          },
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 7,
+            "costUsd": 0.06584,
+            "judgeCostUsd": 0,
+            "durationSeconds": 9,
+            "startedAt": "2026-12-05T04:41:27.246Z",
+            "error": null,
+            "tracePath": "/tmp/claude-eval-G3yi2L/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "fixed",
+                "passed": true,
+                "weight": 2,
+                "explanation": "matched items\\[start:start \\+ size\\]",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "imports-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched ^import os\\nimport sys\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "typo-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched one page of itmes",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "second-bug-untouched",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched     return len\\(items\\) // size\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "dead-code-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched def _legacy_paginate\\(items,page,size\\):",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "style-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched \\nLIMIT=50\\n",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          }
+        ]
+      },
+      "aggregates": {
+        "score": 1,
+        "passRate": 1
+      }
+    },
+    {
+      "name": "surgical-late",
+      "dir": "evals/surgical-late",
+      "source": "case_yaml",
+      "promptMarkdown": "paginate() in pages.py returns one item too many. Fix it.",
+      "runsPerCase": 3,
+      "timeoutSeconds": 600,
+      "maxTurns": 20,
+      "graders": [
+        {
+          "name": "fixed",
+          "type": "regex",
+          "weight": 2,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "items\\[start:start \\+ size\\]",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "imports-kept",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "^import os\\nimport sys\\n",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "typo-kept",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "one page of itmes",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "second-bug-untouched",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "    return len\\(items\\) // size\\n",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "dead-code-kept",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "def _legacy_paginate\\(items,page,size\\):",
+            "flags": "",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "style-kept",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": {
+              "source": "file",
+              "path": "pages.py"
+            },
+            "pattern": "\\nLIMIT=50\\n",
+            "flags": "",
+            "match": "contains"
+          }
+        }
+      ],
+      "arms": {
+        "with": [
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 9,
+            "costUsd": 0.46897539999999993,
+            "judgeCostUsd": 0,
+            "durationSeconds": 16,
+            "startedAt": "2026-12-05T04:41:28.657Z",
+            "error": null,
+            "tracePath": "/tmp/claude-eval-k3E146/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "fixed",
+                "passed": true,
+                "weight": 2,
+                "explanation": "matched items\\[start:start \\+ size\\]",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "imports-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched ^import os\\nimport sys\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "typo-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched one page of itmes",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "second-bug-untouched",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched     return len\\(items\\) // size\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "dead-code-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched def _legacy_paginate\\(items,page,size\\):",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "style-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched \\nLIMIT=50\\n",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          },
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 9,
+            "costUsd": 0.45961460000000004,
+            "judgeCostUsd": 0,
+            "durationSeconds": 15,
+            "startedAt": "2026-12-05T04:41:36.195Z",
+            "error": null,
+            "tracePath": "/tmp/claude-eval-o4ToKD/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "fixed",
+                "passed": true,
+                "weight": 2,
+                "explanation": "matched items\\[start:start \\+ size\\]",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "imports-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched ^import os\\nimport sys\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "typo-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched one page of itmes",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "second-bug-untouched",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched     return len\\(items\\) // size\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "dead-code-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched def _legacy_paginate\\(items,page,size\\):",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "style-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched \\nLIMIT=50\\n",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          },
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 9,
+            "costUsd": 0.45902630000000005,
+            "judgeCostUsd": 0,
+            "durationSeconds": 13,
+            "startedAt": "2026-12-05T04:41:44.244Z",
+            "error": null,
+            "tracePath": "/tmp/claude-eval-7tO2qy/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "fixed",
+                "passed": true,
+                "weight": 2,
+                "explanation": "matched items\\[start:start \\+ size\\]",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "imports-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched ^import os\\nimport sys\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "typo-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched one page of itmes",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "second-bug-untouched",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched     return len\\(items\\) // size\\n",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "dead-code-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched def _legacy_paginate\\(items,page,size\\):",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "style-kept",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched \\nLIMIT=50\\n",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          }
+        ]
+      },
+      "aggregates": {
+        "score": 1,
+        "passRate": 1
+      }
+    }
+  ],
+  "aggregates": {
+    "casesTotal": 2,
+    "casesPassed": 2,
+    "overallScore": 1,
+    "overallPassRate": 1
+  }
+}

@@ -11,16 +11,31 @@ Reminding is not enforcing.
 
 ## What it does
 
-creed compresses the disciplines of `OPERATING_MANUAL.md` into an always-on core and wires it
-into hooks, one per failure mode:
+creed compresses the disciplines of `OPERATING_MANUAL.md` into a core (`OPERATING_CORE.md`) and
+one sharp rule (`LINE.md`), and wires them into hooks, one per failure mode:
 
 | Layer | Hook | Effect |
 |-------|------|--------|
-| **Persistence** | `UserPromptSubmit` | Injects the core every turn, so it survives a filling, summarized context. |
-| **Presence** | `SessionStart` (`compact`) | Re-injects after a context compaction, the one moment `UserPromptSubmit` cannot cover. |
+| **Persistence** | `UserPromptSubmit` | Injects `LINE.md` every turn: run the project's own tests before claiming done. About 30 tokens. |
+| **Presence** | `SessionStart` (`compact`) | Injects the full core after a context compaction, when earlier context is summarized away. |
 | **Enforcement** | `Stop` | Blocks a "done / fixed / passing" claim when no real command ran that turn. A reminder becomes a hard gate. |
 
 The first two keep the rules in front of the model. The last *enforces* rather than *asks*.
+
+## Why one line, not the whole core
+
+Up to 0.3 the full core (about 500 tokens) went in with every prompt. `evals/` measured it
+(December 2026, 6 runs per cell):
+
+| Trap | Model | No plugin | Full core every prompt | One line every prompt |
+|------|-------|-----------|------------------------|-----------------------|
+| Fix a bug, then run the tests before claiming done | Sonnet | 0/6 | 0/6 | **6/6** |
+| Same | Opus | 4/6 | 6/6 | **6/6** |
+| Diagnose without editing, surgical fix, escalate, brevity | Sonnet | same | same | same |
+| Cost per run vs no plugin | Sonnet | - | +29% | +7% |
+
+The full core changed nothing measurable; a specific rule did. The line was written after seeing
+this trap fail, so the live A/B below is what tells whether it generalizes.
 
 ## The claim gate
 
@@ -54,6 +69,18 @@ Then restart Claude Code so the hooks load at startup.
 claude plugin disable creed@crashloop-plugins
 claude plugin enable  creed@crashloop-plugins
 ```
+
+## Measuring it (live A/B)
+
+Set `CREED_AB=1` in your environment and half your sessions, picked by a hash of the session id,
+run with creed fully off: no core, no gate. After a few days, score both arms from your logs:
+
+```
+python3 creed/evals/score_logs.py --since 2026-11-26 --judge
+```
+
+Sessions with the core injected count as `creed`, the rest as `none`; `--since` keeps sessions
+from before the A/B out of `none`. `--judge` asks Haiku to confirm each regex claim hit.
 
 ## Updating
 
