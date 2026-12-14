@@ -1442,7 +1442,7 @@ sub http_get {
     my $head = io_until($io, "\r\n\r\n") // return ();
     my ($status) = $head =~ m{\AHTTP/1\.[01] ([0-9]{3})} or return ();
     my %h;
-    $h{lc $1} = $2 while $head =~ /^([A-Za-z-]+):[ \t]*(.*?)[ \t]*$/mg;
+    $h{lc $1} = $2 while $head =~ /^([A-Za-z-]+):[ \t]*(.*?)[ \t\r]*$/mg;    # CRLF lines
     my $body = '';
     if (($h{'transfer-encoding'} // '') =~ /chunked/i) {
         while (1) {

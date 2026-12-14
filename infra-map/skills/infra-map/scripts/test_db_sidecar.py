@@ -15,6 +15,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -926,8 +927,9 @@ class RabbitHandler(http.server.BaseHTTPRequestHandler):
             body = json.dumps(value).encode()
         body = body if status == 200 else b'{}'
         self.send_response(status)
-        self.send_header('Content-Type', 'application/json')
+        # Cowboy's order: a length followed by more headers, each line ending in CRLF.
         self.send_header('Content-Length', str(len(body)))
+        self.send_header('Content-Type', 'application/json')
         self.end_headers()
         self.wfile.write(body)
 
@@ -1114,6 +1116,20 @@ def test_redis_error_other_than_noauth_sends_no_secret(tmp_path, refuse):
     assert fake.commands == [['INFO', 'server']]
     assert servers(out)[0][1:] == [('login', ['-\t-\t0\t-']),
                                    ('redis not queried: INFO refused', [])]
+
+
+def test_rabbitmq_length_header_before_others_ends_each_reply(tmp_path):
+    # A CR left on the length made the sidecar read until the server closed the connection.
+    fake = FakeRabbit('app', 'PLANTED_rc')
+    with serving(fake) as port:
+        fake_proc(tmp_path, tcp=[('0.0.0.0', port, '0A')], **NET)
+        put(tmp_path, '/etc/rabbitmq/rabbitmq.conf', RABBIT_CONF.format(port=port))
+        start = time.monotonic()
+        code, out, err = run_query(tmp_path, 'rabbitmq')
+        elapsed = time.monotonic() - start
+    assert code == 0, err
+    assert servers(out)[0][1][1][0].startswith('rabbitmq-conf\t')
+    assert elapsed < 5, elapsed
 
 
 def test_rabbitmq_cap_counts_guest(tmp_path):
