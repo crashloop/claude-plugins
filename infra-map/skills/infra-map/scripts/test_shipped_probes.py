@@ -705,6 +705,14 @@ def filelist_paths(rows):
     return [row.split('\t')[12] for row in rows[1:-1]]
 
 
+def test_filelist_skips_a_path_gone_before_its_statx(tmp_path):
+    # A warning on stderr landed inside a row of the merged stream (seen in a deep run).
+    cmd = ['perl', str(FILELIST), str(tmp_path / 'gone'), 'ext2,ext3,ext4,xfs,btrfs,tmpfs']
+    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    assert proc.returncode == 0 and proc.stderr == b''
+    assert proc.stdout.decode().splitlines()[-1] == '# END entries=0 errors=0'
+
+
 def test_filelist_prunes_excluded_paths(tmp_path):
     file_tree(tmp_path)
     skip = tmp_path / 'skip'

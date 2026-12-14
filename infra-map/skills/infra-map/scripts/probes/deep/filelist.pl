@@ -77,6 +77,7 @@ my @stack = ($root);
 while (defined(my $path = pop @stack)) {
     next if pruned($path);
     if (syscall($SYS_STATX, $AT_FDCWD, $path, $NOFOLLOW, $STATX_ALL, $buf) != 0) {
+        next if $!{ENOENT};    # removed since its folder was read: nothing to list
         warn "statx $path: $!\n"; $err++; next;
     }
     my ($mask, undef, undef, $nlink, $uid, $gid, $mode, $ino, $size, undef, undef,
@@ -91,7 +92,7 @@ while (defined(my $path = pop @stack)) {
     $n++;
     next unless $type eq 'd';
     next if $skip{$path} && $path ne $root;
-    opendir my $dh, $path or do { warn "opendir $path: $!\n"; $err++; next };
+    opendir my $dh, $path or do { next if $!{ENOENT}; warn "opendir $path: $!\n"; $err++; next };
     my $pre = $path eq '/' ? '' : $path;
     push @stack, map { "$pre/$_" } sort { $b cmp $a } grep { $_ ne '.' && $_ ne '..' } readdir $dh;
     closedir $dh;
