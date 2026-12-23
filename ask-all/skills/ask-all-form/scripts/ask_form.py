@@ -42,9 +42,10 @@ document.addEventListener('change',sync);sync();
 
 def _detail(item):
     """Return the expandable detail of a question or option, or "" when it has none."""
-    text = (item.get("detail") or "").strip()
-    if not text:
+    text = item.get("detail")
+    if not isinstance(text, str) or not text.strip():
         return ""
+    text = text.strip()
     return f"<details><summary>more</summary><div>{html.escape(text)}</div></details>"
 
 

@@ -41,7 +41,8 @@ const SPEC = {
     'Use instead of repeated AskUserQuestion calls when 3+ independent decisions are open. ' +
     'Each question: id, label, type (single|multi|text), options (single/multi: strings or ' +
     '{label, description} where description states the trade-off), recommended (single: ' +
-    'preselected label), hint, showWhen {id, eq} to reveal it only after a parent answer, ' +
+    'preselected label), hint, showWhen {id, eq} to reveal it only after a parent answer ' +
+    '(the parent must come before it), ' +
     'detail (question or option: longer plain text the user can expand; add it only when the ' +
     'one-line trade-off is not enough to decide, and do not repeat the description). ' +
     'The call returns at once; the answers arrive as the NEXT USER MESSAGE as JSON {id: answer}. ' +
@@ -80,9 +81,10 @@ const SPEC = {
 const optionsOf = (q: Question): Option[] =>
   (q.options ?? []).map(o => (typeof o === 'string' ? { label: o } : o))
 
-/** Detail safe to draw: control characters but newline and tab gone; blank reads as none. */
-const detailOf = (item: { detail?: string }): string =>
-  (item.detail ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim()
+/** Detail safe to draw: no control characters but newline and tab; '' if blank or not text. */
+const detailOf = (item: { detail?: unknown }): string =>
+  (typeof item.detail === 'string' ? item.detail : '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim()
 
 /** Questions on screen: a follow-up needs its (earlier) parent shown and holding `eq`. */
 function shownQuestions(f: Form): Question[] {
@@ -160,7 +162,7 @@ export const register: Register = on => {
       return h(Box, { flexDirection: 'column' },
         h(Box, { flexDirection: 'row', gap: 1 },
           row,
-          h(Button, {
+          h(Box, { flexShrink: 0 }, h(Button, {
             key,
             plain: true,
             dimColor: true,
@@ -169,7 +171,7 @@ export const register: Register = on => {
               if (!f.openFolds.delete(key)) f.openFolds.add(key)
               redraw()
             },
-          })),
+          }))),
         isOpen ? h(Box, { paddingLeft: 4 }, h(Text, { wrap: 'wrap' }, detail)) : null)
     }
 

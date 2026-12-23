@@ -8,10 +8,10 @@ const BAND = {
 } as const
 
 /** Stubs the engine beneath the plugin; returns the texts Submit sends. */
-function world(on) {
+function world(on, specs: { description: string }[] = []) {
   const sent: string[] = []
   on('session.start', () => ({ cwd: '/work' }))
-  on('tool.register', () => ({ value: undefined }))
+  on('tool.register', ($, e) => { specs.push(e.spec ?? e); return { value: undefined } })
   on('session.end', ($, e) => ({ sessionId: e.sessionId ?? 'x' }))
   on('prompt.submit', ($, e) => { sent.push(e.text); return { text: e.text } })
   on('ui.render', () => ({ type: 'Text', props: {}, children: ['engine'] }))
@@ -131,4 +131,30 @@ test('a new form starts closed', async ($, on) => {
   await ask($, DETAILED)
   await ui.redraw()
   expect(await labelOf(ui, 'detail/s')).toBe('▸ more')
+})
+
+for (const detail of [5, ['a', 'b'], { a: 1 }, null]) {
+  test(`ignores a detail of ${JSON.stringify(detail)}`, async ($, on) => {
+    world(on)
+    const ui = await open($, [{ id: 's', label: 'S?', type: 'single', detail,
+      options: [{ label: 'A', detail }] }])
+    expect(await ui.find({ key: 'submit' })).toBeDefined()
+    expect(await ui.find({ key: 'detail/s' })).toBeUndefined()
+  })
+}
+
+test('tells the model to list a parent before its follow-ups', async ($, on) => {
+  const specs = []
+  world(on, specs)
+  await open($, CHAIN)
+  expect(JSON.stringify(specs)).toContain('the parent must come before it')
+})
+
+test('a long description cannot squeeze the toggle', async ($, on) => {
+  world(on)
+  const ui = await open($, DETAILED)
+  const boxes = await ui.findAll({ type: 'Box' })
+  const holds = b => b.props?.flexShrink === 0 && b.children?.some(c => c.key === 'detail/s/A'
+    || c.props?.key === 'detail/s/A')
+  expect(boxes.some(holds)).toBe(true)
 })

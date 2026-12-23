@@ -21,4 +21,7 @@ assert d.count("<details>") == 3
 assert "<details><summary>more</summary><div>why &lt;b&gt;</div></details>" in d
 assert "</label><details><summary>more</summary><div>one\ntwo</div></details>" in d
 assert "<details>" not in page
+for bad in (5, ["a"], {"a": 1}):
+    assert "<details>" not in render({"questions": [
+        {"id": "t", "label": "T", "type": "text", "detail": bad}]})
 print("ok")
