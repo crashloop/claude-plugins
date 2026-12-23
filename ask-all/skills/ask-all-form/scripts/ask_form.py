@@ -7,7 +7,8 @@ Usage:
 Spec (same shape as the ask-all plugin tool):
     {"title": "...", "questions": [
       {"id": "tracker", "label": "Issue tracker?", "type": "single",
-       "options": [{"label": "GitHub", "description": "native blocking, gh CLI"}, "Linear"],
+       "options": [{"label": "GitHub", "description": "native blocking, gh CLI",
+                    "detail": "longer text, opened on demand"}, "Linear"],
        "recommended": "GitHub", "hint": "..."},
       {"id": "org", "label": "GitHub org", "type": "text",
        "showWhen": {"id": "tracker", "eq": "GitHub"}},
@@ -29,6 +30,7 @@ body{font:16px system-ui;max-width:720px;margin:2rem auto;padding:0 1rem;color:#
 fieldset{border:1px solid #ccc;border-radius:6px;margin:0 0 1rem;padding:.75rem 1rem}
 legend{font-weight:600}label{display:block;margin:.25rem 0}.hint{color:#666;font-size:.9em}
 input[type=text]{width:100%;padding:.4rem;font:inherit}button{font:inherit;padding:.5rem 1.2rem}
+details div{white-space:pre-wrap;margin:.25rem 0 .5rem 1.5rem}
 </style>"""
 SCRIPT = """<script>
 function sync(){document.querySelectorAll('[data-show-id]').forEach(f=>{
@@ -36,6 +38,14 @@ function sync(){document.querySelectorAll('[data-show-id]').forEach(f=>{
  f.hidden=!(el&&el.value===f.dataset.showEq);});}
 document.addEventListener('change',sync);sync();
 </script>"""
+
+
+def _detail(item):
+    """Return the expandable detail of a question or option, or "" when it has none."""
+    text = (item.get("detail") or "").strip()
+    if not text:
+        return ""
+    return f"<details><summary>more</summary><div>{html.escape(text)}</div></details>"
 
 
 def _field(q):
@@ -52,6 +62,7 @@ def _field(q):
         rows.append(
             f'<label><input type="{box}" name="{qid}" value="{e(opt["label"])}"'
             f'{" checked" if rec else ""}> {e(opt["label"])}{" (recommended)" if rec else ""}{desc}</label>'
+            f"{_detail(opt)}"
         )
     return "\n".join(rows)
 
@@ -64,7 +75,8 @@ def render(spec):
         show = q.get("showWhen")
         attrs = f' data-show-id="{e(show["id"])}" data-show-eq="{e(show["eq"])}"' if show else ""
         hint = f'<div class="hint">{e(q["hint"])}</div>' if q.get("hint") and q["type"] != "text" else ""
-        parts.append(f'<fieldset{attrs}><legend>{e(q["label"])}</legend>{hint}{_field(q)}</fieldset>')
+        parts.append(f'<fieldset{attrs}><legend>{e(q["label"])}</legend>'
+                     f'{hint}{_detail(q)}{_field(q)}</fieldset>')
     title = e(spec.get("title", "Questions"))
     return (f"<!doctype html><title>{title}</title>{STYLE}<h1>{title}</h1>"
             f'<form method="post">{"".join(parts)}<button>Submit answers</button></form>{SCRIPT}')

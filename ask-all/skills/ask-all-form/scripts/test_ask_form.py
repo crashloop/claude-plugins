@@ -13,4 +13,12 @@ assert 'value="GitHub" checked' in page and 'gh CLI' in page and 'data-show-id="
 assert parse_answers(SPEC, "tracker=GitHub&org=3Craft&types=a&types=b") == {
     "tracker": "GitHub", "org": "3Craft", "types": ["a", "b"]}
 assert parse_answers(SPEC, "tracker=Linear&org=stale") == {"tracker": "Linear"}
+d = render({"questions": [
+    {"id": "q", "label": "Q", "type": "single", "detail": "why <b>", "options": [
+        {"label": "A", "detail": "one\ntwo"}, {"label": "B", "detail": "  "}, "C"]},
+    {"id": "t", "label": "T", "type": "text", "detail": "about t"}]})
+assert d.count("<details>") == 3
+assert "<details><summary>more</summary><div>why &lt;b&gt;</div></details>" in d
+assert "</label><details><summary>more</summary><div>one\ntwo</div></details>" in d
+assert "<details>" not in page
 print("ok")

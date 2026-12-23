@@ -22,7 +22,9 @@ prompt:
 | `text` | A one-line input |
 
 Every option may carry a `description` stating its trade-off, drawn dimmed beside it, as
-AskUserQuestion shows. A question with `showWhen: {id, eq}` appears only once its parent
+AskUserQuestion shows. When one line is not enough to decide, a question or option may also
+carry a `detail`: **▸ more** opens it in place and **▾ less** closes it, by click, or by Tab and
+Enter once the form has focus (Ctrl+X then Tab). A question with `showWhen: {id, eq}` appears only once its parent
 question holds that answer. Press **Submit answers** and the answers reach the session as
 your next user message, as JSON keyed by question id.
 
@@ -50,7 +52,8 @@ python ask-all/skills/ask-all-form/scripts/ask_form.py spec.json --no-browser --
   "questions": [
     {"id": "tracker", "label": "Issue tracker?", "type": "single",
      "options": [
-       {"label": "GitHub", "description": "Native blocking edges; needs gh and a repo"},
+       {"label": "GitHub", "description": "Native blocking edges; needs gh and a repo",
+        "detail": "Blocked tickets stay hidden until their blockers close. Needs gh auth."},
        {"label": "Linear", "description": "Best UI; one more login"},
        "Local markdown"
      ], "recommended": "GitHub"},
@@ -78,6 +81,7 @@ mobile gets neither. A pane hook is the upgrade path for the desktop app.
 ```sh
 claude --plugin-dir ./ask-all       # load from disk for one session
 claude plugin validate ./ask-all    # what the engine sees
+claude plugin test ./ask-all        # the terminal form
 python ask-all/skills/ask-all-form/scripts/test_ask_form.py
 ```
 
