@@ -1,6 +1,6 @@
 import type { Register, RenderElement } from 'claude-code'
 
-type Option = { label: string; description?: string }
+type Option = { label: string; description?: string; detail?: string }
 type Question = {
   id: string
   label: string
@@ -8,10 +8,16 @@ type Question = {
   options?: (string | Option)[]
   recommended?: string
   hint?: string
+  detail?: string
   showWhen?: { id: string; eq: string }
 }
 type Answers = Record<string, string | string[]>
-type Form = { title: string; questions: Question[]; answers: Answers }
+type Form = {
+  title: string
+  questions: Question[]
+  answers: Answers
+  openFolds: Set<string>
+}
 
 const TOOL_PATTERN = /^mcp__ask-all__ask$/
 const OPTION_SCHEMA = {
@@ -20,7 +26,11 @@ const OPTION_SCHEMA = {
     {
       type: 'object',
       required: ['label'],
-      properties: { label: { type: 'string' }, description: { type: 'string' } },
+      properties: {
+        label: { type: 'string' },
+        description: { type: 'string' },
+        detail: { type: 'string' },
+      },
     },
   ],
 }
@@ -31,7 +41,9 @@ const SPEC = {
     'Use instead of repeated AskUserQuestion calls when 3+ independent decisions are open. ' +
     'Each question: id, label, type (single|multi|text), options (single/multi: strings or ' +
     '{label, description} where description states the trade-off), recommended (single: ' +
-    'preselected label), hint, showWhen {id, eq} to reveal it only after a parent answer. ' +
+    'preselected label), hint, showWhen {id, eq} to reveal it only after a parent answer, ' +
+    'detail (question or option: longer plain text the user can expand; add it only when the ' +
+    'one-line trade-off is not enough to decide, and do not repeat the description). ' +
     'The call returns at once; the answers arrive as the NEXT USER MESSAGE as JSON {id: answer}. ' +
     'After calling, end your turn and wait. Do not ask the same questions again.',
   inputSchema: {
@@ -52,6 +64,7 @@ const SPEC = {
             options: { type: 'array', items: OPTION_SCHEMA },
             recommended: { type: 'string' },
             hint: { type: 'string' },
+            detail: { type: 'string' },
             showWhen: {
               type: 'object',
               required: ['id', 'eq'],
@@ -66,6 +79,10 @@ const SPEC = {
 
 const optionsOf = (q: Question): Option[] =>
   (q.options ?? []).map(o => (typeof o === 'string' ? { label: o } : o))
+
+/** Detail safe to draw: control characters but newline and tab gone; blank reads as none. */
+const detailOf = (item: { detail?: string }): string =>
+  (item.detail ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim()
 
 /** Questions on screen: a follow-up needs its (earlier) parent shown and holding `eq`. */
 function shownQuestions(f: Form): Question[] {
@@ -94,7 +111,12 @@ export const register: Register = on => {
     const input = e as unknown as { title?: string; questions: Question[] }
     const answers: Answers = {}
     for (const q of input.questions) if (q.type === 'single' && q.recommended) answers[q.id] = q.recommended
-    form = { title: input.title ?? 'Questions', questions: input.questions, answers }
+    form = {
+      title: input.title ?? 'Questions',
+      questions: input.questions,
+      answers,
+      openFolds: new Set(),
+    }
     $.ui.invalidate('ui.render')
     return {
       result:
@@ -130,6 +152,27 @@ export const register: Register = on => {
     const { Box, Text, Button, Input } = $.ui.resolve(e)
     const redraw = () => $.ui.invalidate('ui.render')
 
+    /** `row` with a toggle at its end and, once open, the detail beneath; else `row` alone. */
+    const withDetail = (key: string, item: { detail?: string }, row: RenderElement) => {
+      const detail = detailOf(item)
+      if (!detail) return row
+      const isOpen = f.openFolds.has(key)
+      return h(Box, { flexDirection: 'column' },
+        h(Box, { flexDirection: 'row', gap: 1 },
+          row,
+          h(Button, {
+            key,
+            plain: true,
+            dimColor: true,
+            label: isOpen ? '▾ less' : '▸ more',
+            onPress: () => {
+              if (!f.openFolds.delete(key)) f.openFolds.add(key)
+              redraw()
+            },
+          })),
+        isOpen ? h(Box, { paddingLeft: 4 }, h(Text, { wrap: 'wrap' }, detail)) : null)
+    }
+
     const optionRows = (q: Question) =>
       optionsOf(q).map(o => {
         const isMulti = q.type === 'multi'
@@ -138,7 +181,7 @@ export const register: Register = on => {
           : f.answers[q.id] === o.label
         const mark = isMulti ? (picked ? '[x]' : '[ ]') : picked ? '(*)' : '( )'
         const rec = o.label === q.recommended ? ' (recommended)' : ''
-        return h(Box, { flexDirection: 'row', gap: 1 },
+        return withDetail(`detail/${q.id}/${o.label}`, o, h(Box, { flexDirection: 'row', gap: 1 },
           h(Button, {
             key: `${q.id}:${o.label}`,
             label: `${mark} ${o.label}${rec}`,
@@ -151,13 +194,17 @@ export const register: Register = on => {
               redraw()
             },
           }),
-          o.description ? h(Text, { dimColor: true, wrap: 'wrap' }, o.description) : null)
+          o.description ? h(Text, { dimColor: true, wrap: 'wrap' }, o.description) : null,
+        ) as RenderElement)
       })
 
     const rows = shownQuestions(f).map(q =>
       h(Box, { flexDirection: 'column' },
-        h(Text, { bold: true }, q.label,
-          q.hint && q.type !== 'text' ? h(Text, { dimColor: true, bold: false }, `  ${q.hint}`) : null),
+        withDetail(`detail/${q.id}`, q, h(Text, { bold: true }, q.label,
+          q.hint && q.type !== 'text'
+            ? h(Text, { dimColor: true, bold: false }, `  ${q.hint}`)
+            : null,
+        ) as RenderElement),
         ...(q.type === 'text'
           ? [h(Input, {
               key: q.id,

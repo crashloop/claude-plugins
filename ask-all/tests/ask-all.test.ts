@@ -66,3 +66,69 @@ for (const reason of ['clear', 'resume', 'other'] as const) {
     expect((await again.find({ key: 'submit' })) !== undefined).toBe(isKept)
   })
 }
+
+const DETAILED = [
+  { id: 's', label: 'S?', type: 'single', recommended: 'A', detail: 'about the question',
+    options: [{ label: 'A', description: 'short', detail: 'line one\nline two' },
+      { label: 'B', detail: 'about B' }, 'C'] },
+  { id: 't', label: 'T?', type: 'text', detail: 'about the text' },
+]
+const labelOf = async (ui, key: string) => (await ui.find({ key }))?.props.label
+
+test('no toggle without detail', async ($, on) => {
+  world(on)
+  const ui = await open($, [
+    { id: 's', label: 'S?', type: 'single',
+      options: [{ label: 'empty', detail: '' }, { label: 'blank', detail: '  \n' }, 'C'] }])
+  for (const key of ['detail/s', 'detail/s/empty', 'detail/s/blank', 'detail/s/C'])
+    expect(await ui.find({ key })).toBeUndefined()
+})
+
+for (const [key, text] of [['detail/s', 'about the question'],
+  ['detail/s/A', 'line one\nline two'], ['detail/t', 'about the text']]) {
+  test(`${key} opens and closes`, async ($, on) => {
+    world(on)
+    const ui = await open($, DETAILED)
+    for (const isOpen of [false, true, false]) {
+      expect(await labelOf(ui, key)).toBe(isOpen ? '▾ less' : '▸ more')
+      expect((await ui.find({ type: 'Text', text })) !== undefined).toBe(isOpen)
+      await ui.press({ key })
+    }
+  })
+}
+
+test('folds are independent', async ($, on) => {
+  world(on)
+  const ui = await open($, DETAILED)
+  await ui.press({ key: 'detail/s/A' })
+  await ui.press({ key: 'detail/s/B' })
+  expect(await ui.find({ type: 'Text', text: 'line one\nline two' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'about B' })).toBeDefined()
+})
+
+test('toggling keeps answers and a half-typed draft', async ($, on) => {
+  const sent = world(on)
+  const ui = await open($, DETAILED)
+  await ui.input({ key: 't', text: 'draft', kind: 'change' })
+  await ui.press({ key: 'detail/s/B' })
+  await ui.press({ key: 'detail/t' })
+  await ui.press({ key: 'submit' })
+  expect(sent[0]).toContain('"s": "A"')
+  expect(sent[0]).toContain('"t": "draft"')
+})
+
+test('strips control characters from detail', async ($, on) => {
+  world(on)
+  const ui = await open($, [{ id: 't', label: 'T?', type: 'text', detail: 'a\r\nb\u001b[31mc' }])
+  await ui.press({ key: 'detail/t' })
+  expect(await ui.find({ type: 'Text', text: 'a\nb[31mc' })).toBeDefined()
+})
+
+test('a new form starts closed', async ($, on) => {
+  world(on)
+  const ui = await open($, DETAILED)
+  await ui.press({ key: 'detail/s' })
+  await ask($, DETAILED)
+  await ui.redraw()
+  expect(await labelOf(ui, 'detail/s')).toBe('▸ more')
+})
