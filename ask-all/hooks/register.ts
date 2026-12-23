@@ -66,7 +66,17 @@ const SPEC = {
 
 const optionsOf = (q: Question): Option[] =>
   (q.options ?? []).map(o => (typeof o === 'string' ? { label: o } : o))
-const isShown = (q: Question, a: Answers) => !q.showWhen || a[q.showWhen.id] === q.showWhen.eq
+
+/** Questions on screen: a follow-up needs its (earlier) parent shown and holding `eq`. */
+function shownQuestions(f: Form): Question[] {
+  const shown = new Set<string>()
+  return f.questions.filter(q => {
+    const w = q.showWhen
+    if (w && !(shown.has(w.id) && f.answers[w.id] === w.eq)) return false
+    shown.add(q.id)
+    return true
+  })
+}
 
 export const register: Register = on => {
   let host: { invalidate: () => void; submit: (text: string) => Promise<unknown> } | null = null
@@ -93,12 +103,24 @@ export const register: Register = on => {
     }
   })
 
+  // /clear and resume keep this process, so the old conversation's form must go.
+  on('session.end', async ($, e, next) => {
+    const result = await next(e)
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      form = null
+      $.ui.invalidate('ui.render')
+    }
+    return result
+  })
+
   function submit() {
     const f = form
     if (!f || !host) return
     form = null
     host.invalidate()
-    void host.submit(`Answers to "${f.title}":\n\`\`\`json\n${JSON.stringify(f.answers, null, 2)}\n\`\`\``)
+    const answers = Object.fromEntries(
+      shownQuestions(f).filter(q => q.id in f.answers).map(q => [q.id, f.answers[q.id]]))
+    void host.submit(`Answers to "${f.title}":\n\`\`\`json\n${JSON.stringify(answers, null, 2)}\n\`\`\``)
   }
 
   // ponytail: terminal band only; desktop needs a Pane hook, mobile has no Input.
@@ -132,7 +154,7 @@ export const register: Register = on => {
           o.description ? h(Text, { dimColor: true, wrap: 'wrap' }, o.description) : null)
       })
 
-    const rows = f.questions.filter(q => isShown(q, f.answers)).map(q =>
+    const rows = shownQuestions(f).map(q =>
       h(Box, { flexDirection: 'column' },
         h(Text, { bold: true }, q.label,
           q.hint && q.type !== 'text' ? h(Text, { dimColor: true, bold: false }, `  ${q.hint}`) : null),

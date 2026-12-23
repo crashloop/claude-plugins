@@ -1,0 +1,68 @@
+import { expect, test } from 'claude-code/testing'
+
+const BAND = {
+  plugin: 'ask-all', component: 'AbovePrompt', requestId: 'band', surface: 'terminal',
+  viewport: { columns: 100, rows: 40 },
+  props: { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 90,
+    scroll: { offset: 0, bodyRows: 19 }, view: {} },
+} as const
+
+/** Stubs the engine beneath the plugin; returns the texts Submit sends. */
+function world(on) {
+  const sent: string[] = []
+  on('session.start', () => ({ cwd: '/work' }))
+  on('tool.register', () => ({ value: undefined }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId ?? 'x' }))
+  on('prompt.submit', ($, e) => { sent.push(e.text); return { text: e.text } })
+  on('ui.render', () => ({ type: 'Text', props: {}, children: ['engine'] }))
+  return sent
+}
+
+const ask = ($, questions) =>
+  $.tool.call({ tool: 'mcp__ask-all__ask', title: 'T', questions })
+
+/** Opens a form through the tool and mounts the band. */
+async function open($, questions) {
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await ask($, questions)
+  return $.ui.mount(BAND)
+}
+
+const CHAIN = [
+  { id: 's', label: 'S?', type: 'single', options: ['A', 'B'], recommended: 'A' },
+  { id: 'c', label: 'C?', type: 'single', options: ['X'], recommended: 'X',
+    showWhen: { id: 's', eq: 'A' } },
+  { id: 'g', label: 'G?', type: 'single', options: ['Y'], recommended: 'Y',
+    showWhen: { id: 'c', eq: 'X' } },
+]
+
+test('submits every shown answer', async ($, on) => {
+  const sent = world(on)
+  const ui = await open($, CHAIN)
+  await ui.press({ key: 'submit' })
+  for (const pair of ['"s": "A"', '"c": "X"', '"g": "Y"']) expect(sent[0]).toContain(pair)
+})
+
+test('drops hidden answers, grandchildren included', async ($, on) => {
+  const sent = world(on)
+  const ui = await open($, CHAIN)
+  await ui.press({ key: 's:B' })
+  expect(await ui.find({ key: 'c:X' })).toBeUndefined()
+  expect(await ui.find({ key: 'g:Y' })).toBeUndefined()
+  await ui.press({ key: 'submit' })
+  expect(sent[0]).toContain('"s": "B"')
+  expect(sent[0]).not.toContain('"c"')
+  expect(sent[0]).not.toContain('"g"')
+})
+
+for (const reason of ['clear', 'resume', 'other'] as const) {
+  const isKept = reason === 'other'
+  test(`session end by ${reason} ${isKept ? 'keeps' : 'discards'} the form`, async ($, on) => {
+    world(on)
+    const ui = await open($, CHAIN)
+    await $.session.end({ reason })
+    await ui.unmount()
+    const again = await $.ui.mount(BAND)
+    expect((await again.find({ key: 'submit' })) !== undefined).toBe(isKept)
+  })
+}
