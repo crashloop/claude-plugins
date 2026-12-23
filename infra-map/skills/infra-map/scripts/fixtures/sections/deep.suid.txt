@@ -1,0 +1,5 @@
+## pruned /home/archive /var/lib/docker /var/lib/containerd /var/lib/containers (daemon.json read)
+## setuid and setgid files
+passwd	-rwsr-xr-x 1 0 0 68248 Mar 23  2026 /usr/bin/passwd
+unowned	-rwsr-x--- 1 0 1000 16000 Nov 26 18:30 /opt/tool/bin/run helper
+mount	-rwsr-xr-x 1 0 0 59704 Mar 23  2026 /usr/bin/mount

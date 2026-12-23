@@ -1,0 +1,39 @@
+## endpoints
+rabbitmq	127.0.0.1:15672	listen	-
+rabbitmq	172.18.0.9:15672	app-env	mq
+## sources
+guest	-	yes	127.0.0.1:15672
+app-env	/srv/shop/.env	yes	172.18.0.9:15672
+## notes
+## endpoint rabbitmq 127.0.0.1:15672
+## login
+guest	-	0	127.0.0.1:15672
+## version
+{"cluster_name":"rabbit@mq.example.org","erlang_version":"25.3","node":"rabbit@mq","object_totals":{"connections":2,"queues":2},"rabbitmq_version":"3.12.1"}
+## vhosts
+[{"messages":4,"name":"/"},{"messages":0,"name":"shop"}]
+## users
+[{"name":"guest","tags":["administrator"]},{"name":"shop","tags":[]},{"name":"watch","tags":"monitoring,management"}]
+## queues
+{"filtered_count":2,"item_count":2,"items":[{"consumers":1,"durable":true,"memory":55000,"messages":4,"name":"orders","state":"running","vhost":"shop"},{"consumers":0,"durable":false,"memory":14000,"messages":0,"name":"mail","state":"idle","vhost":"/"}],"page":1,"page_count":1,"page_size":500,"total_count":2}
+## nodes
+[{"applications":[],"disk_free":21474836480,"disk_free_alarm":false,"disk_free_limit":50000000,"fd_total":1048576,"fd_used":45,"mem_alarm":false,"mem_limit":1073741824,"mem_used":104857600,"name":"rabbit@mq","running":true,"uptime":86400000}]
+## connections
+{"items":[{"name":"192.0.2.10:50000 -> 127.0.0.1:5672"}],"page":1,"page_size":1,"total_count":2}
+## scrubbed
+0
+## endpoint rabbitmq 172.18.0.9:15672
+## login
+app-env	/srv/shop/.env	1	172.18.0.9:15672
+## version
+{"cluster_name":"rabbit@mq2.example.org","node":"rabbit@mq2","rabbitmq_version":"3.8.9"}
+## vhosts
+[{"name":"/"}]
+## users not read: http 403
+## queues
+[{"consumers":2,"durable":false,"memory":12000,"messages":0,"name":"jobs","state":"running","vhost":"/"}]
+## nodes not read: http 403
+## connections
+[]
+## scrubbed
+0

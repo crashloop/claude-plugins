@@ -1,0 +1,27 @@
+## logrotate
+/etc/logrotate.conf:weekly
+/etc/logrotate.conf:rotate 4
+/etc/logrotate.conf:create
+/etc/logrotate.conf:compress
+/etc/logrotate.conf:include /etc/logrotate.d
+/etc/logrotate.conf:/var/log/wtmp {
+/etc/logrotate.conf:    monthly
+/etc/logrotate.conf:    rotate 1
+/etc/logrotate.conf:}
+/etc/logrotate.d/nginx:/var/log/nginx/*.log {
+/etc/logrotate.d/nginx:	daily
+/etc/logrotate.d/nginx:	rotate 14
+/etc/logrotate.d/nginx:}
+/etc/logrotate.d/rsyslog:/var/log/syslog
+/etc/logrotate.d/rsyslog:{
+/etc/logrotate.d/rsyslog:	rotate 7
+/etc/logrotate.d/rsyslog:}
+## journald
+/etc/systemd/journald.conf:[Journal]
+/etc/systemd/journald.conf:Storage=persistent
+/etc/systemd/journald.conf:SystemMaxUse=500M
+/etc/systemd/journald.conf.d/size.conf:[Journal]
+/etc/systemd/journald.conf.d/size.conf:SystemMaxUse=1G
+## folders
+/var/log	12	3456789	1795680000	1795766400
+/var/log/nginx	4	1048576	1795700000	1795766401

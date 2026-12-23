@@ -81,10 +81,12 @@ SERVICES = {
     'svc.tls_files': ('both', 'yes', 'named', ('nginx', 'openssl')),
     'svc.php': ('both', 'no', 'full', ('php',)),
     'svc.mysql': ('both', 'prefer', 'full', ('mysql',)),
-    'svc.rabbitmq': ('both', 'prefer', 'full', ('rabbitmqctl',)),
+    'svc.rabbitmq': ('both', 'prefer', 'full', ('perl',)),
     'svc.openvpn': ('both', 'prefer', 'full', ('openvpn',)),
     'svc.rsyncd': ('both', 'prefer', 'full', ()),
+    'svc.postgres': ('both', 'prefer', 'full', ('psql',)),
     'svc.supervisor': ('both', 'prefer', 'full', ()),
+    'svc.redis': ('both', 'prefer', 'full', ('perl',)),
 }
 CONFIGS = HERE / 'fixtures' / 'configs'
 # Per fixture config: one harmless line the mask must leave as it is.
@@ -381,41 +383,24 @@ def test_imenv_names_with_spaces_and_bare_entries_are_masked():
     assert 'IMENV web A B=SECRET:' in got and 'IMENV web PATH=SECRET:' in got
 
 
-RABBIT_BINS = ('/usr/sbin/rabbitmqctl', '/usr/bin/rabbitmqctl', '/sbin/rabbitmqctl',
-               '/usr/local/sbin/rabbitmqctl', '/usr/local/bin/rabbitmqctl')
-
-
-@pytest.mark.parametrize('wrapper,cookie,want', [
-    ('#!/bin/sh\nsu rabbitmq -s /bin/sh -c "/usr/lib/rabbitmq/bin/rabbitmqctl"\n', True,
-     '## rabbitmq skipped: wrapper would open a PAM session'),
-    ('#!/bin/sh\nexec runuser -u rabbitmq -- /usr/lib/rabbitmq/bin/rabbitmqctl "$@"\n', True,
-     '## rabbitmq skipped: wrapper would open a PAM session'),
-    ('#!/bin/sh\nexec "$ESCRIPT_DIR/rabbitmqctl" "$@"\n', True, 'ran 0 -q version'),
-    ('#!/bin/sh\nexec "$ESCRIPT_DIR/rabbitmqctl" "$@"\n', False, 'rabbitmqctl would create'),
-])
-def test_rabbitmq_runs_only_without_su_and_with_a_cookie(shipped, tmp_path, wrapper, cookie,
-                                                         want):
+def test_rabbitmq_runs_the_db_sidecar_and_never_rabbitmqctl(shipped, tmp_path):
     probe = next(p for p in shipped if p.id == 'svc.rabbitmq')
-    body = probe.body
-    assert all(b in body for b in RABBIT_BINS)
-    for num, path in enumerate(RABBIT_BINS):
-        body = body.replace(path, str(tmp_path / f'w{num}'))
-    (tmp_path / 'w0').write_text(wrapper, encoding='utf-8')
-    fake = tmp_path / 'bin'
-    fake.mkdir()
-    for name, text in (('id', 'echo 0'), ('pgrep', 'exit 0'),
-                       ('rabbitmqctl', 'echo "ran $ERL_CRASH_DUMP_SECONDS $*"')):
-        (fake / name).write_text(f'#!/bin/sh\n{text}\n', encoding='utf-8')
-        (fake / name).chmod(0o755)
-    if cookie:
-        (tmp_path / '.erlang.cookie').write_text('x', encoding='utf-8')
-    item = dataclasses.replace(probe, body=body)
-    proc = subprocess.run(['dash', '-c', stream.probe_script(item, EXCLUDE)],
-                          env={'PATH': f'{fake}:/usr/bin:/bin', 'HOME': str(tmp_path)},
-                          cwd='/', capture_output=True, timeout=60, check=False)
-    out = proc.stdout.decode()
-    assert proc.returncode == 0 and want in out, out
-    assert ('ran' in out) == want.startswith('ran')
+    assert probe.sidecar == SHIPPED / 'svc' / 'db.pl'
+    assert 'rabbitmqctl' not in re.sub(r'(?m)^#.*$', '', probe.body)
+    # A made-up root where only AMQP listens: the sidecar runs in query mode from fd 3.
+    net = tmp_path / 'proc' / 'net'
+    net.mkdir(parents=True)
+    (net / 'tcp').write_text('  sl  local_address rem_address   st\n'
+                             '   0: 0100007F:1628 00000000:0000 0A 0 0 0 0 0 1 1 0\n',
+                             encoding='utf-8')
+    with open(probe.sidecar, 'rb') as sidecar:
+        proc = subprocess.run(['dash', '-c', stream.probe_script(probe, EXCLUDE)],
+                              env={'PATH': '/usr/bin:/bin', 'IM_DB_ROOT': str(tmp_path)},
+                              stdin=sidecar, cwd='/', capture_output=True, timeout=60,
+                              check=False)
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert proc.stdout.decode() == ('## endpoints\n## sources\n## notes\n'
+                                    '## rabbitmq not queried: management API absent\n')
 
 
 def test_docker_env_lines_are_always_masked(shipped, tmp_path):
@@ -558,6 +543,14 @@ def test_log_readers_are_bounded(shipped, allowed):
     assert LOG_PROBES <= flagged
 
 
+def test_weblogs_zcat_pipelines_discard_their_stderr(shipped):
+    # `head -n 1` closing the pipe makes xargs report SIGPIPE on stderr, which the stream keeps.
+    body = next(p for p in shipped if p.id == 'svc.weblogs').body
+    zcats = re.findall(r'xargs -0 -r zcat -f --[^|]*\|', body)
+    assert len(zcats) == 2
+    assert all('2>/dev/null' in z for z in zcats), zcats
+
+
 def test_rsyncd_config_has_room_for_a_long_module_list(shipped):
     assert next(p for p in shipped if p.id == 'svc.rsyncd').limit == 1024
 
@@ -594,6 +587,21 @@ def test_histories_print_every_line_and_skip_excluded_homes(shipped, tmp_path):
     assert len(kept) == len(lines)
     for line in ('passwd', 'gcc -pthread -o app app.c', 'git log --oneline', 'echo done'):
         assert line in kept, line
+
+
+def test_zsh_history_never_prints_a_bare_file_header(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'base.histories')
+    item = edited(probe, {'/root /home': f'{tmp_path}/root {tmp_path}/home'})
+    (tmp_path / 'home').mkdir()
+    (tmp_path / 'root').mkdir()
+    lines = [': 1700000000:0;ls /opt', ': 1700000001:0;## file /x', ': 1700000002:0;# note']
+    (tmp_path / 'root' / '.zsh_history').write_text('\n'.join(lines) + '\n')
+    code, out = run_body(item, '/usr/bin:/bin')
+    assert code == 0
+    assert '## file /x' not in out.splitlines()
+    got = parts(out)
+    assert got['top commands'] == ['count 1', 'ls /opt']
+    assert got[f'file {tmp_path}/root/.zsh_history'] == lines  # prefixes kept per file
 
 
 def apt_history(tmp_path):
@@ -695,6 +703,14 @@ def filelist_rows(script, root, *extra, names=False):
 def filelist_paths(rows):
     """The path column of the file rows (header and END line left out)."""
     return [row.split('\t')[12] for row in rows[1:-1]]
+
+
+def test_filelist_skips_a_path_gone_before_its_statx(tmp_path):
+    # A warning on stderr landed inside a row of the merged stream (seen in a deep run).
+    cmd = ['perl', str(FILELIST), str(tmp_path / 'gone'), 'ext2,ext3,ext4,xfs,btrfs,tmpfs']
+    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    assert proc.returncode == 0 and proc.stderr == b''
+    assert proc.stdout.decode().splitlines()[-1] == '# END entries=0 errors=0'
 
 
 def test_filelist_prunes_excluded_paths(tmp_path):
@@ -1018,6 +1034,30 @@ def test_du_walks_each_start_and_sums_two_levels(shipped, tmp_path):
     assert parts(out)['start /'] == ['38\t.', '32\ta', '20\ta/b']
 
 
+def test_du_adds_each_local_mount_as_a_start(shipped, tmp_path):
+    tree = tmp_path / 'tree'
+    for rel in ('a/x', 'b/y', 'n/z', 'p/q', 't/u'):
+        (tree / rel).mkdir(parents=True)
+    (tree / 'a' / 'x' / 'f').write_bytes(b'x' * 8192)
+    (tree / 'hosts').write_text('x', encoding='utf-8')
+    rows = [f'/dev/sda1 {tree} ext4', f'/dev/sdb1 {tree}/a ext4', f'/dev/sdc1 {tree}/b xfs',
+            f'/dev/sdb1 {tree}/a ext4', f'192.0.2.7:/srv {tree}/n nfs4', f'proc {tree}/p proc',
+            f'tmpfs {tree}/t tmpfs', f'/dev/sdd1 {tree}/sp\\040ace btrfs',
+            f'/dev/sda1 {tree}/hosts ext4', '/dev/sde1 /home ext4']
+    (tmp_path / 'mounts').write_text(''.join(f'{r} rw 0 0\n' for r in rows), encoding='utf-8')
+    probe = edited(next(p for p in shipped if p.id == 'deep.du'), {
+        '/proc/self/mounts': str(tmp_path / 'mounts'), 'starts=/\n': f'starts={tree}\n',
+        'command -v docker': 'command -v no-such-docker'})
+    code, out = run_body(probe, '/usr/bin:/bin')
+    assert code == 0
+    got = parts(out)
+    assert list(got) == [f'start {tree}', 'start /home excluded', f'start {tree}/a',
+                         f'start {tree}/b']
+    names = {k: sorted(r.split('\t')[1] for r in v) for k, v in got.items()}
+    assert names[f'start {tree}/a'] == ['.', 'x'] and names[f'start {tree}/b'] == ['.', 'y']
+    assert int(got[f'start {tree}/a'][0].split('\t')[0]) >= 8
+
+
 def awk_program(body):
     """The one single-quoted program of the awk that a log pipeline feeds."""
     found = re.findall(r"LC_ALL=C awk '([^']*)'", body)
@@ -1054,3 +1094,73 @@ def test_web_traffic_awk_on_a_sample_log(shipped, tmp_path):
                             'segment 05 1 0 /']
     assert len(segments) == 10
     assert not re.search(r'192\.0\.2|198\.51\.100|203\.0\.113|Mozilla|id=3', out)
+
+
+# svc.mysql through the db.pl sidecar (#31).
+
+def mysql_bin(tmp_path, perl):
+    """A PATH folder: a refusing `mysql`, `head`, and with `perl` a fake printing its args."""
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    tools = {'mysql': 'echo "ERROR 1045 (28000): Access denied" >&2\nexit 1\n'}
+    if perl:
+        tools['perl'] = 'echo "## perl"\nfor a in "$@"; do echo "arg $a"; done\n'
+    for name, body in tools.items():
+        (fake / name).write_text(f'#!/bin/sh\n{body}', encoding='utf-8')
+        (fake / name).chmod(0o755)
+    for tool in ('dash', 'head'):
+        (fake / tool).symlink_to(shutil.which(tool))
+    return str(fake)
+
+
+def test_mysql_runs_the_sidecar_with_its_query_names(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'svc.mysql')
+    assert probe.sidecar == SHIPPED / 'svc' / 'db.pl'
+    code, out = run_body(probe, mysql_bin(tmp_path, perl=True))
+    assert code == 0
+    got = parts(out)
+    assert list(got) == ['credential files', 'perl']
+    # The excluded paths come as one argument, one per line; then target.json's files (none).
+    assert got['perl'] == ['arg /dev/fd/3', 'arg mysql', f'arg {EXCLUDE[0]}', *EXCLUDE[1:],
+                           'arg ', 'arg query', *[f'arg {n}' for n in (
+                               'sizes', 'engines', 'largest', 'no_pk', 'myisam', 'status',
+                               'variables', 'digests', 'accounts', 'replica')]]
+
+
+FAKE_DOCKER = """case $1 in
+    ps) echo "ps $*"; echo c0ffee1 ;;
+    inspect) echo "args $*"
+        echo '{"com.docker.compose.service": "db"} {"n": {"IPAddress": "172.18.0.5"}}' ;;
+esac
+"""
+
+
+@pytest.mark.parametrize('pid,engine', [('svc.mysql', 'mysql'), ('svc.postgres', 'postgres'),
+                                        ('svc.redis', 'redis'), ('svc.rabbitmq', 'rabbitmq')])
+def test_db_probes_pipe_compose_labels_and_pass_the_files(shipped, tmp_path, pid, engine):
+    probe = next(p for p in shipped if p.id == pid)
+    path = mysql_bin(tmp_path, perl=True)
+    (Path(path) / 'perl').write_text('#!/bin/sh\necho "## perl"\nfor a in "$@"; do echo "arg $a"; '
+                                     'done\nwhile read -r l; do echo "in $l"; done\n',
+                                     encoding='utf-8')
+    (Path(path) / 'docker').write_text(f'#!/bin/sh\n{FAKE_DOCKER}', encoding='utf-8')
+    (Path(path) / 'docker').chmod(0o755)
+    code, out = run_body(probe, path)
+    assert code == 0
+    got = parts(out)['perl']
+    assert got[:3] == ['arg /dev/fd/3', f'arg {engine}', f'arg {EXCLUDE[0]}']
+    assert got[2 + len(EXCLUDE)] == 'arg ' and got[3 + len(EXCLUDE)] == 'arg query'
+    # Running containers only (`ps -q`, no -a: the bootstrap streams no other), then their
+    # labels on stdin. The fake ps echoes its own arguments among the ids.
+    assert [line for line in got if line.startswith('in ')] == [
+        'in args inspect --type container --format {{json .Config.Labels}} '
+        '{{json .NetworkSettings.Networks}} -- ps ps -q --no-trunc c0ffee1',
+        'in {"com.docker.compose.service": "db"} {"n": {"IPAddress": "172.18.0.5"}}']
+
+
+def test_mysql_without_perl_runs_the_passwordless_queries(shipped, tmp_path):
+    probe = next(p for p in shipped if p.id == 'svc.mysql')
+    code, out = run_body(probe, mysql_bin(tmp_path, perl=False))
+    assert code == 0
+    assert list(parts(out)) == ['credential files', 'mysql not queried: no perl',
+                                'mysql credentials needed']

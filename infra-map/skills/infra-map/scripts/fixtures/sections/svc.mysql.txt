@@ -1,0 +1,34 @@
+## credential files
+/root/.my.cnf absent
+/root/.mylogin.cnf absent
+/etc/mysql/debian.cnf exists
+/etc/my.cnf absent
+/etc/mysql/my.cnf exists
+## mysql not queried: no perl
+## version
+version	8.0.35-0ubuntu0.22.04.1
+## size per schema
+information_schema	0
+mysql	2654208
+shop	104857600
+views_only	NULL
+## tables by engine
+mysql	InnoDB	38
+mysql	CSV	2
+shop	InnoDB	12
+shop	MyISAM	1
+views_only	NULL	3
+## largest tables
+shop	orders	InnoDB	120000	73400320	10485760
+shop	items	InnoDB	5000	16777216	1048576
+## remote accounts
+backup	192.0.2.20
+app	%
+## counters
+Aborted_connects	4
+Connections	1200
+Questions	98000
+Uptime	86400
+## settings
+bind_address	127.0.0.1
+max_connections	300

@@ -1,0 +1,5 @@
+%ERROR:201: access denied for 203.0.113.99
+%
+% Queries from your IP address have passed the daily limit of controlled objects.
+
+Too many queries, try again later.

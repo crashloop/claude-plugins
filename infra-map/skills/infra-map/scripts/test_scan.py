@@ -138,6 +138,14 @@ def test_a_masked_or_bare_quoted_client_flag_gives_no_hit(line):
     assert scan.pattern_hits(f'{line}\n'.encode()) == []
 
 
+def test_json_escaped_mysql_password_is_a_hit():
+    line = rb'{"Cmd":["sh","-c","mysql -uroot -p\"made-up-pw\" shop"]}' + b'\n'
+    assert 'client-quoted' in {r for r, _ in scan.pattern_hits(line)}
+    for kept in (rb'-p\"SECRET:0123456789ab\"', rb'-p\"REDACTED\"', rb'-p\"$MYSQL_PWD\"'):
+        safe = rb'{"Cmd":["sh","-c","mysql -uroot ' + kept + rb' shop"]}' + b'\n'
+        assert scan.pattern_hits(safe) == [], kept
+
+
 def test_short_values_and_paths_are_no_assignment():
     assert scan.pattern_hits(b'secret=abc\ntoken_file=/etc/x/token\npass: ~/k\n') == []
 
@@ -357,6 +365,36 @@ def test_section_scan_places_trufflehog_hits_by_the_match():
             for f in files[1:])
     hits = scan.external_hits('trufflehog', sections, run=FakeRun(report))
     assert hits == [scan.Hit('t.b', 'host', 3, 'trufflehog:Gitlab')]
+
+
+HASH_TAIL = '91a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4'  # last 40 hex of a sha256 row
+
+
+def _github_hits(probe, version):
+    """Hits of one trufflehog Github finding of HASH_TAIL, at `version`, in a `probe` row."""
+    row = f'8b1e6d0c9a2f4b3c5d6e7f80{HASH_TAIL}  /var/www/site/vendor/github-api/a.php\n'
+    sections = [sec('/var/www/site/img/highlight.png\n' + row, probe=probe, mode='named')]
+
+    def report(argv, folder, files):
+        return (json.dumps({
+            'DetectorName': 'Github', 'Raw': HASH_TAIL, 'ExtraData': {'version': version},
+            'SourceMetadata': {'Data': {'Filesystem': {'file': str(folder / files[0]),
+                                                       'line': 1}}}}) + '\n').encode()
+    return scan.external_hits('trufflehog', sections, run=FakeRun(report))
+
+
+@pytest.mark.parametrize('probe', ['deep.web_hash', 'deep.filelist'])
+def test_github_v1_is_not_applied_to_hash_and_path_rows(probe):
+    assert _github_hits(probe, '1') == []
+
+
+@pytest.mark.parametrize('probe', ['deep.web_hash', 'deep.filelist'])
+def test_github_v2_tokens_still_count_in_hash_and_path_rows(probe):
+    assert _github_hits(probe, '2') == [scan.Hit(probe, 'host', 2, 'trufflehog:Github')]
+
+
+def test_github_v1_still_counts_in_other_probes():
+    assert _github_hits('t.ok', '1') == [scan.Hit('t.ok', 'host', 2, 'trufflehog:Github')]
 
 
 def test_scan_bundle_of_a_clean_bundle(tmp_path):

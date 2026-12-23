@@ -47,7 +47,7 @@ for p in $paths; do
                             find /var/log /usr/local/nginx/logs \
                                 /usr/local/openresty/nginx/logs $IM_PRUNE -xdev -type f \
                                 -path "$oldest" -print0 2>/dev/null \
-                                | xargs -0 -r zcat -f -- | head -n 1
+                                | xargs -0 -r zcat -f -- 2>/dev/null | head -n 1
                             ;;
                         *)
                             find /var/log /usr/local/nginx/logs \
@@ -62,7 +62,7 @@ for p in $paths; do
                             find /var/log /usr/local/nginx/logs \
                                 /usr/local/openresty/nginx/logs $IM_PRUNE -xdev -type f \
                                 -path "$newest" -print0 2>/dev/null \
-                                | xargs -0 -r zcat -f -- | tail -n 1
+                                | xargs -0 -r zcat -f -- 2>/dev/null | tail -n 1
                             ;;
                         *)
                             find /var/log /usr/local/nginx/logs \

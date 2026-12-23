@@ -1,0 +1,99 @@
+## endpoints
+postgres	/var/run/postgresql/.s.PGSQL.5432	listen	-
+postgres	127.0.0.1:5432	listen	-
+postgres	198.51.100.7:5432	app-env	pgdb
+## sources
+peer	-	no	/var/run/postgresql/.s.PGSQL.5432
+app-env	/srv/shop/.env	yes	127.0.0.1:5432
+app-env	/srv/api/.env	yes	198.51.100.7:5432
+## notes
+same server	127.0.0.1:5432
+## endpoint postgres /var/run/postgresql/.s.PGSQL.5432
+## login
+peer	-	0	/var/run/postgresql/.s.PGSQL.5432
+## version
+PostgreSQL 16.4 (Debian 16.4-1.pgdg120+1) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit	7300000000000000001
+## databases
+postgres	7631663	t	f
+shop	91234567	t	f
+blog	20480000	t	f
+template0	7471104	f	t
+template1	7553027	t	t
+## roles
+postgres	t	t	t
+shop	f	t	f
+replicator	f	t	t
+pg_monitor	f	f	f
+## role_passwords
+pg_monitor	f
+postgres	f
+replicator	t
+shop	t
+## hba
+89	local	all	postgres			peer
+94	host	all	all	127.0.0.1	255.255.255.255	scram-sha-256
+99	host	replication	replicator	0.0.0.0	0.0.0.0	md5
+## settings
+listen_addresses	*
+log_min_duration_statement	-1	ms
+max_connections	100
+password_encryption	scram-sha-256
+shared_buffers	16384	8kB
+ssl	on
+work_mem	4096	kB
+## activity
+	5
+active	1
+idle	7
+idle in transaction	1
+## replication_slots
+standby1	physical	t
+## statements
+120	5321.250	44.344	SELECT * FROM orders WHERE customer_id = $1
+3	912.000	304.000	UPDATE stock SET qty = qty - $1 WHERE sku = $2
+## schemas
+postgres	public	1	8192
+shop	public	12	88000000
+shop	audit	1	1048576
+blog	public	4	19000000
+## tables
+postgres	public	scratch	8192	0	0	1	0
+shop	public	orders	52428800	180000	2400	3	9100	2026-11-26 03:10:00.5+00	2026-11-26 03:10:01.25+00
+shop	public	order_items	20971520	500000	120	0	4000		2026-11-25 22:00:00+01
+blog	public	posts	16777216	1200	0	40	300	2026-11-20 04:00:00.123456+05:30
+## no_pk
+shop	audit	events
+blog	public	legacy_hits
+## database not read
+blog_archive	not opened
+## scrubbed
+0
+## endpoint postgres 198.51.100.7:5432
+## login
+app-env	/srv/api/.env	1	198.51.100.7:5432
+## version
+PostgreSQL 15.8 on x86_64-pc-linux-musl, compiled by gcc, 64-bit	7300000000000000002
+## databases
+postgres	7500000	t	f
+api	3000000	t	f
+closed		t	f
+## roles
+api	f	t	f
+## role_passwords
+role passwords not read
+## hba
+pg_hba not read
+## settings
+ssl	off
+## activity
+idle	2
+## replication_slots
+## statements
+statements not read
+## schemas
+api	public	3	2400000
+## tables
+api	public	tokens	1638400	900	10	2	88	2026-11-27 01:00:00+00	2026-11-27 01:00:00+00
+## no_pk
+## scrubbed
+0

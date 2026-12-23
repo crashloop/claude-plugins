@@ -43,6 +43,20 @@ python3 -I scripts/collect.py TARGET_DIR [--only ID] [--host ID] [--no-outside]
   again, then delete the quarantined folder. Exit 130 or 143: interrupted, every host
   session closed, the run quarantined (`interrupted`).
 
+## Parse
+
+`scripts/facts.py` turns a run folder into `RUN_DIR/facts.json`: host, container, package,
+service, coverage and other facts. Contract: `references/facts.md`.
+
+```sh
+python3 -I scripts/facts.py TARGET_DIR/runs/STAMP [--strict]
+```
+
+- Exit 0 done; 2 bad arguments, an unreadable run or a quarantined run (nothing written);
+  5 parse errors recorded (the facts are still written). Errors name a host, target, probe
+  and line, never a value.
+- `facts.json` is as secret as the bundles: never quote it.
+
 ## Private data rule
 
 `map.json`, `map-private.js` and any embedded build can hold customer data. Never commit them,

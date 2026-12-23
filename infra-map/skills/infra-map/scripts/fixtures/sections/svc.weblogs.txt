@@ -1,0 +1,15 @@
+## log /var/log/nginx/access.log
+files 3 bytes 6000
+1795600800 4000 /var/log/nginx/access.log.2.gz
+1795687200 1500 /var/log/nginx/access.log.1
+1795766400 500 /var/log/nginx/access.log
+first 25/Nov/2026:00:00:05 +0100
+last 27/Nov/2026:09:59:58 +0100
+## log /var/log/nginx/error.log
+files 1 bytes 120
+1795766400 120 /var/log/nginx/error.log
+first 2026/11/26 08:15:00
+last unknown format
+## log /var/log/nginx/empty.log
+no file
+## log /srv/logs/app.log not read: outside /var/log and the nginx logs folders

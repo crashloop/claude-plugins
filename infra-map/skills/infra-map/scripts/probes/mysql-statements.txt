@@ -1,5 +1,8 @@
-# Statements a probe may pass to mysql -e, one per line; spaces are collapsed.
-# Each must be read-only by inspection. A reviewer judges every addition.
+# Statements a probe may pass to mysql -e, or the sidecar svc/db.pl to mysql on stdin, one
+# per line; spaces are collapsed. Each must be read-only by inspection. A reviewer judges
+# every addition. The sidecar precedes each part with the marker `SELECT '## NAME'`, NAME
+# in [a-z_]+ (`preamble` marks the end of the READ ONLY gate), and starts each session
+# with the three SET lines.
 
 SHOW DATABASES
 SHOW VARIABLES LIKE 'version'
@@ -9,3 +12,18 @@ SELECT table_schema, SUM(data_length + index_length) FROM information_schema.tab
 SELECT table_schema, engine, COUNT(*) FROM information_schema.tables GROUP BY table_schema, engine
 SELECT table_schema, table_name, engine, table_rows, data_length, index_length FROM information_schema.tables ORDER BY data_length + index_length DESC LIMIT 20
 SELECT user, host FROM mysql.user WHERE host NOT IN ('localhost', '127.0.0.1', '::1')
+SET SESSION TRANSACTION READ ONLY
+SET SESSION max_execution_time=5000
+SET SESSION max_statement_time=5
+SELECT VERSION()
+SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid')
+SELECT table_schema, table_name, engine, table_rows, data_length, index_length, data_free, table_collation, create_time, update_time FROM information_schema.tables WHERE table_type = 'BASE TABLE' ORDER BY data_length + index_length DESC LIMIT 200
+SELECT t.table_schema, t.table_name, t.engine FROM information_schema.tables t LEFT JOIN information_schema.table_constraints c ON c.table_schema = t.table_schema AND c.table_name = t.table_name AND c.constraint_type = 'PRIMARY KEY' WHERE t.table_type = 'BASE TABLE' AND c.constraint_name IS NULL AND t.table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') ORDER BY t.table_schema, t.table_name LIMIT 200
+SELECT table_schema, table_name FROM information_schema.tables WHERE engine = 'MyISAM' AND table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') ORDER BY table_schema, table_name LIMIT 200
+SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime', 'Questions', 'Slow_queries', 'Connections', 'Aborted_connects', 'Max_used_connections', 'Threads_connected', 'Threads_running', 'Open_tables', 'Opened_tables', 'Created_tmp_disk_tables', 'Innodb_buffer_pool_reads', 'Innodb_buffer_pool_read_requests', 'Innodb_buffer_pool_pages_free', 'Innodb_buffer_pool_pages_total')
+SHOW GLOBAL VARIABLES WHERE Variable_name IN ('innodb_buffer_pool_size', 'max_connections', 'table_open_cache', 'tmp_table_size', 'max_heap_table_size', 'innodb_log_file_size', 'slow_query_log', 'long_query_time', 'local_infile', 'bind_address', 'skip_networking', 'require_secure_transport', 'log_bin', 'binlog_expire_logs_seconds', 'sql_mode', 'character_set_server', 'max_connect_errors')
+SELECT schema_name, digest_text, count_star, sum_timer_wait, avg_timer_wait FROM performance_schema.events_statements_summary_by_digest ORDER BY sum_timer_wait DESC LIMIT 20
+SELECT user, host, plugin, account_locked, password_expired, authentication_string = '', Super_priv, Grant_priv, File_priv FROM mysql.user
+SELECT user, host, plugin, NULL, NULL, CONCAT(Password, authentication_string) = '', Super_priv, Grant_priv, File_priv FROM mysql.user
+SHOW REPLICA STATUS
+SHOW SLAVE STATUS

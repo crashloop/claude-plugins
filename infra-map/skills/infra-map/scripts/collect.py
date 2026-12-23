@@ -26,6 +26,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))  # python3 -I drops the script folder
 
 import bundle  # noqa: E402
+import inside_ports  # noqa: E402
 import mask  # noqa: E402
 import outside as outside_probes  # noqa: E402
 import probes  # noqa: E402
@@ -228,8 +229,10 @@ def _collect_host(host, chosen, nonce, doc, run, transport):
     start = time.monotonic()
     host_ids = [p.id for p in chosen if p.scope in ('host', 'both')]
     container_ids = [p.id for p in chosen if p.scope in ('container', 'both')]
-    script = stream.build_bootstrap(chosen, nonce=nonce, exclude=doc.get('exclude', []),
-                                    blackout=doc.get('heavy_blackout', []))
+    script = stream.build_bootstrap(
+        chosen, nonce=nonce, exclude=doc.get('exclude', []),
+        blackout=doc.get('heavy_blackout', []),
+        db_files=target.db_files_text(doc.get('db_credentials', [])))
     raw, state = _receive(transport, host, script, host_deadline(chosen))
     result = {'id': host['id'], 'reachable': state != 'unreachable', 'privilege': None,
               'gzip': None, 'state': state, 'sections': [], 'expected': {'host': host_ids}}
@@ -338,7 +341,9 @@ def collect(target_dir, *, profile=None, only=None, host=None, outside=True, dry
         supplied = _supplied(doc, folder)
         scripts = {h['id']: stream.build_bootstrap(
             chosen, nonce=secrets.token_hex(8), exclude=doc.get('exclude', []),
-            blackout=doc.get('heavy_blackout', [])) for h in hosts} if dry_run else {}
+            blackout=doc.get('heavy_blackout', []),
+            db_files=target.db_files_text(doc.get('db_credentials', [])))
+            for h in hosts} if dry_run else {}
     except probes.ProbeError as exc:
         return _fail('\n'.join(exc.errors))
     except ValueError as exc:
@@ -433,16 +438,12 @@ def _outside(run, result):
     return [('outside', hit) for hit in scan.scan_sections([section], workdir=run)]
 
 
-def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
-    start, nonce = time.monotonic(), secrets.token_hex(8)
-    # The outside probes run beside the host streams, under their own deadline. A daemon
-    # thread: after a signal the run returns at once and the process may exit.
-    later = None
-    if outside_doc is not None:
-        later = {}
-        side = threading.Thread(target=lambda: later.update(out=_probe_outside(outside_doc)),
-                                daemon=True)
-        side.start()
+def _collect_hosts(run, meta, doc, hosts, chosen, transport, nonce):
+    """Collects every host in parallel, writes coverage and scans each bundle.
+
+    Returns:
+        (results in host order, (host id, hit) pairs).
+    """
     pool = ThreadPoolExecutor(max_workers=max(1, min(MAX_HOSTS, len(hosts))))
     try:
         results = list(pool.map(
@@ -466,9 +467,47 @@ def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
     meta['scanner'] = scan.external_scanner()
     hits = [(res['id'], hit) for res in results if res['reachable']
             for hit in scan.scan_bundle(run / 'bundle' / f'{res["id"]}.txt.gz', workdir=run)]
-    if later is not None:
-        side.join()  # bounded by the outside probes' own deadline
-        hits += _outside(run, later['out'])
+    return results, hits
+
+
+def _inside(doc, results, result):
+    """Adds `inside_ports` to the outside result; an error leaves it empty with its class."""
+    try:
+        result['inside_ports'] = inside_ports.probe(doc, results, result)
+    except Exception as exc:  # noqa: BLE001 (the pass must not fail the host run)
+        result['inside_ports'], result['inside_ports_error'] = {}, type(exc).__name__
+
+
+def _keep_outside(run, side, later, doc=None, results=None):
+    """Waits for the outside probes, then writes and scans their result; [] when not run.
+
+    With the hosts' `results`, the inside-found ports are tested first (`inside_ports`).
+    """
+    if later is None:
+        return []
+    side.join()  # bounded by the outside probes' own deadline
+    if results is not None:
+        _inside(doc, results, later['out'])
+    return _outside(run, later['out'])
+
+
+def _run(run, meta, doc, hosts, chosen, transport, outside_doc):
+    start, nonce = time.monotonic(), secrets.token_hex(8)
+    # The outside probes run beside the host streams, under their own deadline. A daemon
+    # thread: after a signal the run returns at once and the process may exit.
+    later = side = None
+    if outside_doc is not None:
+        later = {}
+        side = threading.Thread(target=lambda: later.update(out=_probe_outside(outside_doc)),
+                                daemon=True)
+        side.start()
+    try:
+        results, hits = _collect_hosts(run, meta, doc, hosts, chosen, transport, nonce)
+    except Exception:
+        # The caller quarantines the run; the outside probes' result is still kept.
+        _keep_outside(run, side, later)
+        raise
+    hits += _keep_outside(run, side, later, outside_doc, results)
     meta['elapsed_s'] = round(time.monotonic() - start, 1)
     meta['quarantined'], meta['quarantine_reason'] = bool(hits), 'hits' if hits else None
     if hits:

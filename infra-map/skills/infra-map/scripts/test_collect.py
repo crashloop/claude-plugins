@@ -16,11 +16,12 @@ import pytest
 
 import bundle
 import collect
+import inside_ports
 import mask
 import outside
 import scan
 import stream
-from conftest import FAKEBIN, run_fake
+from conftest import FAKEBIN, run_fake, section
 from test_stream import ALL
 
 FAST = [p for p in ALL if p.id in ('t.ok', 't.fail', 't.needs', 't.root', 't.container',
@@ -519,7 +520,8 @@ def test_collect_writes_outside_json(tmp_path, outside_calls, capsys):
         make_target(folder, hosts=hosts)
     assert collect.collect(folders[0], transport=fake()) == 0
     path = run_dir(folders[0]) / 'net' / 'outside.json'
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and load(path) == OUTSIDE
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert load(path) == {**OUTSIDE, 'inside_ports': {}}
     assert [h['id'] for h in outside_calls['docs'][0]['hosts']] == ['web', 'cdn']
     assert 'outside: 1 names probed, 1 not probed' in capsys.readouterr().out
     assert collect.collect(folders[1], host='web', transport=fake()) == 0
@@ -587,7 +589,7 @@ def test_outside_probes_run_while_hosts_are_collected(tmp_path, monkeypatch):
     start = time.monotonic()
     assert collect.collect(target, transport=transport) == 0
     assert time.monotonic() - start < 1.9
-    assert load(run_dir(target) / 'net' / 'outside.json') == OUTSIDE
+    assert load(run_dir(target) / 'net' / 'outside.json') == {**OUTSIDE, 'inside_ports': {}}
 
 
 def test_only_skips_the_outside_probes(tmp_path, outside_calls, capsys):
@@ -613,6 +615,19 @@ def test_a_failing_outside_probe_does_not_quarantine(tmp_path, monkeypatch):
     assert sorted(bundle.read_run(run)) == ['web']
 
 
+def test_outside_json_written_when_host_collection_raises(tmp_path, monkeypatch, capsys):
+    def broken(*args):
+        raise RuntimeError('host stream failed')
+    monkeypatch.setattr(collect, '_collect_host', broken)
+    target = make_target(tmp_path, hosts=[{'id': 'web', 'ssh': 'web-alias',
+                                           'names': ['www.demo.test']}])
+    assert collect.collect(target, transport=fake()) == collect.EXIT_QUARANTINED
+    run = run_dir(target)
+    assert load(run / 'net' / 'outside.json') == OUTSIDE
+    assert load(run / 'run.json')['quarantine_reason'] == 'error: RuntimeError'
+    assert 'host stream failed' not in capsys.readouterr().out
+
+
 def test_outside_json_passes_the_second_check(tmp_path, outside_calls, capsys):
     outside_calls['reply'] = {**OUTSIDE, 'names': {'www.demo.test': {'dns': {'records': {
         'TXT': {'resolver': [f'www.demo.test TXT "password={LEAK}"'], 'nameserver': [],
@@ -626,3 +641,100 @@ def test_outside_json_passes_the_second_check(tmp_path, outside_calls, capsys):
     assert LEAK not in capsys.readouterr().out
     with pytest.raises(bundle.Quarantined):
         bundle.read_run(run)
+
+
+def _ss(*binds):
+    """A `base.listeners` ss part; each bind is `(proto, address:port)`."""
+    rows = [f'{p} {"LISTEN" if p == "tcp" else "UNCONN"} 0 128 {b} 0.0.0.0:* '
+            'users:(("app",pid=1,fd=3))' for p, b in binds]
+    return '## ss\n' + '\n'.join(rows) + '\n'
+
+
+MQ_PS = '{"Names":"mq","Image":"rabbitmq:3","State":"running"}\n'
+MQ_INSPECT = ('{"Name":"/mq","Image":"sha256:aa","State":{"Running":true},"HostConfig":{},'
+              '"NetworkSettings":{"Ports":{"5672/tcp":[{"HostIp":"192.0.2.10",'
+              '"HostPort":"5672"}],"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}}\n')
+
+
+def _connects(calls, answer='open'):
+    def state(address, port, timeout):
+        assert 0 < timeout <= outside.CONNECT_TIMEOUT
+        calls.append((address, port))
+        return answer
+    return state
+
+
+def _hosts_doc(*hosts):
+    return {'schema': 1, 'id': 'demo', 'hosts': list(hosts)}
+
+
+def test_inside_ports_probe_only_listed_addresses():
+    doc = _hosts_doc({'id': 'web', 'ssh': 'w', 'addresses': ['192.0.2.10']},
+                     {'id': 'db', 'ssh': 'd', 'addresses': ['198.51.100.20']})
+    results = [{'id': 'web', 'reachable': True, 'sections': [
+        section('base.listeners', _ss(('tcp', '0.0.0.0:8443'))),
+        section('docker.containers', MQ_PS), section('docker.inspect', MQ_INSPECT)]},
+               {'id': 'db', 'reachable': False, 'sections': []}]
+    calls = []
+    got = inside_ports.probe(doc, results, OUTSIDE, state=_connects(calls))
+    assert sorted(calls) == [('192.0.2.10', 5672), ('192.0.2.10', 8443)]
+    assert got == {'192.0.2.10': {'tcp/5672': 'open', 'tcp/8443': 'open'}}
+
+
+def test_inside_ports_skip_loopback_and_already_tested():
+    doc = _hosts_doc({'id': 'web', 'ssh': 'w',
+                      'addresses': ['192.0.2.10', '2001:0db8:0:0::10', '127.0.0.1']})
+    listeners = _ss(('tcp', '127.0.0.1:3306'), ('tcp', '[::1]:631'), ('tcp', '0.0.0.0:22'),
+                    ('tcp', '0.0.0.0:443'), ('tcp', '198.51.100.99:8080'),
+                    ('udp', '0.0.0.0:1194'), ('tcp', '[::]:9090'), ('tcp', '*:9100'))
+    results = [{'id': 'web', 'reachable': True, 'sections': [
+        section('base.listeners', listeners),
+        section('base.listeners', _ss(('tcp', '0.0.0.0:7000')), target='container:c1')]}]
+    tested = {**OUTSIDE, 'names': {'www.demo.test': {'ports': {
+        '192.0.2.10': {'22': 'open', '443': 'open'}}}}}
+    calls = []
+    got = inside_ports.probe(doc, results, tested, state=_connects(calls, 'closed'))
+    assert sorted(calls) == [('192.0.2.10', 9090), ('192.0.2.10', 9100),
+                             ('2001:db8::10', 9090), ('2001:db8::10', 9100)]
+    assert got == {'192.0.2.10': {'tcp/9090': 'closed', 'tcp/9100': 'closed',
+                                  'udp/1194': 'not tested'},
+                   '2001:db8::10': {'tcp/9090': 'closed', 'tcp/9100': 'closed'}}
+
+
+def test_inside_ports_past_the_deadline_are_not_tested():
+    doc = _hosts_doc({'id': 'web', 'ssh': 'w', 'addresses': ['192.0.2.10']})
+    results = [{'id': 'web', 'reachable': True, 'sections': [
+        section('base.listeners', _ss(('tcp', '0.0.0.0:8443')))]}]
+    calls = []
+    got = inside_ports.probe(doc, results, OUTSIDE, state=_connects(calls), deadline=0)
+    assert calls == [] and got == {'192.0.2.10': {'tcp/8443': 'not tested'}}
+
+
+def test_inside_ports_off_with_only_and_no_outside(tmp_path, monkeypatch):
+    seen = []
+
+    def spy(doc, results, out, **kwargs):
+        seen.append(([r['id'] for r in results], out['names']))
+        return {'192.0.2.10': {'tcp/8443': 'open'}}
+    monkeypatch.setattr(inside_ports, 'probe', spy)
+    folders = [tmp_path / name for name in ('only', 'off', 'on')]
+    for folder in folders:
+        folder.mkdir()
+        make_target(folder, hosts=[{'id': 'web', 'ssh': 'w', 'addresses': ['192.0.2.10']}])
+    assert collect.collect(folders[0], only='t.ok', transport=fake()) == 0
+    assert collect.collect(folders[1], outside=False, transport=fake()) == 0
+    assert seen == []
+    assert collect.collect(folders[2], transport=fake()) == 0
+    assert seen == [(['web'], OUTSIDE['names'])]
+    written = load(run_dir(folders[2]) / 'net' / 'outside.json')
+    assert written['inside_ports'] == {'192.0.2.10': {'tcp/8443': 'open'}}
+
+
+def test_a_failing_inside_port_pass_does_not_fail_the_run(tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError('pass failed')
+    monkeypatch.setattr(inside_ports, 'probe', broken)
+    target = make_target(tmp_path)
+    assert collect.collect(target, transport=fake()) == 0
+    written = load(run_dir(target) / 'net' / 'outside.json')
+    assert (written['inside_ports'], written['inside_ports_error']) == ({}, 'RuntimeError')

@@ -20,7 +20,9 @@ def test_minimal_target_is_valid():
     assert target.validate(minimal()) == []
 
 
-def test_full_target_is_valid():
+def test_full_target_is_valid(tmp_path):
+    db = tmp_path / 'g.mmdb'
+    db.write_bytes(b'')
     doc = minimal()
     doc['hosts'].append({'id': 'me', 'local': True, 'names': ['a.example.org'],
                          'addresses': ['192.0.2.7', '2001:db8::1']})
@@ -28,9 +30,19 @@ def test_full_target_is_valid():
     doc.update(domains=['example.org'], profile='deep', exclude=['/home/x'],
                heavy_blackout=['22:00-03:00'],
                outside={'resolver': '9.9.9.9', 'ports': [22, 443]},
-               lookups={'osv': True, 'geoip_db': '/srv/g.mmdb'},
+               lookups={'osv': True, 'geoip_db': str(db)},
                supplied=[{'id': 'dpa', 'file': 'dpa.pdf', 'note': 'n'}], packs=['p'])
     assert target.validate(doc) == []
+
+
+def test_geoip_db_must_be_an_absolute_path_to_a_regular_file(tmp_path):
+    db = tmp_path / 'g.mmdb'
+    db.write_bytes(b'')
+    for bad in ('', 'g.mmdb', str(tmp_path / 'missing.mmdb'), str(tmp_path), 7):
+        doc = minimal()
+        doc['lookups'] = {'geoip_db': bad}
+        errors = target.validate(doc)
+        assert errors == ['lookups.geoip_db: expected an absolute path to a regular file'], bad
 
 
 def test_host_needs_at_most_one_transport():
@@ -66,6 +78,48 @@ def test_exclude_paths_must_be_normalised_and_plain(path):
     doc['exclude'] = ['/srv/ok', path]
     errors = target.validate(doc)
     assert [e.split(':')[0] for e in errors] == ['exclude[1]'], errors
+
+
+def test_db_credentials_name_files_never_secrets():
+    doc = minimal()
+    doc['db_credentials'] = [
+        {'engine': 'mysql', 'file': '/data/conf/client.cnf', 'format': 'my-cnf'},
+        {'engine': 'rabbitmq', 'file': '/data/mq/r.conf', 'format': 'rabbitmq-conf'},
+        {'engine': 'postgres', 'file': '/srv/app/config.php', 'format': 'php-config'},
+        {'engine': 'redis', 'file': '/opt/stack/compose.yml', 'format': 'compose'}]
+    assert target.validate(doc) == []
+    assert target.db_files_text(doc['db_credentials']) == (
+        'mysql\tmy-cnf\t/data/conf/client.cnf\nrabbitmq\trabbitmq-conf\t/data/mq/r.conf\n'
+        'postgres\tphp-config\t/srv/app/config.php\nredis\tcompose\t/opt/stack/compose.yml')
+
+
+def test_db_credentials_accept_the_symfony_format():
+    doc = minimal()
+    doc['db_credentials'] = [{'engine': engine, 'file': '/srv/app/app/config/parameters.yml',
+                              'format': 'symfony'} for engine in target.DB_ENGINES]
+    assert target.validate(doc) == []
+
+
+@pytest.mark.parametrize('item,where', [
+    ({'engine': 'oracle', 'file': '/x.cnf', 'format': 'my-cnf'}, 'engine'),
+    ({'engine': 'mysql', 'file': 'x.cnf', 'format': 'my-cnf'}, 'file'),
+    ({'engine': 'mysql', 'file': '/a/../x.cnf', 'format': 'my-cnf'}, 'file'),
+    ({'engine': 'mysql', 'file': '/a\tb', 'format': 'my-cnf'}, 'file'),
+    ({'engine': 'mysql', 'file': '/x.cnf', 'format': 'ini'}, 'format'),
+    ({'engine': 'mysql', 'file': '/x.cnf'}, 'format'),
+    ({'engine': 'mysql', 'file': '/x.cnf', 'format': 'my-cnf', 'password': 'x'}, 'password'),
+])
+def test_bad_db_credentials_are_named(item, where):
+    doc = minimal()
+    doc['db_credentials'] = [item]
+    assert [e.split(':')[0] for e in target.validate(doc)] == [f'db_credentials[0].{where}']
+
+
+def test_db_credentials_must_be_a_list_of_objects():
+    for bad, want in (({}, 'db_credentials'), (['x'], 'db_credentials[0]')):
+        doc = minimal()
+        doc['db_credentials'] = bad
+        assert [e.split(':')[0] for e in target.validate(doc)] == [want]
 
 
 @pytest.mark.parametrize('path', ['/home/um', '/srv/a.b/c-d_e', '/var/lib/x@y+z', '/a'])

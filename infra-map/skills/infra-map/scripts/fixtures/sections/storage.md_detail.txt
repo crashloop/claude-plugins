@@ -1,0 +1,44 @@
+## detail md2
+/dev/md2:
+           Version : 1.2
+        Raid Level : raid1
+        Array Size : 3904786432 (3.64 TiB 4.00 TB)
+      Raid Devices : 2
+     Total Devices : 2
+             State : clean, resyncing
+    Active Devices : 2
+   Working Devices : 2
+    Failed Devices : 0
+     Spare Devices : 0
+              Name : example:2
+              UUID : 0a1b2c3d:4e5f6071:8293a4b5:c6d7e8f9
+            Events : 1201
+
+    Number   Major   Minor   RaidDevice State
+       0       8        3        0      active sync   /dev/sda3
+       1       8       19        1      active sync   /dev/sdb3
+## detail md0
+/dev/md0:
+           Version : 1.2
+        Raid Level : raid1
+        Array Size : 33520640 (31.97 GiB 34.33 GB)
+      Raid Devices : 2
+     Total Devices : 1
+             State : clean, degraded
+    Active Devices : 1
+   Working Devices : 1
+    Failed Devices : 0
+     Spare Devices : 0
+              Name : example:0
+              UUID : 11111111:22222222:33333333:44444444
+            Events : 3301
+
+    Number   Major   Minor   RaidDevice State
+       0       8        1        0      active sync   /dev/sda1
+       -       0        0        1      removed
+## kernel
+[Thu Nov 27 08:12:01 2026] md/raid1:md0: Disk failure on sdb1, disabling device.
+[Thu Nov 27 08:12:01 2026] md/raid1:md0: Operation continuing on 1 devices.
+[Thu Nov 27 08:13:44 2026] md: resync of RAID array md2
+[Thu Nov 27 08:13:44 2026] raid6: avx2x4   gen() 17003 MB/s
+[Thu Nov 27 08:14:00 2026] md: md9 stopped.

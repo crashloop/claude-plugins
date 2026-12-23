@@ -1,0 +1,4 @@
+## endpoints
+## sources
+## notes
+## rabbitmq not queried: management API on TLS only

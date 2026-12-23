@@ -89,6 +89,44 @@ Known gaps, left on purpose:
   rest of its own file; a reader should take a `SECRET:` line after a `<<` consumer as
   "rest hidden".
 
+## Database logins: the sidecar scrubs first
+
+Database probes log in with credentials found on the target (policy change of plan 3a; see
+`collect.md` § "Probe file"). The sidecar `probes/svc/db.pl` never prints a secret it
+found: before printing, it replaces every discovered secret in a client's or server's text
+(raw, JSON-escaped, `mysql -B`-escaped, percent-encoded, and the base64 Basic token of
+`user:secret`) with `SECRET:redacted`, and prints the count
+under `## scrubbed`. A client's error text after a failed login is dropped. The built-in
+RabbitMQ `guest` password is public and stays as is. This mask and `scan.py` remain the
+second safeguard on the sidecar's output.
+
+The widened sources (home `.my.cnf`, `config.php`, compose `environment:`, RabbitMQ
+`conf.d`, and target.json `db_credentials`, which names paths only, in any format including
+a Symfony `parameters.yml`) feed the same scrub and the same client rules; compose labels
+reach the sidecar on stdin and are never printed. `test_db_sidecar.py` checks, per new
+source and per engine of the `symfony` format, that its secret is in no output, no argv and
+no child environment but psql's `PGPASSWORD`.
+
+## Look-alike lines the config rows leave alone
+
+The mask sees one line with no file name, so a row tells a secret file from probe output by
+shape alone:
+
+- `config-pgpass` (`host:port:database:user:password`) needs a fourth field that is not
+  empty and does not start with `/`. The `base.accounts` line `name:uid:gid:home:shell` has
+  a path or nothing there, so its shell stays.
+- `config-line` with a bare `:` separator skips a lowercase word, a tab and a digit
+  (`libkeyutils1:amd64<TAB>1.6.3-2...`): a dpkg row whose package name holds a `{K}` word.
+  `key: value` with spaces or tabs inside the value still masks whole.
+- `config-chap-secrets` (`client server secret ip`) needs a client that is not a lone `-`.
+  The `db.pl` `## login` row `-<TAB>-<TAB><failed><TAB>-` (no credential used) has that
+  shape, and its failed-login count would read as the secret.
+
+Tests: `test_passwd_lines_and_dpkg_rows_are_not_credentials`,
+`test_pgpass_lines_and_bare_colon_secrets_still_mask`,
+`test_db_sidecar_login_rows_are_not_chap_secrets` and `test_chap_secrets_lines_still_mask`. Narrow a row only with a test that
+its real secret form still masks.
+
 ## Write the row
 
 1. `regex` is Perl. Put the secret inside the named capture `s`. Use `(?:` for every other

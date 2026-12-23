@@ -1,0 +1,33 @@
+## version
+PHP 8.2.7 (cli) (built: Jun  9 2026 19:30:39) (NTS)
+Copyright (c) The PHP Group
+Zend Engine v4.2.7, Copyright (c) Zend Technologies
+    with Zend OPcache v8.2.7, Copyright (c), by Zend Technologies
+## modules
+[PHP Modules]
+Core
+curl
+mysqli
+Zend OPcache
+
+[Zend Modules]
+Zend OPcache
+
+## cli settings
+Loaded Configuration File => /etc/php/8.2/cli/php.ini
+cgi.fix_pathinfo => 1 => 1
+opcache.enable => On => On
+session.save_handler => files => files
+## ini settings
+/etc/php/8.2/fpm/php.ini:cgi.fix_pathinfo=0
+/etc/php/8.2/fpm/php.ini:session.save_handler = files
+/etc/php/8.2/fpm/conf.d/10-opcache.ini:opcache.enable = "1"
+## pool files
+/etc/php/8.2/fpm/pool.d/www.conf:[www]
+/etc/php/8.2/fpm/pool.d/www.conf:user = www-data
+/etc/php/8.2/fpm/pool.d/www.conf:group = www-data
+/etc/php/8.2/fpm/pool.d/www.conf:listen = /run/php/php8.2-fpm.sock
+/etc/php/8.2/fpm/pool.d/www.conf:pm = dynamic
+/etc/php/8.2/fpm/pool.d/shop.conf:[shop]
+/etc/php/8.2/fpm/pool.d/shop.conf:user = shop
+/etc/php/8.2/fpm/pool.d/shop.conf:listen = 127.0.0.1:9001

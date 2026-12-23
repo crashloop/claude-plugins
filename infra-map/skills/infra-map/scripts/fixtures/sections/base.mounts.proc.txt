@@ -1,0 +1,7 @@
+## mounts
+/dev/md2 / ext4 rw,relatime 0 0
+/dev/md0 /boot ext4 rw,relatime 0 0
+/dev/mapper/vg0-data /srv/shared\040data xfs rw,noatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+## space unsupported: no df -l, and a network mount is present or df failed
+## inodes unsupported: no df -l, and a network mount is present or df failed

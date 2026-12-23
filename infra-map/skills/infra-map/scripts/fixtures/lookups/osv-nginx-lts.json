@@ -1,0 +1,31 @@
+{
+ "id": "UBUNTU-CVE-2099-0101",
+ "summary": "made-up flaw in the request parser",
+ "details": "A made-up record for tests.",
+ "aliases": ["CVE-2099-0101"],
+ "modified": "2099-01-02T00:00:00Z",
+ "published": "2099-01-01T00:00:00Z",
+ "severity": [
+  {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"},
+  {"type": "Ubuntu", "score": "medium"}
+ ],
+ "affected": [
+  {
+   "package": {"ecosystem": "Ubuntu:18.04:LTS", "name": "nginx"},
+   "ranges": [{"type": "ECOSYSTEM",
+               "events": [{"introduced": "0"}, {"fixed": "1.14.0-0ubuntu1.11"}]}],
+   "ecosystem_specific": {"ubuntu_priority": "medium", "binaries": [{"nginx-core": "1"}]}
+  },
+  {
+   "package": {"ecosystem": "Ubuntu:Pro:18.04:LTS", "name": "nginx"},
+   "ranges": [{"type": "ECOSYSTEM",
+               "events": [{"introduced": "0"}, {"fixed": "1.14.0-0ubuntu1.11+esm2"}]}],
+   "ecosystem_specific": {"ubuntu_priority": "medium"}
+  },
+  {
+   "package": {"ecosystem": "Ubuntu:20.04:LTS", "name": "nginx"},
+   "ranges": [{"type": "ECOSYSTEM",
+               "events": [{"introduced": "0"}, {"fixed": "1.18.0-0ubuntu1.9"}]}]
+  }
+ ]
+}

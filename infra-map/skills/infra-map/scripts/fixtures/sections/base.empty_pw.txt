@@ -1,0 +1,4 @@
+empty guest
+count empty 1
+count locked 20
+count hashed 2

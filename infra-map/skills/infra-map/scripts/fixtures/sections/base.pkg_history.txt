@@ -1,0 +1,23 @@
+## file /var/log/apt/history.log.1.gz
+
+Start-Date: 2026-10-01  06:25:13
+Commandline: apt-get -y upgrade
+Requested-By: deploy (1000)
+Upgrade: libssl3:amd64 (3.0.11-1~deb12u1, 3.0.11-1~deb12u2), adduser:amd64 (3.133, 3.134)
+End-Date: 2026-10-01  06:25:20
+## file /var/log/apt/history.log
+
+Start-Date: 2026-11-20  09:00:00
+Commandline: apt-get install -y curl
+Install: curl:amd64 (7.88.1-10+deb12u5), libcurl4:amd64 (7.88.1-10+deb12u5, automatic)
+End-Date: 2026-11-20  09:00:04
+
+Start-Date: 2026-11-21  09:00:00
+Commandline: apt-get purge -y oldtool
+Purge: oldtool:amd64 (1.0-1)
+Remove: helper:amd64 (2.0-1)
+Error: Sub-process /usr/bin/dpkg returned an error code (1)
+End-Date: 2026-11-21  09:00:02
+
+Start-Date: 2026-11-22  10:00:00
+Commandline: apt-get install -y jq

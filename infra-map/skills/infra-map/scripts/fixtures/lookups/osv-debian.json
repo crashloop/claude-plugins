@@ -1,0 +1,15 @@
+{
+ "id": "DEBIAN-CVE-2099-0202",
+ "aliases": ["CVE-2099-0202"],
+ "modified": "2099-02-02T00:00:00Z",
+ "published": "2099-02-01T00:00:00Z",
+ "affected": [
+  {
+   "package": {"ecosystem": "Debian:12", "name": "openssl"},
+   "ranges": [{"type": "ECOSYSTEM",
+               "events": [{"introduced": "0"}, {"fixed": "3.0.99-1~deb12u1"}]}],
+   "ecosystem_specific": {"urgency": "low"}
+  }
+ ],
+ "database_specific": {"severity": "high"}
+}

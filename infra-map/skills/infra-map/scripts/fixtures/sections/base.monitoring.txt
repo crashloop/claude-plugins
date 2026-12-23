@@ -1,0 +1,20 @@
+## time sync
+Id=systemd-timesyncd.service
+ActiveState=active
+
+Id=chrony.service
+ActiveState=inactive
+
+timesyncd synchronized: yes
+/etc/systemd/timesyncd.conf:NTP=ntp1.example.org ntp2.example.org
+## agents running
+      1 systemd-timesyn
+      2 vnstatd
+## agents installed
+sar -
+vnstat /usr/bin/vnstat
+atop -
+## history folders
+drwxr-xr-x 2 vnstat vnstat 4096 Nov 27 09:55 /var/lib/vnstat
+## vnstat
+{"vnstatversion":"2.10","jsonversion":"2","interfaces":[{"name":"eth0","traffic":{"total":{"rx":1000,"tx":2000}}}]}

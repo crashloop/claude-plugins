@@ -1,0 +1,8 @@
+## unowned
+2026-03-14 /etc/systemd/system/legacy-app.service
+2026-03-15 /etc/systemd/system/legacy-app.service.d/override.conf
+2026-04-01 /lib/systemd/system/legacy-app.service
+2025-12-02 /etc/init.d/oldmon
+## rc.local
+/usr/local/bin/firewall-up
+exit 0

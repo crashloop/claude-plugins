@@ -14,8 +14,8 @@ find /root /home $IM_PRUNE -xdev -maxdepth 2 -type f -name '.*_history' \
     -print0 2>/dev/null | xargs -0 -r stat -c '%u %s %y %n' --
 echo '## top commands'
 find /root /home $IM_PRUNE -xdev -maxdepth 2 -type f -name '.*_history' -print0 2>/dev/null \
-    | xargs -0 -r cat -- | grep -v '^#' \
-    | sed -e 's/^: [0-9]*:[0-9]*;//' -e 's/[[:space:]]*$//' | sort | uniq -c | sort -rn \
+    | xargs -0 -r cat -- | sed -e 's/^: [0-9]*:[0-9]*;//' -e 's/[[:space:]]*$//' \
+    | grep -v '^#' | sort | uniq -c | sort -rn \
     | head -n 40 | awk '{n = $1; sub(/^ *[0-9]+ /, ""); print "count " n; print}'
 find /root /home $IM_PRUNE -xdev -maxdepth 2 -type f -name '.*_history' -print0 2>/dev/null \
     | xargs -0 -r awk 'FNR == 1 {print "## file " FILENAME} !/^#/' || true

@@ -1,0 +1,7 @@
+## range
+first 2026-11-01T00:00:01.123456+01:00 web1 sshd[812]:
+last 2026-11-27T09:59:58.654321+01:00 web1 CRON[4321]:
+lines 300
+## accepted
+## failed
+sources 0

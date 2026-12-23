@@ -1,0 +1,30 @@
+## endpoints
+postgres	/var/run/postgresql/.s.PGSQL.5432	listen	-
+postgres	127.0.0.1:5432	listen	-
+postgres	[2001:db8::5]:5432	app-env	2001:db8::5
+## sources
+peer	-	no	/var/run/postgresql/.s.PGSQL.5432
+app-env	/srv/a/.env	yes	127.0.0.1:5432
+app-env	/srv/b/.env	yes	[2001:db8::5]:5432
+## notes
+## endpoint postgres /var/run/postgresql/.s.PGSQL.5432
+## login
+-	-	0	-
+## not tried
+peer	-	needs root
+## postgres not queried: no credential
+## endpoint postgres 127.0.0.1:5432
+## login
+-	-	3	-
+## postgres not queried: login failed
+## endpoint postgres [2001:db8::5]:5432
+## login
+app-env	/srv/b/.env	0	[2001:db8::5]:5432
+## version
+PostgreSQL 17.2 on aarch64-unknown-linux-gnu, compiled by gcc, 64-bit	7300000000000000003
+## databases
+postgres	7500000	t	f
+psql:<stdin>:9: ERROR:  canceling statement due to statement timeout
+## scrubbed
+0
+## rest not read: timeout

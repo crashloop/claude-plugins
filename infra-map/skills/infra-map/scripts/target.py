@@ -19,7 +19,11 @@ ALIAS = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.@:-]*\Z')
 BLACKOUT = re.compile(r'^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d\Z')
 GITIGNORE_LINES = ('runs/', 'map-private.js', 'map-artifact.html', '*.quarantined')
 TOP_KEYS = ('schema', 'id', 'hosts', 'domains', 'profile', 'exclude', 'heavy_blackout',
-            'outside', 'lookups', 'supplied', 'packs')
+            'outside', 'lookups', 'supplied', 'packs', 'db_credentials')
+# `db_credentials`: files the db sidecar reads for an engine, by parser name (probes/svc/db.pl).
+DB_ENGINES = ('mysql', 'postgres', 'redis', 'rabbitmq')
+DB_FORMATS = ('app-env', 'wp-config', 'drupal', 'joomla', 'phpmyadmin', 'php-config', 'compose',
+              'rabbitmq-conf', 'my-cnf', 'symfony')
 HOST_KEYS = ('id', 'ssh', 'local', 'names', 'addresses')
 LOOKUP_FLAGS = ('osv', 'crtsh', 'whois', 'endoflife')
 
@@ -119,8 +123,10 @@ def _lookups(look, errors):
     for key in LOOKUP_FLAGS:
         if key in look and not isinstance(look[key], bool):
             errors.append(f'lookups.{key}: expected a boolean')
-    if 'geoip_db' in look and not (isinstance(look['geoip_db'], str) and look['geoip_db']):
-        errors.append('lookups.geoip_db: expected a path')
+    db = look.get('geoip_db')
+    if 'geoip_db' in look and not (isinstance(db, str) and os.path.isabs(db)
+                                   and os.path.isfile(db)):
+        errors.append('lookups.geoip_db: expected an absolute path to a regular file')
 
 
 def _supplied(items, errors):
@@ -144,6 +150,34 @@ def _supplied(items, errors):
         for key in ('file', 'statement', 'note'):
             if key in item and not (isinstance(item[key], str) and item[key]):
                 errors.append(f'{path}.{key}: expected a non-empty string')
+
+
+def _db_credentials(items, errors):
+    if not isinstance(items, list):
+        errors.append('db_credentials: expected a list')
+        return
+    for i, item in enumerate(items):
+        path = f'db_credentials[{i}]'
+        if not isinstance(item, dict):
+            errors.append(f'{path}: expected an object')
+            continue
+        _unknown(item, ('engine', 'file', 'format'), path, errors)
+        if item.get('engine') not in DB_ENGINES:
+            errors.append(f'{path}.engine: expected one of ' + ', '.join(DB_ENGINES))
+        if not is_exclude(item.get('file')):
+            errors.append(f'{path}.file: expected a normalised absolute path with no shell or '
+                          'glob character')
+        if item.get('format') not in DB_FORMATS:
+            errors.append(f'{path}.format: expected one of ' + ', '.join(DB_FORMATS))
+
+
+def db_files_text(items):
+    """The sidecar's FILES argument: one `engine<TAB>format<TAB>file` line per entry.
+
+    Args:
+        items: A validated `db_credentials` list.
+    """
+    return '\n'.join(f'{i["engine"]}\t{i["format"]}\t{i["file"]}' for i in items)
 
 
 def validate(doc):
@@ -188,6 +222,8 @@ def validate(doc):
         _lookups(doc['lookups'], errors)
     if 'supplied' in doc:
         _supplied(doc['supplied'], errors)
+    if 'db_credentials' in doc:
+        _db_credentials(doc['db_credentials'], errors)
     if 'packs' in doc:
         _check_list(doc['packs'], 'packs', lambda v: isinstance(v, str) and v, errors,
                     'a path')

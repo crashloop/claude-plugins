@@ -1,0 +1,122 @@
+## endpoints
+redis	127.0.0.1:6379	listen	-
+redis	127.0.0.1:6379	app-env	localhost
+redis	172.18.0.5:6379	app-env	cache
+## sources
+none	-	no	-
+app-env	/srv/shop/.env	no	127.0.0.1:6379
+app-env	/srv/shop/.env	no	172.18.0.5:6379
+## notes
+## endpoint redis 127.0.0.1:6379
+## login
+app-env	/srv/shop/.env	1	127.0.0.1:6379
+## version
+# Server
+redis_version:7.0.15
+redis_mode:standalone
+run_id:0123456789abcdef0123456789abcdef01234567
+## info
+# Server
+redis_version:7.0.15
+redis_mode:standalone
+os:Linux 6.1.0-18-amd64 x86_64
+run_id:0123456789abcdef0123456789abcdef01234567
+uptime_in_seconds:172800
+executable:/usr/bin/redis-server
+config_file:/etc/redis/redis.conf
+
+# Clients
+connected_clients:7
+blocked_clients:0
+maxclients:10000
+
+# Memory
+used_memory:3145728
+used_memory_human:3.00M
+used_memory_peak:4194304
+maxmemory:268435456
+maxmemory_policy:allkeys-lru
+mem_fragmentation_ratio:1.25
+
+# Persistence
+loading:0
+rdb_changes_since_last_save:42
+rdb_last_save_time:1764237600
+rdb_last_bgsave_status:ok
+aof_enabled:1
+aof_last_write_status:ok
+
+# Stats
+total_connections_received:1500
+rejected_connections:0
+expired_keys:300
+evicted_keys:5
+keyspace_hits:9000
+keyspace_misses:1000
+
+# Replication
+role:master
+connected_slaves:0
+
+# Commandstats
+cmdstat_get:calls=9000,usec=4500,usec_per_call=0.50,rejected_calls=0,failed_calls=0
+
+# Keyspace
+db0:keys=120,expires=30,avg_ttl=3600000
+db2:keys=4,expires=0,avg_ttl=0,subexpiry=0
+## config
+bind
+127.0.0.1 -::1
+protected-mode
+yes
+maxmemory
+268435456
+maxmemory-policy
+allkeys-lru
+save
+
+appendonly
+yes
+port
+6379
+tls-port
+0
+## slowlog
+2
+## scrubbed
+0
+## endpoint redis 172.18.0.5:6379
+## login
+none	-	0	172.18.0.5:6379
+## version
+# Server
+redis_version:6.2.14
+run_id:fedcba9876543210fedcba9876543210fedcba98
+## info
+# Server
+redis_version:6.2.14
+run_id:fedcba9876543210fedcba9876543210fedcba98
+
+# Clients
+connected_clients:1
+
+# Memory
+used_memory:1048576
+used_memory_peak:1048576
+maxmemory:0
+maxmemory_policy:noeviction
+
+# Persistence
+rdb_last_save_time:0
+rdb_last_bgsave_status:ok
+aof_enabled:0
+
+# Replication
+role:master
+
+# Keyspace
+## config not read: CONFIG unavailable
+## slowlog
+0
+## scrubbed
+0

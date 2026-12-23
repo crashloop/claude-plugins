@@ -1,0 +1,27 @@
+Images space usage:
+
+REPOSITORY            TAG       IMAGE ID       CREATED       SIZE      SHARED SIZE   UNIQUE SIZE   CONTAINERS
+nginx                 1.25      0123456789ab   4 weeks ago   187MB     74.8MB        112.2MB       1
+mysql                 8.0       456789abcdef   5 weeks ago   600MB     0B            600MB         1
+example.org/tools     2         89abcdef0123   2 months ago  75.3MB    74.8MB        512kB         2
+example.org/tools     latest    89abcdef0123   2 months ago  75.3MB    74.8MB        512kB         2
+<none>                <none>    fedcba987654   6 months ago  1.2GB     0B            1.2GB         0
+
+Containers space usage:
+
+CONTAINER ID   IMAGE                 COMMAND                  LOCAL VOLUMES   SIZE      CREATED       STATUS                         NAMES
+a0b1c2d3e4f5   nginx:1.25            "/docker-entrypoint.…"   0               1.09kB    3 weeks ago   Up 3 weeks                     web
+b0b1c2d3e4f5   mysql:8.0             "docker-entrypoint.s…"   1               2.5MB     3 weeks ago   Up 3 weeks                     db
+c0b1c2d3e4f5   example.org/tools:2   "/run.sh"                0               0B        5 weeks ago   Restarting (1) 5 seconds ago   old
+d0b1c2d3e4f5   example.org/tools:2   "/run.sh --once"         0               12kB      5 weeks ago   Exited (0) 2 days ago          job
+
+Local Volumes space usage:
+
+VOLUME NAME                                                        LINKS     SIZE
+dbdata                                                             1         1.234GB
+0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0   0         0B
+nfsdata                                                            0         N/A
+
+Build cache usage: 0B
+
+CACHE ID   CACHE TYPE   SIZE      CREATED   LAST USED   USAGE     SHARED

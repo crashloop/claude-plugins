@@ -1,0 +1,13 @@
+## root $document_root not read: it holds a variable
+## root /srv/empty absent
+## root /var/www/site
+php files 120
+php changed in 30 days 2
+/var/www/site/index.php
+/var/www/site/lib/new.php
+php in upload, cache and temp folders 1
+/var/www/site/uploads/shell.php
+## root /var/www/static
+php files 0
+php changed in 30 days 0
+php in upload, cache and temp folders 0

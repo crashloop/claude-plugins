@@ -1,0 +1,7 @@
+## backend legacy
+## iptables filter
+iptables filter table not loaded
+## iptables nat
+iptables nat table not loaded
+## ufw
+Status: inactive

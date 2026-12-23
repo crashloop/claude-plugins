@@ -1,0 +1,20 @@
+## hostname kernel
+a1b2c3d4e5f6
+## hostname file
+a1b2c3d4e5f6
+## os-release
+NAME="Alpine Linux"
+ID=alpine
+VERSION_ID=3.19.1
+PRETTY_NAME="Alpine Linux v3.19"
+## kernel
+Linux 6.1.0-18-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 (2024-02-01) x86_64
+## boot
+btime 1795680000
+123456.78 234567.89
+## cores
+4
+## clock
+2026-11-27T09:00:02+0000 UTC
+2026-11-27T09:00:02Z
+## zone

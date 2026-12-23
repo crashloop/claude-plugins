@@ -225,7 +225,7 @@ BASH_ONLY = ['[[ -f /x ]]', 'declare x=1', 'typeset x=1', 'cat <<<x', 'cat <(ls)
              'export X=1', 'readonly x=1', 'local x=1', 'trap : EXIT', 'exec ls',
              'set -o posix', 'set --', 'X=1', 'http_proxy=x', 'LANG=C sort f',
              'LC_ALL=en_US sort f', 'IFS=: cat /etc/x']
-MYSQL = ['SELECT VERSION()', 'SELECT * FROM t', 'SHOW TABLES', 'show databases',
+MYSQL = ['SELECT VERSION(), USER()', 'SELECT * FROM t', 'SHOW TABLES', 'show databases',
          'SHOW DATABASES;', 'SHOW DATABASES WHERE 1', "SHOW VARIABLES LIKE 'version' OR 1",
          'SELECT * FROM information_schema.tables, app.users',
          'SELECT a FROM mysql.user STRAIGHT_JOIN app.secret',
@@ -486,6 +486,17 @@ def test_mysql_statements_outside_the_list_are_refused(stmt):
     assert problems(f'mysql --no-defaults -B -e "{stmt}"'), stmt
 
 
+def sidecar_mysql_constants():
+    """The mysql statements `probes/svc/db.pl` may send, spaces collapsed."""
+    code = 'do $ARGV[0] or die "load\\n"; print map { "$_\\n" } main::constants("mysql");'
+    proc = subprocess.run(['perl', '-e', code, str(HERE / 'probes' / 'svc' / 'db.pl')],
+                          capture_output=True, timeout=30, check=True)
+    return {' '.join(line.split()) for line in proc.stdout.decode().splitlines()}
+
+
+MYSQL_INVENTORY = sidecar_mysql_constants()
+
+
 def test_listed_mysql_statements_pass():
     listed = probecmds.read_statements()
     tables = ' FROM information_schema.tables '
@@ -496,7 +507,13 @@ def test_listed_mysql_statements_pass():
         'SELECT table_schema, engine, COUNT(*)' + tables + 'GROUP BY table_schema, engine',
         'SELECT table_schema, table_name, engine, table_rows, data_length, index_length' + tables
         + 'ORDER BY data_length + index_length DESC LIMIT 20',
-        "SELECT user, host FROM mysql.user WHERE host NOT IN ('localhost', '127.0.0.1', '::1')"}
+        "SELECT user, host FROM mysql.user WHERE host NOT IN ('localhost', '127.0.0.1', '::1')",
+        # The sidecar's session preamble and version query (svc/db.pl).
+        'SET SESSION TRANSACTION READ ONLY', 'SET SESSION max_execution_time=5000',
+        'SET SESSION max_statement_time=5', 'SELECT VERSION()',
+        "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid')",
+        # The sidecar's inventory (#31): the same statements as in db.pl's %QUERIES.
+        *MYSQL_INVENTORY}
     for stmt in listed:
         body = f'mysql --no-defaults -N -B -e "{stmt}"'
         assert problems(body) == [], stmt

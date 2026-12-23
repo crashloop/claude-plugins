@@ -1,0 +1,11 @@
+## swaps
+Filename				Type		Size		Used		Priority
+/dev/md1                                partition	16760828	1024		-2
+/swap\040file                           file		1048572		0		-3
+## meminfo
+SwapCached:            0 kB
+SwapTotal:      17809400 kB
+SwapFree:       17808376 kB
+## fstab
+/dev/md1 none swap sw 0 0
+/swap\040file none swap sw 0 0

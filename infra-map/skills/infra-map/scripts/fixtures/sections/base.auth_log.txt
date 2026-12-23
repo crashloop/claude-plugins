@@ -1,0 +1,17 @@
+## range
+first Nov 1 00:00:01
+last Nov 27 09:59:58
+lines 48211
+## accepted
+accepted 14 publickey deploy 192.0.2.10
+accepted 2 publickey root 198.51.100.7
+accepted 1 password alice 203.0.113.5
+## failed
+failed 310 Failed password
+failed 42 Invalid -
+failed 3 Failed publickey
+sources 27
+source 120 203.0.113.66
+source 80 198.51.100.200
+user 200 root
+user 31 admin

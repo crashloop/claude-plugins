@@ -1,0 +1,15 @@
+#
+# ARIN WHOIS data and services are subject to the Terms of Use
+#
+
+NetRange:       198.51.100.0 - 198.51.100.255
+CIDR:           198.51.100.0/24
+NetName:        EXAMPLE-ARIN
+NetHandle:      NET-198-51-100-0-1
+OriginAS:       AS64501
+Organization:   Example Cloud (EXC-1)
+RegDate:        2019-05-01
+
+OrgName:        Example Cloud
+OrgId:          EXC-1
+Country:        US
