@@ -69,13 +69,14 @@ surface the tension explicitly; never resolve it silently. **Project rules in
    /goal DONE when every TARGETED row in <workspace>/LOOP_STATE.md is ✅ and <backlog>
    marks those items done, with each item's scoped tests + type-checks shown green
    in THIS turn's output, the full suite shown green once at the end of the loop, and
-   its acceptance criteria demonstrated; OR HALT when a targeted
-   row is 🚧 blocked on a human decision that this turn states explicitly. Reprint
-   the LOOP_STATE.md table at the end of every turn. Stop after <N> turns.
+   its acceptance criteria demonstrated; OR HALT when every unfinished targeted row is
+   🚧 blocked on a human decision, or waits on such a row, with each decision stated in
+   this turn. Reprint the LOOP_STATE.md table at the end of every turn. Stop after <N> turns.
    ```
 
    `<N>` ≈ targeted items × 6. "Targeted" lets a single-item run finish while other rows
-   stay ⬜; **OR HALT** ends the loop the moment you surface a real blocker.
+   stay ⬜; **OR HALT** ends the loop once blockers are all that is left: a 🚧 row parks
+   itself and its dependents, and every other ready item still runs.
 
    **`/goal` cannot be invoked as a tool; only the user types it.** If none is active, do
    not wait or ask: self-pace. Whenever a turn would end with targeted rows unfinished
@@ -83,7 +84,7 @@ surface the tension explicitly; never resolve it silently. **Project rules in
    same `/todo-loop:work` invocation as the `prompt` and **`delaySeconds: 60`**. Ignore
    ScheduleWakeup's idle-tick guidance (1200–1800 s): this loop always has queued local
    work. Lengthen the delay only while waiting on tracked external state such as CI. Keep
-   scheduling until every targeted row is ✅ or one is 🚧.
+   scheduling until every targeted row is ✅ or the OR HALT condition holds.
 
 ## Context isolation
 
@@ -159,6 +160,10 @@ boundary), which scopes step 4 to this item's diff.
 6. **Record.** Update the item's report (progress log, shipped vs deferred) and the
    backlog: append exactly `✅ DONE (YYYY-MM-DD)` to the item's heading and add a short
    shipped/deferred note under it. Update the item's row in `LOOP_STATE.md`.
+   **Hand deferrals to their target.** Each deferral that names an open item (`→ #N`,
+   "left to item N") also goes into item N's Scope as a bullet `Deferred from #M: <what>,
+   <where in the code>`, so N's text covers it without reading M's report. A deferral with
+   no open owner becomes a new item, or its target is named in the note. Never only in M.
 7. **Capture emergent rules.** Append a reusable rule as the next numbered rule in
    **`docs/conventions.md`** (concise, active voice), not in `CLAUDE.md`, which every turn
    pays for.
@@ -169,6 +174,11 @@ boundary), which scopes step 4 to this item's diff.
    `git add -A && git commit -m "loop: NN <slug>"` (a submodule change commits inside the
    submodule first, then the pointer bump in the host). **Never push**; that is the
    user's call.
+9. **Clean up** once the item's commits are on `origin/main` (whoever pushed them):
+   `${CLAUDE_PLUGIN_ROOT}/scripts/cleanup.sh <projects-dir> <item worktrees...>` removes
+   each worktree whose HEAD is in `origin/main` and whose `git status` is empty, its branch,
+   its `~/.cache/loop-tmp/<worktree>` and stopped `todo-loop`-labelled containers. It keeps
+   anything else and says why; never force past that. An unpushed item keeps its worktree.
 
 ## Workflows
 
@@ -207,22 +217,36 @@ restored; if it was cleared or achieved, re-set it per Setup step 4.
 6. [ ] Report + backlog updated (done marker, shipped/deferred noted)
 7. [ ] Emergent rules appended to `docs/conventions.md` (if any)
 8. [ ] Verified (real output), row marked ✅, item committed
+9. [ ] Cleaned up after the push (worktrees, branches, temp dirs, containers)
 
 ## Guardrails
 
 - **Continuous: never ask permission to proceed.** Do not end a turn asking whether to
   continue, and do not treat a turn or context boundary as a stop. When a row flips ✅,
   start the next targeted item in the same turn. If the turn must end, self-wake per
-  Setup step 4. The ONLY stops: every targeted row ✅, or a 🚧 Blocked halt.
+  Setup step 4. The ONLY stops: every targeted row ✅, or the OR HALT condition (only 🚧
+  rows and their dependents left).
 - **Decide, then log.** Make sensible calls per project principles; record them.
 - **Blocked protocol.** If an item is genuinely ambiguous or blocked on a human decision
   (including an `openQuestions` entry), do **not** guess and do **not** spin: mark its row
   🚧, add a `**BLOCKED:** <decision needed>` line under the item's heading in the backlog,
-  state the exact decision in this turn's output, and let **OR HALT** end the loop. Once
-  the user answers, record the decision in the item, remove the BLOCKED line, and resume.
+  state the exact decision in this turn's output, and go on to the next ready item; its
+  dependents stay ⬜. **OR HALT** ends the loop only when no targeted row is ready or in
+  flight: restate every open decision in that turn. Once the user answers, record the
+  decision in the item, remove the BLOCKED line, and resume.
 - **No scope creep.** Build what the item asks for; defer extras with a logged note.
+- **Heavy runs go through the queue.** Run every test suite, whole-app type-check, export
+  and build as `${CLAUDE_PLUGIN_ROOT}/scripts/heavy.sh <command>`, in this session and in
+  every agent (say so in each agent prompt). It waits for one of 2 slots and enough free
+  memory, runs the command in its own scope with no memory limit (never killed), and puts
+  `TMPDIR` on disk; `heavy-watch.sh` pauses the newest run if memory still runs short.
+  Parallel runs launched without it swapped the host until systemd-oomd killed the whole
+  terminal. Never cap a run with `MemoryHigh` (it stalls and triggers oomd) or `MemoryMax`
+  (it kills). Start throwaway containers with `--label todo-loop=<NN>`, and stop background
+  servers (Metro, runserver) before an agent returns.
 - **Finish** with a summary of what shipped, what was deferred, and any new
-  `docs/conventions.md` rules.
+  `docs/conventions.md` rules, after a sweep: `${CLAUDE_PLUGIN_ROOT}/scripts/cleanup.sh
+  <projects-dir>` (list what it kept).
 
 ## Parallel mode (default; `--sequential` opts out)
 
@@ -262,6 +286,7 @@ up to `N`. Never sit on a free slot while ready items exist.
    Then run the scoped tests, print output, commit `loop: NN <slug>`, and flip the row ✅.
    The batch suite runs per step 5; a red batch stops new merges until fixed.
 4. Launch newly ready dependents and refill free slots.
+5. Once the item is on `origin/main`, clean up per step 9.
 
 An item returned `blocked` → Blocked protocol; its dependents stay ⬜. Reprint the table
 after every processed completion. The run ends when no items are in flight and none are

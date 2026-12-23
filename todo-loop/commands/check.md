@@ -1,6 +1,6 @@
 ---
 description: Quick read-only audit of a TODO.md - can a fresh agent complete each open item without guessing?
-argument-hint: "[path/to/TODO.md] [item-id...]   # defaults: ./TODO.md, every open item"
+argument-hint: "[path/to/TODO.md] [item-id...] [--refresh]   # defaults: ./TODO.md, every open item"
 ---
 
 # Check TODO.md items for fresh-agent readiness
@@ -10,7 +10,7 @@ fresh agent could finish autonomously, which would force it to guess, and the ex
 for each gap. **Read-only:** never edit the backlog or any code.
 
 `$ARGUMENTS`: arg 1 is the backlog path (default `./TODO.md`); any further args restrict the
-check to those item ids.
+check to those item ids. `--refresh` adds the drift audit in **Refresh mode** below.
 
 ## Steps
 
@@ -39,6 +39,36 @@ check to those item ids.
    contract path, the backlog path, its item ids, and the output row format below. Merge
    the rows. Do the step 3 graph check yourself, since it spans batches.
 
+## Refresh mode (`--refresh`)
+
+The rubric grades an item as written. Refresh mode asks whether the text still matches a
+repo that done items and outside commits have moved since it was written. It stays
+read-only. Run it after a long loop, or when commits outside the loop changed the build,
+environment or layout.
+
+6. **Gather the drift sources.** Done items' shipped/deferred notes, the loop reports
+   (`docs/plans/*-todo-loop/*.md`: Decisions, Deferrals, Risks), unmerged loop branches
+   (`git branch --list 'worktree-*'`, read with `git diff main...<branch>`), and the
+   commits since the oldest open item was written that the loop did not make (not
+   `loop:`/`wip:`).
+7. **Classify each open item**, blocked ones included (their text goes stale too). Back
+   every verdict with a path, symbol, commit or note:
+   - **KEEP**: still accurate and needed.
+   - **REFRESH**: needed, but a done item already built part of the scope; a deferral
+     points at it that its Scope lacks; a cited path, symbol, pass, setting or command has
+     changed; a test the change breaks is missing from Verified; or a `Depends on:` is
+     missing or wrong. Give the exact edit.
+   - **MERGE**: fully built on an unmerged branch; name the branch and any fix it needs
+     before merging.
+   - **REMOVE**: fully shipped or superseded, or a duplicate of another open item (name
+     it). Needs proof that the code holds every Scope bullet.
+8. **Audit the shared-context sections** the same way: ports, commands, clusters, layout
+   paths, worker names, pins. A wrong shared section makes every item linked to it
+   stale, so report those sections first.
+9. Fan out as in step 5, giving each agent the drift sources and its item ids. Each
+   agent owns its items; the orchestrator owns the shared sections and any drift that
+   spans batches, such as two items that each claim the same deferral.
+
 ## Output
 
 A summary line, then one row per open item, worst first:
@@ -54,6 +84,17 @@ Verdict: **ready** (no fail) or **not ready** (any fail). Warns stay visible in 
 and the Fix column but do not block. Cells use ✓ / ! / ✗. The Fix cell names the concrete edit, e.g.
 "C2: `api/auth.py` moved to `api/auth/views.py`; C6: add `pytest api/tests/test_login.py`".
 
-Below the table, list each failing item's quoted vague phrases and broken references
+With `--refresh`, add a second table, shared sections first, then the items:
+
+```
+Refresh: keep 15 · refresh 30 · merge 2 · remove 0 · shared sections stale 4/5
+```
+
+| Item | Verdict | Evidence | Edit |
+|------|---------|----------|------|
+
+Below the tables, list each failing item's quoted vague phrases and broken references
 once, and end with the next step: `/todo-loop:work` if no open item fails, otherwise the
-items to fix first (dependencies first).
+items to fix first (dependencies first). With `--refresh`, stale shared sections come
+first, then MERGE branches, then the REFRESH items. Never apply the edits: the user
+approves them.

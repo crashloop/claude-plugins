@@ -19,7 +19,7 @@ On Claude Code 2.1.275+ one step works: `/plugin install todo-loop --marketplace
 |---------|------|
 | `/todo-loop:prepare [TODO.md] [focus...]` | Captures the work agreed, deferred or left open in the current conversation as items, writing every chat-only decision into the backlog; asks all questions upfront, then runs a check-and-fix loop until no item fails |
 | `/todo-loop:convert-plan <plan.md> [TODO.md]` | Appends the plan as fresh-agent-ready items: grounded `path:line` references, decisions (asks all questions upfront, in one batch), scope, a runnable verify step, size, dependencies; ends with the same check-and-fix loop |
-| `/todo-loop:check [TODO.md] [ids...]` | Read-only: grades each open item C1 to C9 and names the exact fix for each gap |
+| `/todo-loop:check [TODO.md] [ids...] [--refresh]` | Read-only: grades each open item C1 to C9 and names the exact fix for each gap; `--refresh` also reports which items the code, done items or unmerged branches have overtaken (keep, refresh, merge or remove, with evidence) |
 | `/todo-loop:estimate [TODO.md] [--parallel=N\|--sequential]` | Read-only: branches, peak worktrees, waves, critical path, sequential vs parallel time, calibrated from past `loop:` commits |
 | `/todo-loop:work [TODO.md] [item-id] [--light\|--full] [--sequential\|--parallel=N]` | Runs the loop: commits each item locally, never pushes |
 
