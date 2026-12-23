@@ -53,7 +53,8 @@ A host has exactly one of `ssh` or `local`, or neither (probed from outside only
 ```
 
 `exclude` paths are never read: tree walkers prune them and file probes skip them.
-Heavy probes do not start inside a `heavy_blackout` window (host local time).
+Heavy probes do not start inside a `heavy_blackout` window (host local time). Without the key
+they run at any time.
 
 ## Probe file
 

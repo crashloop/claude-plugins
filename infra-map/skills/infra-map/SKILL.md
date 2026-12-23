@@ -30,6 +30,8 @@ python3 -I scripts/collect.py TARGET_DIR --dry-run   # print each bootstrap, con
 python3 -I scripts/collect.py TARGET_DIR [--only ID] [--host ID] [--no-outside]
 ```
 
+- Before a target's first collection, ask the user whether heavy probes must avoid a time
+  window (`heavy_blackout`). No answer or no window: leave the key out; heavy probes run any time.
 - Probes are read-only: no write, state change, service control, fetch, or binary found on
   the target. `scripts/probelint.py` enforces it. Paths in `exclude` are never read.
 - Under a sudo login each root probe (and each docker call) is one `sudo -n` call, which sudo
