@@ -35,7 +35,8 @@ echo '{"questions":[...]}' | python skills/ask-all-form/scripts/ask_form.py -
   "questions": [
     {"id": "tracker", "label": "Issue tracker?", "type": "single",
      "options": [
-       {"label": "GitHub", "description": "Native blocking edges; needs gh and a repo"},
+       {"label": "GitHub", "description": "Native blocking edges; needs gh and a repo",
+        "detail": "Blocked tickets stay hidden until their blockers close. Needs gh auth."},
        {"label": "Linear", "description": "Best UI; one more login"},
        "Local markdown"
      ], "recommended": "GitHub",
@@ -52,9 +53,10 @@ echo '{"questions":[...]}' | python skills/ask-all-form/scripts/ask_form.py -
 |-------|---------|
 | `type` | `single` (radio), `multi` (checkboxes), `text` (one line) |
 | `options` | Strings, or `{"label", "description"}`; put the trade-off in `description`, as AskUserQuestion does |
+| `detail` | Question or option: longer plain text behind a "more" toggle. Add it only when the one-line trade-off is not enough to decide; do not repeat `description` |
 | `recommended` | Preselected option for `single`; label it as your recommended answer |
 | `hint` | One line under the label (`text`: the placeholder) |
-| `showWhen` | Draw only while question `id` equals `eq`; hidden answers are dropped |
+| `showWhen` | Draw only while question `id` equals `eq`; hidden answers are dropped. The parent must come before its follow-ups |
 
 ## Arguments
 
