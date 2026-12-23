@@ -43,8 +43,11 @@ const SPEC = {
     '{label, description} where description states the trade-off), recommended (single: ' +
     'preselected label), hint, showWhen {id, eq} to reveal it only after a parent answer ' +
     '(the parent must come before it), ' +
-    'detail (question or option: longer plain text the user can expand; add it only when the ' +
-    'one-line trade-off is not enough to decide, and do not repeat the description). ' +
+    'detail (question or option: longer plain text the user can expand). ' +
+    'Add detail to every question or option that relies on context the user may not have in ' +
+    'mind: what it affects, why it matters, what happens if it goes wrong, and what you found ' +
+    'in the code. Skip it only when the choice is self-explanatory. Do not repeat the ' +
+    'description. ' +
     'The call returns at once; the answers arrive as the NEXT USER MESSAGE as JSON {id: answer}. ' +
     'After calling, end your turn and wait. Do not ask the same questions again.',
   inputSchema: {

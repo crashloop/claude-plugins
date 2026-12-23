@@ -150,6 +150,13 @@ test('tells the model to list a parent before its follow-ups', async ($, on) => 
   expect(JSON.stringify(specs)).toContain('the parent must come before it')
 })
 
+test('tells the model to add detail by default', async ($, on) => {
+  const specs = []
+  world(on, specs)
+  await open($, CHAIN)
+  expect(JSON.stringify(specs)).toContain('Skip it only when the choice is self-explanatory')
+})
+
 test('a long description cannot squeeze the toggle', async ($, on) => {
   world(on)
   const ui = await open($, DETAILED)

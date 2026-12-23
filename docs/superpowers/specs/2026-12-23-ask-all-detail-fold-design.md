@@ -15,7 +15,7 @@ choice is made, and close it again.
 - Two existing bugs are fixed (below).
 
 Non-goals: asking Claude for more from inside the form, a side pane, folds that survive a hot
-reload. Anti-goal: `detail` on every option, which would make simple forms noisy.
+reload. Anti-goal: `detail` on self-explanatory options.
 
 ## Approaches
 
@@ -37,8 +37,9 @@ reload. Anti-goal: `detail` on every option, which would make simple forms noisy
 - Folds start closed and open independently. Toggling never changes an answer.
 - Works by click, or by Tab and Enter once the band has focus. No hotkeys.
 - `detail` is wrapped, indented plain text; newlines are kept.
-- The tool description tells Claude to add `detail` only when the one-line trade-off is not
-  enough to decide, and never to repeat the `description`.
+- The tool description tells Claude to add `detail` wherever a choice relies on context the user
+  may not have in mind, and never to repeat the `description`. (0.2.1; the first wording, "only
+  when the one-line trade-off is not enough", produced no detail in a real 24-option form.)
 
 ## Browser form (`ask_form.py`)
 

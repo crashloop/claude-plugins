@@ -22,8 +22,8 @@ prompt:
 | `text` | A one-line input |
 
 Every option may carry a `description` stating its trade-off, drawn dimmed beside it, as
-AskUserQuestion shows. When one line is not enough to decide, a question or option may also
-carry a `detail`: **▸ more** opens it in place and **▾ less** closes it, by click, or by Tab and
+AskUserQuestion shows. A question or option that relies on context you may not have in mind
+also carries a `detail`: **▸ more** opens it in place and **▾ less** closes it, by click, or by Tab and
 Enter once the form has focus (Ctrl+X then Tab). A question with `showWhen: {id, eq}` appears only once its parent
 question holds that answer. Press **Submit answers** and the answers reach the session as
 your next user message, as JSON keyed by question id.

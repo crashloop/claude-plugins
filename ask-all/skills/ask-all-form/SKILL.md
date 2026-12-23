@@ -53,7 +53,7 @@ echo '{"questions":[...]}' | python skills/ask-all-form/scripts/ask_form.py -
 |-------|---------|
 | `type` | `single` (radio), `multi` (checkboxes), `text` (one line) |
 | `options` | Strings, or `{"label", "description"}`; put the trade-off in `description`, as AskUserQuestion does |
-| `detail` | Question or option: longer plain text behind a "more" toggle. Add it only when the one-line trade-off is not enough to decide; do not repeat `description` |
+| `detail` | Question or option: longer plain text behind a "more" toggle. Add it wherever the choice relies on context the user may not have in mind: what it affects, why it matters, what happens if it goes wrong, what you found in the code. Skip it only when the choice is self-explanatory; do not repeat `description` |
 | `recommended` | Preselected option for `single`; label it as your recommended answer |
 | `hint` | One line under the label (`text`: the placeholder) |
 | `showWhen` | Draw only while question `id` equals `eq`; hidden answers are dropped. The parent must come before its follow-ups |
