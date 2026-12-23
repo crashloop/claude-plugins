@@ -9,7 +9,7 @@ let input = {};
 try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
 
 // Block at most once per turn -> no stop-loop.
-if (input.stop_hook_active) process.exit(0);
+if (input.stop_hook_active || require('./ab')(input.session_id)) process.exit(0);
 
 const tpath = input.transcript_path;
 if (!tpath || !fs.existsSync(tpath)) process.exit(0);
@@ -27,8 +27,9 @@ const textOf = ev => {
   if (Array.isArray(c)) return c.filter(b => b && b.type === 'text').map(b => b.text).join(' ');
   return '';
 };
-let lastText = '';
-for (let i = events.length - 1; i >= 0; i--) {
+// Stop can fire before the final message reaches the transcript; prefer the hook's own copy.
+let lastText = input.last_assistant_message || '';
+for (let i = events.length - 1; !lastText && i >= 0; i--) {
   const t = textOf(events[i]);
   if (t && t.trim()) { lastText = t; break; }
 }

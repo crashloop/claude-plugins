@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cat \"${CLAUDE_PLUGIN_ROOT}/OPERATING_CORE.md\""
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/inject-core.js\" OPERATING_CORE.md"
           }
         ]
       }
@@ -16,18 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cat \"${CLAUDE_PLUGIN_ROOT}/OPERATING_CORE.md\""
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/block-secrets.js\""
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/inject-core.js\" LINE.md"
           }
         ]
       }
