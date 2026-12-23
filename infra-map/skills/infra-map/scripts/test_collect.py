@@ -421,7 +421,7 @@ def _alive(pid):
     try:
         with open(f'/proc/{pid}/stat', encoding='utf-8') as src:
             return src.read().rsplit(')', 1)[1].split()[0] != 'Z'
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
 
 
