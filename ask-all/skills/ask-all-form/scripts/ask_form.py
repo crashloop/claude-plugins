@@ -26,11 +26,46 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
 
 STYLE = """<style>
-body{font:16px system-ui;max-width:720px;margin:2rem auto;padding:0 1rem;color:#222}
-fieldset{border:1px solid #ccc;border-radius:6px;margin:0 0 1rem;padding:.75rem 1rem}
-legend{font-weight:600}label{display:block;margin:.25rem 0}.hint{color:#666;font-size:.9em}
-input[type=text]{width:100%;padding:.4rem;font:inherit}button{font:inherit;padding:.5rem 1.2rem}
-details div{white-space:pre-wrap;margin:.25rem 0 .5rem 1.5rem}
+:root{color-scheme:light dark;--bg:light-dark(#f5f6f8,#15171b);--card:light-dark(#fff,#1e2126);
+--text:light-dark(#1b1d21,#eceef1);--muted:light-dark(#50555e,#b1b7c1);
+--line:light-dark(#d5d9e0,#383d46);--edge:light-dark(#767b85,#8a909b);
+--accent:light-dark(#1d56c9,#8ab4ff);--on-accent:light-dark(#fff,#10131a);
+--tint:light-dark(#eaf1ff,#24304a);accent-color:var(--accent);scroll-padding-block:1rem 6rem}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);
+font:1.0625rem/1.55 system-ui,sans-serif;overflow-wrap:anywhere}
+main{max-width:76rem;margin:auto;padding:clamp(1.25rem,3vw,2.5rem) clamp(1rem,4vw,2.5rem) 0}
+h1{font-size:clamp(1.5rem,1.2rem + 1.2vw,2.125rem);line-height:1.2;margin:0 0 1.5rem;
+text-wrap:balance}
+fieldset{min-width:0;margin:0 0 1.25rem;padding:clamp(1rem,2.5vw,1.75rem);background:var(--card);
+border:1px solid var(--line);border-radius:.75rem}
+/* float turns the legend into an ordinary box, so it can sit in the grid */
+legend{float:left;width:100%;padding:0 0 .5rem;font-size:1.1875rem;font-weight:650;line-height:1.35}
+.about{clear:both;padding-bottom:.625rem}.about:empty{display:none}
+.hint,.desc,details div{max-width:65ch;text-wrap:pretty}.hint,.desc{color:var(--muted)}
+.fields{clear:both;display:grid;gap:.5rem;align-content:start}
+.opt{border:1px solid var(--line);border-radius:.5rem}
+.opt:hover{border-color:var(--edge)}
+.opt:has(:checked){border-color:var(--accent);background:var(--tint)}
+label{display:grid;grid-template-columns:1.25rem 1fr;gap:.75rem;padding:.75rem 1rem;cursor:pointer}
+label input{width:1.25rem;height:1.25rem;margin:.2rem 0 0}
+.name{font-weight:600}.desc{display:block}
+.badge{display:inline-block;margin-left:.5rem;padding:0 .5rem;border:1px solid var(--accent);
+border-radius:1rem;color:var(--accent);font-size:.8125rem;font-weight:600}
+summary{width:fit-content;padding:.375rem 0;color:var(--accent);cursor:pointer}
+details div{white-space:pre-wrap;padding-bottom:.5rem}
+.opt details{padding:0 1rem .375rem 3rem}.opt label:has(+details){padding-bottom:.25rem}
+input[type=text]{width:100%;min-height:3rem;padding:.5rem .75rem;font:inherit;color:inherit;
+background:var(--bg);border:1px solid var(--edge);border-radius:.5rem}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+footer{position:sticky;bottom:0;padding:.875rem 0;background:var(--bg);
+border-top:1px solid var(--line)}
+button{min-height:3rem;padding:.5rem 1.5rem;font:inherit;font-weight:600;cursor:pointer;
+color:var(--on-accent);background:var(--accent);border:1px solid transparent;border-radius:.5rem}
+@media (min-width:56rem){
+fieldset{display:grid;grid-template:auto 1fr/minmax(0,1fr) minmax(0,2fr);column-gap:2.5rem}
+legend,.about{grid-column:1}.fields{grid-area:1/2/span 2}}
+@media (max-width:30rem){button{width:100%}}
 </style>"""
 SCRIPT = """<script>
 function sync(){document.querySelectorAll('[data-show-id]').forEach(f=>{
@@ -38,6 +73,17 @@ function sync(){document.querySelectorAll('[data-show-id]').forEach(f=>{
  f.hidden=!(el&&el.value===f.dataset.showEq);});}
 document.addEventListener('change',sync);sync();
 </script>"""
+
+
+def _page(title, body):
+    """Wrap body HTML in the shared document shell; title must already be escaped."""
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            '<meta name="color-scheme" content="light dark">'
+            f"<title>{title}</title>{STYLE}</head><body><main>{body}</main></body></html>")
+
+
+RECEIVED = _page("Answers received", "<h1>Answers received</h1><p>You can close this tab.</p>")
 
 
 def _detail(item):
@@ -49,21 +95,25 @@ def _detail(item):
     return f"<details><summary>more</summary><div>{html.escape(text)}</div></details>"
 
 
-def _field(q):
+def _field(q, key):
     e = html.escape
     qid, kind = e(q["id"]), q["type"]
     if kind == "text":
-        return f'<input type="text" name="{qid}" placeholder="{e(q.get("hint", ""))}">'
+        described = f' aria-describedby="{key}-hint"' if q.get("hint") else ""
+        return f'<input type="text" name="{qid}" aria-labelledby="{key}-label"{described}>'
     box = "radio" if kind == "single" else "checkbox"
     rows = []
     for opt in q.get("options", []):
         opt = {"label": opt} if isinstance(opt, str) else opt
+        label, text = e(opt["label"]), opt.get("description")
         rec = opt["label"] == q.get("recommended")
-        desc = f' <span class="hint">{e(opt["description"])}</span>' if opt.get("description") else ""
+        badge = ' <span class="badge">recommended</span>' if rec else ""
+        desc = f' <span class="desc">{e(text)}</span>' if text else ""
         rows.append(
-            f'<label><input type="{box}" name="{qid}" value="{e(opt["label"])}"'
-            f'{" checked" if rec else ""}> {e(opt["label"])}{" (recommended)" if rec else ""}{desc}</label>'
-            f"{_detail(opt)}"
+            f'<div class="opt"><label><input type="{box}" name="{qid}" value="{label}"'
+            f'{" checked" if rec else ""}>'
+            f'<span><span class="name">{label}</span>{badge}{desc}</span></label>'
+            f"{_detail(opt)}</div>"
         )
     return "\n".join(rows)
 
@@ -72,15 +122,23 @@ def render(spec):
     """Return the form page for a spec."""
     e = html.escape
     parts = []
-    for q in spec["questions"]:
-        show = q.get("showWhen")
-        attrs = f' data-show-id="{e(show["id"])}" data-show-eq="{e(show["eq"])}"' if show else ""
-        hint = f'<div class="hint">{e(q["hint"])}</div>' if q.get("hint") and q["type"] != "text" else ""
-        parts.append(f'<fieldset{attrs}><legend>{e(q["label"])}</legend>'
-                     f'{hint}{_detail(q)}{_field(q)}</fieldset>')
+    for i, q in enumerate(spec["questions"]):
+        key, show = f"q{i}", q.get("showWhen")
+        attrs = f' data-testid="question-{e(q["id"])}"'
+        if show:
+            attrs += f' data-show-id="{e(show["id"])}" data-show-eq="{e(show["eq"])}"'
+        hint = ""
+        if q.get("hint"):
+            hint = f'<div class="hint" id="{key}-hint">{e(q["hint"])}</div>'
+            if q["type"] != "text":
+                attrs += f' aria-describedby="{key}-hint"'
+        parts.append(f'<fieldset{attrs}><legend id="{key}-label">{e(q["label"])}</legend>'
+                     f'<div class="about">{hint}{_detail(q)}</div>'
+                     f'<div class="fields">{_field(q, key)}</div></fieldset>')
     title = e(spec.get("title", "Questions"))
-    return (f"<!doctype html><title>{title}</title>{STYLE}<h1>{title}</h1>"
-            f'<form method="post">{"".join(parts)}<button>Submit answers</button></form>{SCRIPT}')
+    submit = '<footer><button data-testid="submit">Submit answers</button></footer>'
+    return _page(title, f'<h1>{title}</h1><form method="post">{"".join(parts)}{submit}</form>'
+                        f"{SCRIPT}")
 
 
 def parse_answers(spec, body):
@@ -118,7 +176,7 @@ def serve(spec, timeout, open_browser):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(b"<p style='font:16px system-ui'>Answers received. You can close this tab.</p>")
+            self.wfile.write(RECEIVED.encode())
             done.set()
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
